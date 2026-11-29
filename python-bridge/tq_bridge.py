@@ -255,6 +255,7 @@ class TqDataWorker:
         self.quote_symbols = set()
         self.subscription_specs = {}
         self.execution_symbols = {}
+        self.execution_stream_id = STREAM_ID
         self.execution_events = deque(maxlen=4096)
         self.execution_seq = 0
         self.execution_latest = {}
@@ -380,6 +381,14 @@ class TqDataWorker:
         self.klines.clear()
         self.kline_meta.clear()
         self.trading_statuses.clear()
+        # The SDK cannot recover every execution quote from the old WebSocket.
+        # Retrying an HTTP poll keeps this ID; reconnecting the SDK rotates it.
+        with self.events_lock:
+            self.execution_stream_id = uuid.uuid4().hex
+            self.execution_events.clear()
+            self.execution_seq = 0
+            self.execution_latest.clear()
+            self.execution_books.clear()
         self.last_market_event_at = 0.0
         self.last_update_time = time.time()
 
@@ -1179,12 +1188,16 @@ async def handle_execution_events(request):
     except Exception as exc:
         return web.json_response({"error": str(exc)}, status=503)
     after = int(data.get("after_id", 0))
-    reset = data.get("stream_id") != STREAM_ID
+    requested_stream_id = data.get("stream_id")
     deadline = time.monotonic() + min(25.0, float(data.get("wait_seconds", 20)))
     while True:
         if not worker.connected:
             return web.json_response({"error": "行情连接中断"}, status=503)
         with worker.events_lock:
+            if not worker.connected:
+                return web.json_response({"error": "行情连接中断"}, status=503)
+            stream_id = worker.execution_stream_id
+            reset = requested_stream_id != stream_id
             oldest = worker.execution_events[0]["id"] if worker.execution_events else 0
             gap = not reset and after > 0 and oldest > after + 1
             source = [event for event in worker.execution_events if event["id"] > after]
@@ -1194,7 +1207,7 @@ async def handle_execution_events(request):
                       if (selected := requested_execution_event(event, mapping)) is not None]
             latest = worker.execution_seq
         if events or reset or gap or time.monotonic() >= deadline:
-            return web.json_response({"stream_id": STREAM_ID, "latest_event_id": latest, "gap": gap, "events": events})
+            return web.json_response({"stream_id": stream_id, "latest_event_id": latest, "gap": gap, "events": events})
         if not worker.connected:
             return web.json_response({"error": "行情连接中断"}, status=503)
         await asyncio.sleep(0.02)

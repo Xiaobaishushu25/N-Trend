@@ -14,6 +14,7 @@ pub mod cache_revisions;
 pub mod entities;
 pub mod outbox;
 pub mod repo;
+pub mod retracement_shadow;
 pub mod scan_jobs;
 
 pub async fn connect(path: &Path) -> Result<DatabaseConnection> {
@@ -359,6 +360,7 @@ pub async fn migrate_with_path(db: &DatabaseConnection, path: Option<&Path>) -> 
 
     migrate_legacy_signal_tables(db, path).await?;
     migrate_pattern_event_unique(db).await?;
+    retracement_shadow::ensure(db).await?;
     create_finality_tables(db).await?;
     outbox::ensure(db).await?;
     scan_jobs::ensure(db).await?;

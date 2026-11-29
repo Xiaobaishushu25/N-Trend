@@ -20,11 +20,18 @@ function label(key:string):string {
   <details v-if="display.enabled" class="signal-quality" @click.stop>
     <summary>
       <span>旧入场 {{ qualityText(oldScore, 2) }}</span>
+      <span :title="quality?.v3?.v3_clean == null ? 'V3 评分不可用' : '预警形态评分'">V3 <b>{{ qualityText(quality?.v3?.v3_clean) }}</b></span>
       <template v-if="ready"><span>形态 <b>{{ qualityText(quality?.morphology_score) }}</b></span><span>综合 <b>{{ qualityText(quality?.quality_score) }}</b></span></template>
       <span v-else>{{ quality ? '数据不足 · 展开查看' : '新评分未计算' }}</span>
       <span v-if="rr != null">到S1 {{ qualityText(rr, 2) }}R</span>
     </summary>
     <div class="quality-detail">
+      <div v-if="quality?.v3" class="quality-parts">
+        <span>V3-Clean {{ qualityText(quality.v3.v3_clean) }}</span>
+        <span>等权 {{ qualityText(quality.v3.v3_equal) }}</span>
+        <span>双因子 {{ qualityText(quality.v3.v3_two_factor) }}</span>
+      </div>
+      <p v-if="quality?.v3?.b_decay_observed === false">B 段衰减样本不足，采用中性分。</p>
       <template v-if="ready">
         <div class="quality-parts"><span>趋势 {{ qualityText(quality?.trend_score) }}</span><span>A段 {{ qualityText(quality?.a_score) }}</span><span>B段 {{ qualityText(quality?.b_score) }}</span><span>空间 {{ qualityText(quality?.space_score) }}</span></div>
         <div v-for="c in quality?.contributions" :key="c.name" class="quality-contribution">{{ c.name }} {{ qualityText(c.score) }} × {{ (c.weight * 100).toFixed(0) }}% → {{ qualityText(c.contribution) }}</div>
@@ -32,6 +39,7 @@ function label(key:string):string {
       <ul><li v-for="reason in quality?.explanations" :key="reason">{{ reason }}</li></ul>
       <p v-if="!quality">历史记录可在隔离副本重算；旧分继续有效。</p>
       <p v-if="quality">{{ quality.origin === 'live_frozen' ? '预警时冻结' : '历史快照重算' }} · {{ quality.rules_version }} · {{ quality.status }}</p>
+      <p v-if="quality?.v3">{{ quality.v3.version }}</p>
       <p>新分采用0～100分；仅用于形态比较，交易仍使用旧入场分。</p>
       <details v-if="quality"><summary>原始因子与权重</summary><dl><template v-for="(value, key) in quality.features" :key="key"><dt>{{ label(String(key)) }}</dt><dd>{{ qualityText(value, 3) }}</dd></template></dl><p class="hash">参数 {{ quality.parameter_hash }}<br>行情 {{ quality.input_hash }}</p></details>
     </div>

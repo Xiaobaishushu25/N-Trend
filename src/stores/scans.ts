@@ -20,7 +20,7 @@ function ensureCleanup(store: { cleanupSingleBars: () => void }) {
   cleanupInterval = setInterval(() => store.cleanupSingleBars(), 30_000)
 }
 
-function toNotificationSignal(e: PatternEvent, name: string) {
+function toNotificationSignal(e: PatternEvent, name: string, quality?: PatternEvent['quality']) {
   return {
     code: e.symbol,
     name,
@@ -28,6 +28,7 @@ function toNotificationSignal(e: PatternEvent, name: string) {
     level: e.level,
     grade: e.grade,
     score: e.entry_score,
+    v3_score: quality?.v3?.v3_clean ?? null,
     entry: e.entry,
     stop: e.stop,
     target: e.target,
@@ -140,7 +141,7 @@ export const useScansStore = defineStore('scans', {
       }
 
       for (const e of result.new_warnings) {
-        const signal = toNotificationSignal(e, nameOf(e.symbol))
+        const signal = toNotificationSignal(e, nameOf(e.symbol), result.quality_by_event?.[String(e.id)] ?? e.quality)
         if (inAppEnabled && e.entry_score >= minScore) {
           notify.signal(signal)
         } else {

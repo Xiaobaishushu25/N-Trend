@@ -7,6 +7,7 @@ pub mod report;
 pub mod research;
 pub mod review;
 pub mod score_scan;
+pub(crate) mod score_v3;
 pub mod store;
 pub mod structure;
 pub mod structure_study;
@@ -213,6 +214,7 @@ pub(super) fn evaluate_with_research_calendar(
         trend_score: None,
         a_score: None,
         b_score: None,
+        v3: None,
         features: Default::default(),
         contributions: vec![],
         explanations: vec![],

@@ -10,6 +10,7 @@ pub mod meta;
 pub mod notifications;
 pub mod quotes;
 pub mod review;
+mod retracement_shadow;
 pub mod settings;
 pub mod signals;
 pub mod symbols;
@@ -182,6 +183,7 @@ pub fn build_router(ctx: Arc<ServerContext>) -> Router {
             get(instances::list).post(instances::create),
         )
         .route("/trader/instances/comparison", get(instances::comparison))
+        .route("/trader/retracement-shadow", get(retracement_shadow::get))
         .route(
             "/trader/instances/:id/snapshot",
             get(instances::snapshot).layer(CompressionLayer::new()),

@@ -430,8 +430,19 @@ async fn warning_persistence_and_prediction_snapshot_are_identical_with_quality_
             .unwrap();
         let feature_hash: String = snapshot.try_get("", "feature_hash").unwrap();
         let features: String = snapshot.try_get("", "features_json").unwrap();
-        let saved = store::latest(&db, &[row]).await.unwrap();
+        let saved = store::display(&db, std::slice::from_ref(&row)).await;
         assert_eq!(saved.len(), usize::from(enabled));
+        if enabled {
+            let quality = &saved[&row.id];
+            let frozen = quality
+                .v3
+                .as_ref()
+                .expect("V3 must be saved with the warning");
+            assert_eq!(*frozen, score_v3::score(quality));
+            assert!(frozen.v3_clean.is_some());
+            assert!(frozen.v3_equal.is_some());
+            assert!(frozen.v3_two_factor.is_some());
+        }
         results.push((data, feature_hash, features));
     }
     assert_eq!(results[0], results[1]);

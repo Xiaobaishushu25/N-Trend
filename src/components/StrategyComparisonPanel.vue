@@ -21,6 +21,17 @@ const states: Record<string, string> = {
   expired: '过期', invalidated: '失效', missing_data: '缺行情',
   not_prospective: '首次已知结局',
 }
+const factorPairs = [
+  ['exclude_counter', '排除 60 分钟逆势'],
+  ['with_trend_only', '仅保留 60 分钟顺势'],
+  ['exclude_grade_c', '排除 C 级'],
+  ['exclude_low_dim_b', '排除 C 级后再筛 B 级低分'],
+] as const
+const trendNames = { with_trend: '顺势', mixed: '中性', counter: '逆势' }
+const factorRows = computed(() => {
+  const stats = run.value?.entry_factors?.stats
+  return stats ? factorPairs.map(([id, label]) => ({ id, label, ...stats[id] })) : []
+})
 </script>
 
 <template>
@@ -78,12 +89,38 @@ const states: Record<string, string> = {
         </div>
       </div>
       <p class="comparison-note">正差额表示该候选在已配对样本中更好。胜率只计完整结束交易；未结束、缺行情和行情跳号样本不会作为盈利样本，配对结果排除跳号信号。没有完整结果时显示“—”。</p>
+      <section v-if="run.entry_factors" class="factor-study" aria-label="原策略入场因子影子对比">
+        <strong>原策略入场因子影子对比</strong>
+        <p class="comparison-note">
+          使用同一盘口和常规退出，沿用批次 {{ run.entry_factors.min_risk_ticks }} tick 入场风险门槛。
+          B 级低分指 dim_b ≤ 3.5，该行以已排除 C 级的结果为比较基准。
+          等待或持有 {{ run.entry_factors.stats.waiting_or_open }} · 未形成完整成交 {{ run.entry_factors.stats.no_completed_entry }}
+          · 排除行情跳号 {{ run.entry_factors.stats.quote_gap_signals }}
+        </p>
+        <div class="table-scroll">
+          <table>
+            <thead><tr><th>入场规则</th><th>保留 / 跳过</th><th>缺因子</th><th>对照估算净额（元）</th><th>候选估算净额（元）</th><th>配对差额（元）</th></tr></thead>
+            <tbody><tr v-for="row in factorRows" :key="row.id">
+              <td>{{ row.label }}</td><td>{{ row.kept }} / {{ row.skipped }}</td><td>{{ row.missing }}</td>
+              <td>{{ row.kept + row.skipped ? money(row.baseline_net) : '—' }}</td>
+              <td>{{ row.kept + row.skipped ? money(row.candidate_net) : '—' }}</td>
+              <td :class="row.estimated_net_delta >= 0 ? 'positive' : 'negative'">
+                {{ row.kept + row.skipped ? money(row.estimated_net_delta) : '—' }}
+              </td>
+            </tr></tbody>
+          </table>
+        </div>
+      </section>
       <details v-if="run.recent.length">
-        <summary>最近信号的四组决策</summary>
+        <summary>最近信号的决策与因子</summary>
         <div class="table-scroll"><table>
-          <thead><tr><th>信号 / 合约</th><th>计划风险</th><th v-for="g in run.groups" :key="g.id">{{ g.label }}</th></tr></thead>
+          <thead><tr><th>信号 / 合约</th><th>计划风险</th><th v-if="run.entry_factors">60 分钟 / 形态等级 / B 分</th><th v-for="g in run.groups" :key="g.id">{{ g.label }}</th></tr></thead>
           <tbody><tr v-for="s in run.recent" :key="s.condition_id">
             <td>{{ s.event_id ?? '—' }} / {{ s.instrument_id }}</td><td>{{ number(s.risk_ticks) }} tick</td>
+            <td v-if="run.entry_factors" :title="s.entry_factor_evidence?.trend ? time(s.entry_factor_evidence.trend.bar.end_at) : undefined">
+              {{ s.entry_factor_evidence?.trend ? trendNames[s.entry_factor_evidence.trend.alignment] : '—' }}
+              / {{ s.entry_factor_evidence?.grade ?? '—' }} / {{ number(s.entry_factor_evidence?.dim_b, 1) }}
+            </td>
             <td v-for="v in s.variants" :key="v.id" :title="v.reason">{{ states[v.status] ?? v.status }}</td>
           </tr></tbody>
         </table></div>
@@ -111,6 +148,7 @@ th:first-child, td:first-child { text-align: left; }
 .paired-effects { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; margin-top: 14px; }
 .paired-effect { background: #f8fafc; border: 1px solid #e2e8f0; padding: 12px; border-radius: 7px; display: flex; flex-direction: column; gap: 5px; }
 .paired-effect span, .paired-effect small { font-size: 12px; color: #64748b; }.paired-effect strong { font-size: 17px; }
+.factor-study { margin-top: 20px; }
 summary { cursor: pointer; font-size: 12px; color: #475569; padding: 8px 0; }
 @media (max-width: 850px) { .paired-effects { grid-template-columns: 1fr; } }
 </style>

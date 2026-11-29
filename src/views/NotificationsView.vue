@@ -1,20 +1,31 @@
 <script setup lang="ts">
 import { onBeforeUnmount, onMounted, ref } from 'vue'
-import { api, onNotificationHistoryUpdated } from '../services/api'
+import { api, onNotificationCreated, onNotificationHistoryUpdated } from '../services/api'
 import type { NotificationHistoryItem } from '../types'
 import { manualLevelEventLabel, manualLevelPhaseLabel, manualLevelRoleLabel } from '../utils/manualLevel'
 
 const items = ref<NotificationHistoryItem[]>([])
 const loading = ref(true)
 const unlisteners: (() => void)[] = []
+let historyRevision = 0
+let receivedDuringLoad: Map<number, NotificationHistoryItem> | undefined
 
 async function loadHistory() {
   loading.value = true
+  const revision = historyRevision
+  const received = new Map<number, NotificationHistoryItem>()
+  receivedDuringLoad = received
   try {
-    items.value = await api.getNotificationHistory()
+    const history = await api.getNotificationHistory()
+    if (revision === historyRevision) {
+      const byId = new Map(history.map(item => [item.id, item]))
+      for (const item of received.values()) byId.set(item.id, item)
+      items.value = [...byId.values()].sort((a, b) => b.id - a.id)
+    }
   } catch {
-    items.value = []
+    // Preserve notifications received while the history request was in flight.
   } finally {
+    receivedDuringLoad = undefined
     loading.value = false
   }
 }
@@ -57,7 +68,15 @@ onMounted(async () => {
   try {
     unlisteners.push(
       await onNotificationHistoryUpdated((list) => {
+        historyRevision++
         items.value = list
+        loading.value = false
+      }),
+    )
+    unlisteners.push(
+      await onNotificationCreated((item) => {
+        receivedDuringLoad?.set(item.id, item)
+        items.value = [item, ...items.value.filter(previous => previous.id !== item.id)]
         loading.value = false
       }),
     )
@@ -156,6 +175,7 @@ onBeforeUnmount(() => {
               {{ levelLabelWithSuffix(item.signal.level) }} · {{ item.signal.grade }}
             </span>
             <span class="signal-score">评分 {{ item.signal.score.toFixed(2) }}</span>
+            <span v-if="item.kind === 'warning' || item.signal.v3_score != null" class="signal-score">V3 {{ item.signal.v3_score?.toFixed(1) ?? '—' }}</span>
             <span v-if="item.signal.time" class="signal-time">{{ item.signal.time }}</span>
           </div>
 

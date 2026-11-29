@@ -49,6 +49,7 @@ import {
 } from '@vicons/tabler'
 import { useLiveTraderStore } from '../stores/liveTrader'
 import StrategyComparisonPanel from '../components/StrategyComparisonPanel.vue'
+import RetracementShadowPanel from '../components/RetracementShadowPanel.vue'
 import P3RunnerComparisonPanel from '../components/P3RunnerComparisonPanel.vue'
 import P3V4ComparisonPanel from '../components/P3V4ComparisonPanel.vue'
 import P3StallComparisonPanel from '../components/P3StallComparisonPanel.vue'
@@ -1273,6 +1274,7 @@ function getSlippageInfo(fillPrice: number, plannedPrice?: number | null, direct
     <!-- 5. 视图主体内容区（浅色背景卡片流） -->
     <main class="trader-content-box">
       <section v-if="trader.activeTab === 'comparison'" class="tab-pane">
+        <RetracementShadowPanel />
         <template v-if="trader.currentStrategy?.strategy_id === 'n_p3_v1'">
           <P3V4ComparisonPanel v-if="trader.strategyComparison?.p3_v4"
             :comparison="trader.strategyComparison.p3_v4" />

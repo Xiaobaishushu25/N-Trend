@@ -21,7 +21,11 @@ fn age_seconds(event: &pattern_events::Model) -> Option<i64> {
         .map(|dt| (Local::now().naive_local() - dt).num_seconds())
 }
 
-fn notice(event: &pattern_events::Model, kind: &str) -> NewNotificationHistoryItem {
+fn notice(
+    event: &pattern_events::Model,
+    kind: &str,
+    v3_score: Option<f64>,
+) -> NewNotificationHistoryItem {
     let is_trigger = kind == "trigger";
     NewNotificationHistoryItem {
         kind: kind.to_string(),
@@ -48,6 +52,7 @@ fn notice(event: &pattern_events::Model, kind: &str) -> NewNotificationHistoryIt
             level: event.level.clone(),
             grade: event.grade.clone(),
             score: event.entry_score,
+            v3_score,
             entry: event.entry,
             stop: event.stop,
             target: event.target,
@@ -178,7 +183,18 @@ async fn deliver(ctx: &Arc<ServerContext>, task: &outbox::Delivery) -> Result<De
             } else {
                 "trigger"
             };
-            if let Some(saved) = outbox::persist_notice(&ctx.db, task, &notice(&e, kind)).await? {
+            let v3_score = if kind == "warning" {
+                n_core::quality::store::display(&ctx.db, std::slice::from_ref(&e))
+                    .await
+                    .get(&e.id)
+                    .and_then(|quality| quality.v3.as_ref())
+                    .and_then(|v3| v3.v3_clean)
+            } else {
+                None
+            };
+            if let Some(saved) =
+                outbox::persist_notice(&ctx.db, task, &notice(&e, kind, v3_score)).await?
+            {
                 ctx.realtime_hub
                     .broadcast(
                         ctx.next_event_seq(),

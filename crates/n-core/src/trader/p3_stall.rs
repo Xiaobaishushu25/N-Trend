@@ -168,8 +168,19 @@ impl P3StallBook {
         positions: &HashMap<String, ManagedPosition>,
         reason: &'static str,
     ) {
+        self.interrupt_for(positions, reason, None);
+    }
+
+    pub(super) fn interrupt_for(
+        &mut self,
+        positions: &HashMap<String, ManagedPosition>,
+        reason: &'static str,
+        dropped: Option<&ExecutionQuote>,
+    ) {
         for (id, row) in &mut self.0 {
-            if row.watching() && positions.get(id).is_some_and(|p| !p.is_closed) {
+            if row.watching() && positions.get(id).is_some_and(|p| !p.is_closed)
+                && dropped.is_none_or(|quote| row.accepts_quote(quote, quote.timestamp))
+            {
                 row.invalid = Some(reason.into());
             }
         }

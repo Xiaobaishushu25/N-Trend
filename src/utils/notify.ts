@@ -5,7 +5,7 @@ import { createApp, reactive } from 'vue'
 import AppNotificationHost from '../components/AppNotificationHost.vue'
 import { getCurrentWebviewWindow } from '@tauri-apps/api/webviewWindow'
 import { api } from '../services/api'
-import type { ManualLevelAlert } from '../types'
+import type { ManualLevelAlert, NotificationSignal } from '../types'
 
 export type NotifyType = 'success' | 'info' | 'warning' | 'error'
 
@@ -42,19 +42,7 @@ export interface NotifyItem {
   /** 本轮计时起点（用于悬停暂停时计算已流逝时间） */
   startedAt: number
   /** 结构化信号卡片内容；存在时优先以卡片形式展示 */
-  signal?: {
-    code: string
-    name: string
-    direction: string
-    level: string
-    grade: string
-    score: number
-    entry: number
-    stop: number
-    target: number
-    /** 通知时间（HH:mm）；未传入时自动取当前时间 */
-    time?: string
-  }
+  signal?: NotificationSignal
   /** 结构化入场价提醒内容：突出品种名称、方向与价格 */
   entryTrigger?: {
     symbol: string

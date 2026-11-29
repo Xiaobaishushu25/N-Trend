@@ -141,6 +141,7 @@ function fmtPrice(v: number): string {
                 <span class="ns-state-dot"></span>即将触发
               </span>
               <span class="ns-score">评分 <b>{{ item.signal.score.toFixed(2) }}</b></span>
+              <span v-if="item.signal.v3_score !== undefined" class="ns-score">V3 <b>{{ item.signal.v3_score?.toFixed(1) ?? '—' }}</b></span>
               <span class="ns-time">{{ item.signal.time }}</span>
             </div>
           </template>

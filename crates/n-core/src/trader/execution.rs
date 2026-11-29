@@ -35,6 +35,9 @@ mod execution_versions;
 #[path = "execution_settlement.rs"]
 mod execution_settlement;
 pub use execution_settlement::SettlementReply;
+#[path = "execution_retracement_shadow.rs"]
+mod execution_retracement_shadow;
+pub use execution_retracement_shadow::RetracementExecution;
 #[path = "execution_trade_time.rs"]
 mod execution_trade_time;
 #[path = "p3_stall.rs"]
@@ -612,6 +615,12 @@ struct ExecutionState {
 }
 
 impl ExecutionState {
+    fn interrupt_quote_shadows(&mut self) {
+        self.comparison.mark_quote_gap();
+        self.p3_runner.invalidate_active("quote_gap");
+        self.p3_stall.interrupt(&self.positions, "quote_gap");
+    }
+
     fn execution_error(&self) -> Option<&str> {
         self.persistence_error
             .as_deref()
@@ -907,6 +916,7 @@ impl ExecutionEngine {
         state.rebuild_indices();
         state.symbol_release_after.retain(|k, _| k.contains(':'));
         state.normalize_legacy_trade_times();
+        state.comparison.mark_quote_gap();
         state.p3_runner.invalidate_active("execution_restarted");
         state.p3_stall.interrupt(&state.positions, "execution_restarted");
         state.started_at = chrono::Utc::now().timestamp();
@@ -2463,20 +2473,32 @@ impl ExecutionEngine {
             .collect()
     }
 
+    /// A failed poll leaves the event cursor intact. Invalidate executable books
+    /// immediately, and let the next stream response establish continuity.
+    pub async fn market_poll_failed(&self) {
+        let mut s = self.state.lock().await;
+        s.quotes.clear();
+        if s.market_error.is_none() {
+            s.market_error = Some(MARKET_CONNECTION_ERROR.into());
+        }
+    }
+
     pub async fn market_unavailable(&self) {
         let mut s = self.state.lock().await;
-        if s.market_error.is_none() {
-            s.quote_gaps.push(self.now_utc().timestamp());
-            s.comparison.mark_quote_gap();
-            s.p3_runner.invalidate_active("quote_gap");
-            let state = &mut *s;
-            state.p3_stall.interrupt(&state.positions, "quote_gap");
-        }
+        // A provider disconnect can confirm loss after an earlier failed poll.
+        s.quote_gaps.push(self.now_utc().timestamp());
+        s.interrupt_quote_shadows();
         s.quotes.clear();
         s.market_error = Some(MARKET_CONNECTION_ERROR.into());
         if let Err(e) = self.save(&mut s) {
             tracing::error!("行情缺口状态保存失败: {e}");
         }
+    }
+
+    pub async fn shadow_quote_gap(&self) -> Result<()> {
+        let mut s = self.state.lock().await;
+        s.interrupt_quote_shadows();
+        self.save(&mut s)
     }
 
     /// A successful stream response proves transport recovery even when the
@@ -2498,10 +2520,7 @@ impl ExecutionEngine {
     pub async fn quote_gap_with_reason(&self, reason: &str) -> Result<()> {
         let mut s = self.state.lock().await;
         s.quote_gaps.push(self.now_utc().timestamp());
-        s.comparison.mark_quote_gap();
-        s.p3_runner.invalidate_active("quote_gap");
-        let state = &mut *s;
-        state.p3_stall.interrupt(&state.positions, "quote_gap");
+        s.interrupt_quote_shadows();
         let ids = s
             .orders
             .values()
@@ -3028,8 +3047,16 @@ impl ExecutionEngine {
         quotes.retain(|_, quote| {
             let expired = now.checked_sub(quote.timestamp)
                 .is_some_and(|age| age > EXECUTION_QUOTE_MAX_AGE_SECONDS);
-            if expired && now >= received_at && quote.valid_at(received_at) {
-                latched |= Self::latch_delayed_protection(state, quote);
+            if expired && quote.valid_at(quote.timestamp) {
+                // Neither live execution nor the time-dependent shadow policies
+                // can consume this book at the current decision time.
+                state.comparison.mark_quote_gap_for(Some(quote));
+                state.p3_runner.invalidate_active_for("quote_gap", Some(quote));
+                state.p3_stall.interrupt_for(&state.positions, "quote_gap", Some(quote));
+                state.quote_observations_dirty = true;
+                if now >= received_at && quote.valid_at(received_at) {
+                    latched |= Self::latch_delayed_protection(state, quote);
+                }
                 false
             } else {
                 true
@@ -3693,6 +3720,11 @@ impl ExecutionEngine {
         }
         Self::refresh_entry_funding_waits(&mut s);
         self.save(&mut s)
+    }
+
+    pub async fn update_entry_factor_history(&self, symbol: &str, bars: &[crate::analyze::model::Bar]) {
+        let mut state = self.state.lock().await;
+        state.comparison.update_factor_history(symbol, bars, self.now_utc().timestamp());
     }
 
     pub async fn on_price_update(

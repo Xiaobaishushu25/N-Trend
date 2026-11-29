@@ -283,6 +283,60 @@ fn trade(request: &Value, id: &str, volume: i32, price: f64) -> Value {
 }
 
 #[tokio::test]
+async fn retracement_shadow_links_real_fills_and_keeps_partial_exit_in_one_row() {
+    let counter = Counter::new();
+    let engine = counter.engine(ExecutionMode::FullAuto, 2);
+    ready(&engine, vec![], vec![]).await;
+    let warning = "2026-10-16 10:00:00";
+    let key = "PB0|up|2026-10-16 09:15:00|2026-10-16 09:30:00|2026-10-16 09:45:00|2026-10-16 10:00:00";
+    let keys = [key].into_iter().collect();
+    let id = engine
+        .register_condition_with_evidence(
+            Some(123),
+            "PB0",
+            "pb2611",
+            Dir::Up,
+            1010.0,
+            1000.0,
+            1020.0,
+            3.6,
+            warning,
+            Some(json!({
+                "symbol":"PB0", "direction":"up", "s0_ts":"2026-10-16 09:15:00",
+                "s1_ts":"2026-10-16 09:30:00", "s2_ts":"2026-10-16 09:45:00",
+                "warning_ts":warning
+            })),
+        )
+        .await
+        .unwrap();
+    let exclusions = HashSet::new();
+    assert!(engine.retracement_shadow_executions(&keys, &exclusions).await.is_empty());
+    quote(&engine, 1010.0).await;
+    let open = counter.inserts()[0].clone();
+    let opened = trade(&open, "open-shadow", 2, 1010.0);
+    let open_order = order(&open, "all_traded", 2);
+    ready(&engine, vec![open_order.clone()], vec![opened.clone()]).await;
+    age(&engine).await;
+    quote(&engine, 1020.0).await;
+    let close = counter.inserts()[1].clone();
+    let closed = trade(&close, "close-shadow", 1, 1020.0);
+    let orders = vec![open_order, order(&close, "all_traded", 1)];
+    let fills = vec![opened, closed];
+    ready(&engine, orders.clone(), fills.clone()).await;
+    ready(&engine, orders, fills).await;
+    let rows = engine.retracement_shadow_executions(&keys, &exclusions).await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].condition_id, id);
+    assert_eq!((rows[0].closed_lots, rows[0].remaining_lots), (1, 1));
+    assert!(rows[0].gross_yuan > 0.);
+    assert_eq!(rows[0].commission_cents, None);
+    assert!(engine.retracement_shadow_executions(
+        &keys, &[id.as_str()].into_iter().collect()).await.is_empty());
+    assert!(engine.retracement_shadow_executions(
+        &["123"].into_iter().collect(), &exclusions).await.is_empty());
+}
+
+#[tokio::test]
 async fn continuous_trailing_waits_for_first_fill_tracks_each_quote_and_survives_restart() {
     for (direction, sign) in [(Dir::Up, 1.0), (Dir::Down, -1.0)] {
         let counter = Counter::new();

@@ -351,7 +351,7 @@ pub(crate) async fn insert_warning_event(
             Dir::Up => candidate.entry - bars[candidate.warning_index].high,
             Dir::Down => bars[candidate.warning_index].low - candidate.entry,
         };
-        let evaluation = crate::quality::evaluate(
+        let mut evaluation = crate::quality::evaluate(
             &model,
             bars,
             tick,
@@ -359,6 +359,7 @@ pub(crate) async fn insert_warning_event(
             origin,
             &crate::quality::Rules::default(),
         );
+        evaluation.v3 = Some(crate::quality::score_v3::score(&evaluation));
         if let Err(error) = crate::quality::store::save(db, &evaluation).await {
             tracing::warn!(event_id = model.id, "保存独立形态评价失败: {error:#}");
         }

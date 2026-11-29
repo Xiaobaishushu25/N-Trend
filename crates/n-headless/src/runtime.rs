@@ -82,6 +82,28 @@ async fn handle_market_unavailable(quote_ctx: &ServerContext) {
     }
 }
 
+async fn handle_market_poll_failed(quote_ctx: &ServerContext) {
+    if let Some(manager) = quote_ctx.instances.get() {
+        for r in manager.all().await {
+            r.engine.market_poll_failed().await;
+        }
+    } else {
+        quote_ctx.execution_engine.market_poll_failed().await;
+    }
+}
+
+async fn handle_shadow_quote_gap(quote_ctx: &ServerContext) {
+    if let Some(manager) = quote_ctx.instances.get() {
+        for r in manager.all().await {
+            if let Err(e) = r.engine.shadow_quote_gap().await {
+                tracing::error!(instance_id = %r.definition.id, "影子行情缺口保存失败: {e}");
+            }
+        }
+    } else if let Err(e) = quote_ctx.execution_engine.shadow_quote_gap().await {
+        tracing::error!("影子行情缺口保存失败: {e}");
+    }
+}
+
 async fn dispatch_quote_events(
     quote_ctx: &ServerContext,
     events: Vec<(String, ExecutionQuote)>,
@@ -181,6 +203,7 @@ pub fn spawn_runtime_tasks(ctx: Arc<ServerContext>, close_scan_mode: CloseScanMo
     spawn_tq_warmup(ctx.clone());
     spawn_trader_stream(ctx.clone());
     spawn_execution(ctx.clone());
+    spawn_entry_factor_history(ctx.clone());
     spawn_p3_shadow_history(ctx.clone());
     crate::instance_runtime::spawn(ctx);
 }
@@ -220,6 +243,51 @@ fn spawn_chart_recovery_publisher(ctx: Arc<ServerContext>) {
                     broadcast_data_updated(&ctx, 0, 0).await;
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    });
+}
+
+fn spawn_entry_factor_history(ctx: Arc<ServerContext>) {
+    use n_core::analyze::model::Bar;
+    use n_core::storage::repo;
+    use n_core::trader::{instances::DEFAULT_INSTANCE, strategy::N_STRATEGY};
+    use std::collections::HashMap;
+
+    tokio::spawn(async move {
+        let mut applied = HashMap::<String, Arc<Vec<Bar>>>::new();
+        let mut timer = tokio::time::interval(Duration::from_secs(15));
+        timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            timer.tick().await;
+            if ctx.is_shutting_down.load(std::sync::atomic::Ordering::Relaxed) {
+                break;
+            }
+            let Some(manager) = ctx.instances.get() else {
+                continue;
+            };
+            let Ok(runtime) = manager.get(DEFAULT_INSTANCE).await else {
+                continue;
+            };
+            let engine = &runtime.engine;
+            if engine.definition().await.strategy_id != N_STRATEGY {
+                applied.clear();
+                continue;
+            }
+            let Ok(symbols) = repo::list_symbols(&ctx.db, true).await else {
+                continue;
+            };
+            for symbol in symbols {
+                let Ok(Ok(bars)) = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    ctx.services.shared_bars_for(&symbol.code, "60m"),
+                ).await else {
+                    continue;
+                };
+                if !applied.get(&symbol.code).is_some_and(|old| Arc::ptr_eq(old, &bars)) {
+                    engine.update_entry_factor_history(&symbol.code, &bars).await;
+                    applied.insert(symbol.code, bars);
+                }
             }
         }
     });
@@ -583,6 +651,9 @@ fn spawn_execution(ctx: Arc<ServerContext>) {
 
             if active_source != Some(quote_source) {
                 tracing::info!(?quote_source, "执行行情源已切换，重置事件流游标");
+                if active_source.is_some() {
+                    handle_shadow_quote_gap(&quote_ctx).await;
+                }
                 active_source = Some(quote_source);
                 stream_id.clear();
                 cursor = 0;
@@ -594,13 +665,23 @@ fn spawn_execution(ctx: Arc<ServerContext>) {
                     match tq.execution_events(&codes, cursor, &stream_id).await {
                         Ok(batch) => {
                             let received_at = chrono::Utc::now().timestamp();
-                            let restarted = !stream_id.is_empty()
-                                && batch["stream_id"]
-                                    .as_str()
-                                    .is_some_and(|id| id != stream_id);
-                            if batch["gap"].as_bool().unwrap_or(false) || restarted {
+                            let (Some(id), Some(gap), Some(next), Some(events)) = (
+                                batch["stream_id"].as_str().filter(|id| !id.is_empty()),
+                                batch["gap"].as_bool(),
+                                batch["latest_event_id"].as_u64(),
+                                batch["events"].as_array(),
+                            ) else {
+                                handle_market_poll_failed(&quote_ctx).await;
+                                tracing::warn!("天勤执行行情响应缺少事件流字段");
+                                tokio::time::sleep(Duration::from_secs(3)).await;
+                                continue;
+                            };
+                            let restarted = !stream_id.is_empty() && id != stream_id;
+                            if gap || restarted || next < cursor {
                                 let reason = if restarted {
                                     "天勤行情桥事件流已重启"
+                                } else if next < cursor {
+                                    "天勤行情源事件游标回退"
                                 } else {
                                     "天勤行情源事件缓存已覆盖未消费数据"
                                 };
@@ -610,15 +691,12 @@ fn spawn_execution(ctx: Arc<ServerContext>) {
                                 cursor = 0;
                                 continue;
                             }
-                            stream_id = batch["stream_id"].as_str().unwrap_or("").into();
-                            cursor = batch["latest_event_id"].as_u64().unwrap_or(0);
+                            stream_id = id.into();
+                            cursor = next;
                             handle_market_recovered(&quote_ctx).await;
 
-                            let events: Vec<(String, n_core::trader::model::ExecutionQuote)> = batch
-                                ["events"]
-                                .as_array()
-                                .into_iter()
-                                .flatten()
+                            let events: Vec<_> = events
+                                .iter()
                                 .map(|event| {
                                     let code = event["code"].as_str().unwrap_or("");
                                     (
@@ -633,7 +711,7 @@ fn spawn_execution(ctx: Arc<ServerContext>) {
                             dispatch_quote_events(&quote_ctx, events, received_at).await;
                         }
                         Err(e) => {
-                            handle_market_unavailable(&quote_ctx).await;
+                            handle_market_poll_failed(&quote_ctx).await;
                             tracing::warn!("天勤执行行情连接失败: {e}");
                             tokio::time::sleep(Duration::from_secs(3)).await;
                         }
@@ -655,7 +733,10 @@ fn spawn_execution(ctx: Arc<ServerContext>) {
                         Ok(batch) => {
                             let received_at = chrono::Utc::now().timestamp();
                             let restarted = !stream_id.is_empty() && batch.stream_id != stream_id;
-                            if batch.gap || restarted {
+                            let gap_event = batch.events.iter().any(|event| {
+                                matches!(event, n_core::trader::CtpMarketEvent::Gap { .. })
+                            });
+                            if batch.gap || restarted || gap_event {
                                 let reason = if restarted {
                                     "CTP行情桥事件流已重启"
                                 } else {
@@ -668,7 +749,11 @@ fn spawn_execution(ctx: Arc<ServerContext>) {
                                 continue;
                             }
                             stream_id = batch.stream_id;
-                            cursor = batch.latest_seq_id;
+                            // The server's high-water mark can exceed this page.
+                            cursor = batch
+                                .events
+                                .last()
+                                .map_or(batch.latest_seq_id, |event| event.seq_id());
                             handle_market_recovered(&quote_ctx).await;
 
                             let mut events = Vec::new();
@@ -716,7 +801,7 @@ fn spawn_execution(ctx: Arc<ServerContext>) {
                                         }
 
                                         if let Some(quote) = ev.to_execution_quote() {
-                                            if quote.valid_at(received_at) {
+                                            if quote.valid_at(quote.timestamp) {
                                                 events.push((quote.instrument_id.to_uppercase(), quote));
                                             }
                                         }
@@ -730,7 +815,7 @@ fn spawn_execution(ctx: Arc<ServerContext>) {
                             }
                         }
                         Err(e) => {
-                            handle_market_unavailable(&quote_ctx).await;
+                            handle_market_poll_failed(&quote_ctx).await;
                             tracing::warn!("CTP执行行情连接失败: {e}");
                             tokio::time::sleep(Duration::from_secs(2)).await;
                         }
@@ -1142,6 +1227,11 @@ async fn publish_scan_signals(ctx: &Arc<ServerContext>, res: &ScanResult) {
                     level: w.level.clone(),
                     grade: w.grade.clone(),
                     score: w.entry_score,
+                    v3_score: res
+                        .quality_by_event
+                        .get(&w.id)
+                        .and_then(|quality| quality.v3.as_ref())
+                        .and_then(|v3| v3.v3_clean),
                     entry: w.entry,
                     stop: w.stop,
                     target: w.target,
@@ -1178,6 +1268,7 @@ async fn publish_scan_signals(ctx: &Arc<ServerContext>, res: &ScanResult) {
                     level: t.level.clone(),
                     grade: t.grade.clone(),
                     score: t.entry_score,
+                    v3_score: None,
                     entry: t.entry,
                     stop: t.stop,
                     target: t.target,

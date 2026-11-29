@@ -15,6 +15,7 @@ function evaluate(source, requireMock = require) {
 }
 const utils = evaluate(fs.readFileSync('src/utils/signalQuality.ts', 'utf8'))
 const quality = { status: 'ok', quality_score: 67.1, morphology_score: 72, trend_score: 60, a_score: 80, b_score: 50, space_score: 20, origin: 'historical_recompute', rules_version: 'quality-rules-v1', features: { a_stall_bars: 4 }, contributions: [{ name: 'A段推动', score: 80, weight: .45, contribution: 36 }], explanations: ['A段末端停滞', '<script>bad</script>'], parameter_hash: 'param', input_hash: 'input' }
+const frozenV3 = { ...quality, origin: 'live_frozen', v3: { version: 'quality-v3-clean-research-01', v3_clean: 81.25, v3_equal: 79, v3_two_factor: 84, b_decay_observed: false } }
 
 test('display sorting puts unknowns last, keeps ties, and rejects NaN or insufficient data', () => {
   assert.equal(utils.qualityNumber({ status: 'missing_data', quality_score: 99 }), null)
@@ -36,6 +37,8 @@ test('quality card presents both scales, causal explanations and safely escapes 
   for (const text of ['旧入场 3.50', '72.0', '67.1', '0.31R', '历史快照重算', '最长停滞根数']) assert.ok(html.includes(text), text)
   assert.ok(!html.includes('<script>bad</script>'))
   assert.ok(html.includes('&lt;script&gt;'))
+  const frozen = await renderQuality({ quality: frozenV3, oldScore: 3.5 })
+  for (const text of ['V3 <b>81.3</b>', '等权 79.0', '双因子 84.0', '预警时冻结', '采用中性分']) assert.ok(frozen.includes(text), text)
 })
 test('missing and insufficient scores degrade explicitly; display switch hides the new card', async () => {
   assert.ok((await renderQuality({ oldScore: 3.1 })).includes('新评分未计算'))
@@ -50,15 +53,16 @@ test('scan sidecar enriches display without promoting old notification threshold
     if (name.includes('services/api')) return { api: { getActiveSingleBars: async () => [] } }
     if (name.includes('settings')) return { useSettingsStore: () => ({ clientSettings: { inAppNotificationEnabled: true, notificationMinScore: 3.5 } }) }
     if (name.includes('symbols')) return { useSymbolsStore: () => ({ symbols: [] }) }
-    if (name.includes('notify')) return { notify: { signal: x => notifications.push(['signal', x.score]), recordSignal: x => notifications.push(['record', x.score]) } }
+    if (name.includes('notify')) return { notify: { signal: x => notifications.push(['signal', x.score, x.v3_score]), recordSignal: x => notifications.push(['record', x.score, x.v3_score]) } }
     return {}
   })
   const options = exported.useScansStore, state = options.state()
   const event = { id: 1, symbol: 'L0', state: 'pending', direction: 'up', entry_score: 3.1 }
-  options.actions.applyScanResult.call(state, { signals: [event], new_warnings: [event], newly_triggered: [], quality_by_event: { 1: quality } })
+  options.actions.applyScanResult.call(state, { signals: [event], new_warnings: [event], newly_triggered: [], quality_by_event: { 1: frozenV3 } })
   assert.equal(state.latestSignals[0].quality.quality_score, 67.1)
+  assert.equal(state.latestSignals[0].quality.v3.v3_clean, 81.25)
   assert.equal(state.latest.signals[0].entry_score, 3.1)
-  assert.deepEqual(notifications, [['record', 3.1]])
+  assert.deepEqual(notifications, [['record', 3.1, 81.25]])
   await options.actions.refreshLatestSignals.call(state)
   assert.equal(state.latestSignals[0].quality.quality_score, 67.1)
 })

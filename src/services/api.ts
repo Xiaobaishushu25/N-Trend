@@ -344,3 +344,7 @@ export function onNotificationHistoryUpdated(
     cb(e.payload),
   )
 }
+
+export function onNotificationCreated(cb: (item: NotificationHistoryItem) => void) {
+  return listen<NotificationHistoryItem>('notification-created', (e) => cb(e.payload))
+}

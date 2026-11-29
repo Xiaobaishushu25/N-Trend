@@ -60,6 +60,125 @@ fn record(book: &ComparisonBook) -> &PairedSignal {
     book.runs[0].signals.values().next().unwrap()
 }
 
+fn hourly_bars(last: &str, rising: bool) -> Vec<crate::analyze::model::Bar> {
+    use crate::analyze::model::{Bar, DT};
+    let end = DT::from_bar_ts(last).unwrap();
+    (0..62)
+        .map(|i| {
+            let close = if rising {
+                100.0 + f64::from(i)
+            } else {
+                200.0 - f64::from(i)
+            };
+            Bar {
+                dt: end.add_minutes((i - 61) * 60),
+                open: close,
+                high: close,
+                low: close,
+                close,
+                volume: 1.0,
+                hold: 0.0,
+                rollover: false,
+            }
+        })
+        .collect()
+}
+
+#[test]
+fn entry_factor_comparisons_follow_original_signal_and_survive_archival() {
+    let at = crate::trader::candidates::parse_time("2026-10-20 10:00:00").unwrap();
+    let mut book = ComparisonBook::default();
+    let mut order = signal("b_low", at - 5, 10.0);
+    order.origin.instance_id = "default".into();
+    order.origin.strategy_id = super::super::strategy::N_STRATEGY.into();
+    book.register(&order, &ExecutionConfig::default(), at - 5);
+    book.attach_evidence(
+        &order.id,
+        serde_json::json!({
+            "grade": "B级", "entry_score_dims": "{\"dim_b\":3.5}"
+        }),
+    );
+    book.update_factor_history("PB0", &hourly_bars("2026-10-20 10:00:00", false), at);
+    // This quote breaks out but exceeds the common entry slippage tolerance.
+    book.advance(&quote(at + 1, 125.0), at + 1);
+    let recent = &book.summary()["runs"][0]["recent"][0]["entry_factor_evidence"];
+    assert_eq!(recent["trigger_quote_at"], at + 1);
+    assert_eq!(recent["trend"]["alignment"], "counter");
+    assert_eq!(recent["trend"]["bar"]["end_at"], at);
+    assert_eq!(recent["dim_b"], 3.5);
+    assert_eq!(record(&book).variants[1].status, "pending");
+
+    book.advance(&quote(at + 2, 100.0), at + 2);
+    book.advance(&quote(at + 3, 89.0), at + 3);
+    let summary = book.summary();
+    let stats = &summary["runs"][0]["entry_factors"]["stats"];
+    assert_eq!(stats["exclude_counter"]["skipped"], 1);
+    assert_eq!(stats["with_trend_only"]["skipped"], 1);
+    assert_eq!(stats["exclude_grade_c"]["kept"], 1);
+    assert_eq!(stats["exclude_low_dim_b"]["skipped"], 1);
+    assert!(
+        stats["exclude_counter"]["estimated_net_delta"]
+            .as_f64()
+            .unwrap()
+            > 0.0
+    );
+    assert_eq!(stats["exclude_grade_c"]["estimated_net_delta"], 0.0);
+
+    let path = std::env::temp_dir().join(format!(
+        "ntrend-entry-factors-{}.jsonl",
+        uuid::Uuid::new_v4()
+    ));
+    book.archive_completed(&path).unwrap();
+    let mut restored: ComparisonBook =
+        serde_json::from_slice(&serde_json::to_vec(&book).unwrap()).unwrap();
+    restored.archive_completed(&path).unwrap();
+    assert_eq!(restored.summary(), summary);
+    let archive = std::fs::read_to_string(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    assert_eq!(archive.lines().count(), 1);
+    let row: serde_json::Value = serde_json::from_str(&archive).unwrap();
+    assert_eq!(
+        row["signal"]["entry_factor_evidence"]["trigger_quote_at"],
+        at + 1
+    );
+}
+
+#[test]
+fn entry_factor_study_starts_a_new_batch_and_does_not_backfill_a_queued_trigger() {
+    let at = crate::trader::candidates::parse_time("2026-10-20 10:00:00").unwrap();
+    let mut book = ComparisonBook::default();
+    let config = ExecutionConfig::default();
+    book.register(&signal("legacy", at - 5, 10.0), &config, at - 5);
+    let mut order = signal("fresh", at - 5, 10.0);
+    order.origin.instance_id = "default".into();
+    order.origin.strategy_id = super::super::strategy::N_STRATEGY.into();
+    book.register(&order, &config, at - 5);
+    assert_eq!(book.runs.len(), 2);
+    book.attach_evidence(
+        &order.id,
+        serde_json::json!({"grade": "C级", "entry_score_dims": {"dim_b": 2.5}}),
+    );
+    book.update_factor_history("PB0", &hourly_bars("2026-10-20 10:00:00", true), at + 1);
+    book.advance(&quote(at + 1, 100.0), at + 2);
+    book.advance(&quote(at + 3, 89.0), at + 3);
+    let summary = book.summary();
+    let study = &summary["runs"][0];
+    let stats = &study["entry_factors"]["stats"];
+    assert!(summary["runs"][1]["entry_factors"].is_null());
+    assert!(study["recent"][0]["entry_factor_evidence"]["trend"].is_null());
+    assert_eq!(stats["exclude_counter"]["missing"], 1);
+    assert_eq!(stats["exclude_grade_c"]["skipped"], 1);
+    assert_eq!(stats["exclude_low_dim_b"]["kept"], 0);
+    assert_eq!(stats["exclude_low_dim_b"]["skipped"], 0);
+    assert_eq!(stats["exclude_low_dim_b"]["missing"], 0);
+
+    book.mark_quote_gap_for(Some(&quote(at + 3, 89.0)["PB2611"]));
+    assert_eq!(
+        book.summary()["runs"][0]["entry_factors"]["stats"]["exclude_counter"]["missing"],
+        1
+    );
+}
+
 #[test]
 fn four_lanes_freeze_inputs_skip_narrow_entries_and_keep_zero_exposure_distinct() {
     let now = ts("2026-10-20 10:00:00");

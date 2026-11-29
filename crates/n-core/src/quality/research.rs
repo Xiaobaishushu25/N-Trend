@@ -71,6 +71,7 @@ pub async fn run(args: Vec<String>) -> Result<()> {
         println!(
             "signal-quality factor-scan --input PREPARED/scan-input.jsonl --out NEW_DIRECTORY"
         );
+        println!("signal-quality score-v3 --db SNAPSHOT.sqlite --out NEW_DIRECTORY [--since \"YYYY-MM-DD HH:MM:SS\"] [--include-recomputed]");
         println!("signal-quality <audit|report|backfill|blind-export> (--backup snapshot.sqlite.gz | --db snapshot.sqlite) --out NEW_DIRECTORY [--rules rules.json] [--roundtrip-cost-ticks 2.5]\nsignal-quality blind-import --manifest blind-manifest.json --labels labels.json --out NEW_DIRECTORY\nsignal-quality annotate --manifest blind-manifest.json --audit audit.json --out NEW_DIRECTORY [--review-notes reviewed-notes.json]\nsignal-quality qualify --manifest blind-manifest.json --audit audit.json --labels previous-labels.json --out NEW_DIRECTORY\nsignal-quality structure-study --task qualification-task.json --labels v1-labels.json --audit audit.json --db frozen.sqlite --source-manifest manifest.json --out NEW_DIRECTORY\nsignal-quality score-scan --db frozen.sqlite --source-manifest manifest.json --out NEW_DIRECTORY\nbackfill always creates and writes its own isolated output copy; original input remains read-only.");
         return Ok(());
     }
@@ -85,6 +86,7 @@ pub async fn run(args: Vec<String>) -> Result<()> {
             "qualify",
             "structure-study",
             "score-scan",
+            "score-v3",
             "factor-scan"
         ]
         .contains(&command),
@@ -136,6 +138,15 @@ pub async fn run(args: Vec<String>) -> Result<()> {
     }
     if command == "score-scan" {
         return super::score_scan::run(&args, &out).await;
+    }
+    if command == "score-v3" {
+        let source = arg(&args, "--db").context("--db SNAPSHOT.sqlite required")?;
+        return super::score_v3::export(
+            Path::new(&source),
+            &out,
+            arg(&args, "--since").as_deref(),
+            args.iter().any(|arg| arg == "--include-recomputed"),
+        );
     }
     let rules = if let Some(path) = arg(&args, "--rules") {
         serde_json::from_slice::<Rules>(&std::fs::read(path)?)?

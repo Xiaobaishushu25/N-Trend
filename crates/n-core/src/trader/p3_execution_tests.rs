@@ -637,6 +637,28 @@ async fn p3_runner_comparison_continues_both_lanes_after_external_close() {
     assert_eq!(disconnected.summary(true)["unavailable"], 1);
     assert_eq!(disconnected.summary(true)["paired"], 0);
 
+    let gap_count = e.state.lock().await.quote_gaps.len();
+    e.market_poll_failed().await;
+    assert!(e.execution_error().await.is_some());
+    assert!(e.state.lock().await.quotes.is_empty());
+    assert_eq!(e.state.lock().await.quote_gaps.len(), gap_count);
+    assert_eq!(e.comparison_summary().await["p3_runner"]["active"], 1);
+    assert!(e.market_recovered().await);
+
+    let mut stale_replay = e.state.lock().await.clone();
+    let quoted_at = at + 2;
+    let mut stale = book(998., quoted_at);
+    stale.get_mut("PB2611").unwrap().instrument_id = "eb2701".into();
+    assert!(e
+        .consume_delayed_quotes(&mut stale_replay, &mut stale, Some(at + 32), at + 32)
+        .unwrap());
+    assert_eq!(stale_replay.p3_runner.summary(true)["active"], 1);
+    let mut stale = book(998., quoted_at);
+    assert!(e
+        .consume_delayed_quotes(&mut stale_replay, &mut stale, Some(at + 32), at + 32)
+        .unwrap());
+    assert_eq!(stale_replay.p3_runner.summary(true)["unavailable"], 1);
+
     let bars: Vec<Kline> = (0..46)
         .rev()
         .map(|n| Kline {

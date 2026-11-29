@@ -758,6 +758,7 @@ export interface NotificationSignal {
   level: string
   grade: string
   score: number
+  v3_score?: number | null
   entry: number
   stop: number
   target: number
@@ -1150,6 +1151,15 @@ export interface ExecutionOrdersPage {
   page_size: number
 }
 
+export interface EntryFactorPair {
+  kept: number
+  skipped: number
+  missing: number
+  baseline_net: number
+  candidate_net: number
+  estimated_net_delta: number
+}
+
 export interface StrategyComparisonSummary {
   p3_runner?: P3RunnerComparison
   p3_stall?: P3StallComparison
@@ -1172,10 +1182,33 @@ export interface StrategyComparisonSummary {
       win_rate_pct: number | null; avg_r: number | null; quote_gap_signals: number
     }>
     pairs: Array<{ base: string; candidate: string; matched_signals: number; gross_delta: number; estimated_net_delta: number }>
+    entry_factors?: {
+      version: string
+      min_risk_ticks: number
+      stats: {
+        waiting_or_open: number
+        no_completed_entry: number
+        quote_gap_signals: number
+        exclude_counter: EntryFactorPair
+        with_trend_only: EntryFactorPair
+        exclude_grade_c: EntryFactorPair
+        exclude_low_dim_b: EntryFactorPair
+      }
+    } | null
     recent: Array<{
       condition_id: string; event_id: number | null; instrument_id: string
       observed_at: number; risk_ticks: number | null; quote_gap_count: number
       variants: Array<{ id: string; status: string; reason: string }>
+      entry_factor_evidence?: {
+        trigger_quote_at: number
+        trend: {
+          alignment: 'with_trend' | 'mixed' | 'counter'
+          bar: { end_at: number; close: number; ema20: number; ema60: number }
+          available_at: number
+        } | null
+        grade: string | null
+        dim_b: number | null
+      } | null
     }>
   }>
 }
@@ -1444,6 +1477,14 @@ export interface SignalQualityDto {
   trend_score: number | null
   a_score: number | null
   b_score: number | null
+  v3?: {
+    version: string
+    v3_clean: number | null
+    v3_equal: number | null
+    v3_two_factor: number | null
+    factor_scores: [number | null, number | null, number | null, number | null]
+    b_decay_observed: boolean | null
+  } | null
   features: Record<string, number | null>
   contributions: { name: string; score: number; weight: number; contribution: number }[]
   explanations: string[]

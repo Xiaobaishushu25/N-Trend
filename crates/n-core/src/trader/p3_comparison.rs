@@ -230,7 +230,17 @@ impl P3RunnerBook {
     }
 
     pub fn invalidate_active(&mut self, reason: &str) {
-        for pair in self.pairs.values_mut().filter(|pair| pair.active()) {
+        self.invalidate_active_for(reason, None);
+    }
+
+    pub fn invalidate_active_for(&mut self, reason: &str, dropped: Option<&ExecutionQuote>) {
+        for pair in self.pairs.values_mut().filter(|pair| {
+            pair.active() && dropped.is_none_or(|quote| {
+                quote.instrument_id.eq_ignore_ascii_case(&pair.position.instrument_id)
+                    && quote.timestamp >= pair.registered_at
+                    && pair.last_quote_at.is_none_or(|at| quote.timestamp >= at)
+            })
+        }) {
             pair.invalid = Some(reason.into());
         }
     }

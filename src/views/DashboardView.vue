@@ -46,6 +46,7 @@ import { notify } from '../utils/notify'
 import { reportPerformance } from '../utils/performanceLog'
 import { openSymbolContextMenu } from '../utils/symbolMenu'
 import { usePlatform } from '../utils/platform'
+import { qualityText } from '../utils/signalQuality'
 import ReorderToggle from '../components/ReorderToggle.vue'
 import type { GroupRow, MarketSnapshot, PatternEvent, PrecloseCandidate, PrecloseSignal, SingleBarEvent, SymbolRow } from '../types'
 
@@ -180,6 +181,24 @@ function bestSignal(signals: PatternEvent[]): PatternEvent | null {
   })[0]
 }
 
+const activeSignalsBySymbol = computed(() => {
+  const bySymbol = new Map<string, PatternEvent[]>()
+  for (const signal of scansStore.latestSignals) {
+    const signals = bySymbol.get(signal.symbol) ?? []
+    signals.push(signal)
+    bySymbol.set(signal.symbol, signals)
+  }
+  return bySymbol
+})
+
+watch([activeSignalsBySymbol, listDragging], ([bySymbol, dragging]) => {
+  if (dragging) return
+  rows.value = rows.value.map(row => ({
+    ...row,
+    signal: bestSignal(bySymbol.get(row.symbol.code) ?? []),
+  }))
+})
+
 async function loadAll() {
   const started = performance.now()
   reportPerformance('dashboard_load_started', started)
@@ -210,8 +229,8 @@ async function loadAll() {
       reportPerformance('dashboard_rows_ready', performance.now() - started, { rows: rows.value.length })
     }
     // 信号（缓存秒级）与行情快照并行，互不阻塞
-    const [signals, snapshots, preclose, candidates, activeSingleBars] = await Promise.all([
-      scansStore.refreshLatestSignals().then(() => scansStore.latestSignals),
+    const [, snapshots, preclose, candidates, activeSingleBars] = await Promise.all([
+      scansStore.refreshLatestSignals(),
       api.getMarketSnapshot().catch(() => [] as MarketSnapshot[]),
       api.getActivePrecloseSignals().catch(() => [] as PrecloseSignal[]),
       api.getActivePrecloseCandidates().catch(() => [] as PrecloseCandidate[]),
@@ -223,12 +242,7 @@ async function loadAll() {
     }
     precloseSignals.value = preclose.filter((s) => isPrecloseWithinRetention(s))
     precloseCandidates.value = candidates.filter((c) => isPrecloseWithinRetention(c))
-    const bySymbol = new Map<string, PatternEvent[]>()
-    for (const s of signals) {
-      const arr = bySymbol.get(s.symbol) || []
-      arr.push(s)
-      bySymbol.set(s.symbol, arr)
-    }
+    const bySymbol = activeSignalsBySymbol.value
     const byCode = new Map(snapshots.map((s) => [s.code, s]))
     const list = symbols.map((sym) => {
       const snap = byCode.get(sym.code)
@@ -969,11 +983,11 @@ const columns: DataTableColumns<WatchRow> = [
   {
     title: '评分',
     key: 'score',
-    width: 72,
+    width: 114,
     align: 'right',
     render: (r) =>
       r.signal
-        ? h('span', { class: 'cell-score' }, r.signal.entry_score.toFixed(2))
+        ? h('span', { class: 'cell-score' }, `${r.signal.entry_score.toFixed(2)} · V3 ${qualityText(r.signal.quality?.v3?.v3_clean)}`)
         : h('span', { class:'cell-empty' }, '—')
       // placeholder,
   },

@@ -132,6 +132,40 @@ class ExecutionBooks(unittest.TestCase):
 
 
 class StreamHealth(unittest.IsolatedAsyncioTestCase):
+    async def test_http_failure_retains_cursor_but_sdk_reconnect_changes_stream(self):
+        w = ExecutionBooks().worker()
+        w._handle_cmd("subscribe_execution", {"mapping": {"EG0": "KQ.m@DCE.eg"}})
+        old_stream = w.execution_stream_id
+        cursor = w.execution_seq
+        payload = {"symbols": ["EG0"], "stream_id": old_stream, "after_id": cursor, "wait_seconds": 0}
+
+        async def read():
+            return payload
+
+        def busy(*_):
+            raise RuntimeError("subscribe request timed out")
+
+        with patch.object(bridge, "worker", w):
+            w.exec_cmd = busy
+            response = await bridge.handle_execution_events(types.SimpleNamespace(json=read))
+            self.assertEqual(response.status, 503)
+            w.exec_cmd = lambda *_: None
+            w.quotes["DCE.eg2701"].datetime = "2026-10-27 23:00:00.100000"
+            w._pump_update(0)
+            response = await bridge.handle_execution_events(types.SimpleNamespace(json=read))
+            data = json.loads(response.body)
+            self.assertEqual(data["stream_id"], old_stream)
+            self.assertFalse(data["gap"])
+            self.assertEqual([evt["id"] for evt in data["events"]], [cursor + 1])
+            w._clear_runtime_state()
+            w._restore_subscriptions()
+            w._publish_execution_quotes()
+            response = await bridge.handle_execution_events(types.SimpleNamespace(json=read))
+            data = json.loads(response.body)
+            self.assertNotEqual(data["stream_id"], old_stream)
+            self.assertEqual(data["latest_event_id"], 1)
+            self.assertEqual(len(data["events"]), 1)
+
     async def test_reset_and_direct_poll_route_one_book_for_shared_subscriptions(self):
         w = ExecutionBooks().worker()
         w._handle_cmd("subscribe_execution", {"mapping": {"EG0": "KQ.m@DCE.eg", "EG2701": "DCE.eg2701"}})

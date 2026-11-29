@@ -11,6 +11,16 @@ pub struct QualityContribution {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct V3ScoreDto {
+    pub version: String,
+    pub v3_clean: Option<f64>,
+    pub v3_equal: Option<f64>,
+    pub v3_two_factor: Option<f64>,
+    pub factor_scores: [Option<f64>; 4],
+    pub b_decay_observed: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct SignalQualityDto {
     pub event_id: i64,
     pub event_key: String,
@@ -28,6 +38,8 @@ pub struct SignalQualityDto {
     pub trend_score: Option<f64>,
     pub a_score: Option<f64>,
     pub b_score: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub v3: Option<V3ScoreDto>,
     pub features: BTreeMap<String, Option<f64>>,
     pub contributions: Vec<QualityContribution>,
     pub explanations: Vec<String>,

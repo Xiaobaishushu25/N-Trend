@@ -10,6 +10,10 @@ use super::model::ExecutionQuote;
 use super::overnight::check_pre_close_checkpoint;
 use crate::analyze::outcome::{NO_FOLLOW_BAR, NO_FOLLOW_MFE_R, TIME_HORIZON_BARS};
 
+#[path = "comparison_entry_factors.rs"]
+mod entry_factors;
+use entry_factors::{baseline_lane, EntryFactorEvidence, EntryFactorStats, HourlyHistory};
+
 pub const COMPARISON_VERSION: &str = "paired-quote-v3-shared-policy";
 pub const COST_TICKS: f64 = 2.5;
 pub const FILTER_TICKS: u32 = 10;
@@ -25,6 +29,8 @@ pub struct ExperimentDefinition {
     pub extra_roundtrip_cost_ticks: f64,
     pub close_minutes_before: u32,
     pub basis: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry_factor_version: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -248,6 +254,8 @@ pub struct PairedSignal {
     pub last_quote: Option<(i64, f64, f64, f64)>,
     pub quote_gap_count: usize,
     pub variants: Vec<VariantTrade>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    entry_factor_evidence: Option<EntryFactorEvidence>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -264,6 +272,8 @@ struct RunArchive {
     groups: Vec<VariantStats>,
     pairs: Vec<PairedEffect>,
     recent: Vec<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    entry_factors: Option<EntryFactorStats>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -272,9 +282,24 @@ pub struct ComparisonBook {
     pub runs: Vec<ComparisonRun>,
     #[serde(default)]
     pub archive_error: Option<String>,
+    #[serde(skip)]
+    hourly: BTreeMap<String, HourlyHistory>,
 }
 
 impl ComparisonBook {
+    pub(super) fn update_factor_history(
+        &mut self,
+        symbol: &str,
+        bars: &[crate::analyze::model::Bar],
+        now: i64,
+    ) {
+        let mut history = HourlyHistory::from_bars(bars, now);
+        if let Some(previous) = self.hourly.get(symbol) {
+            history.preserve_availability(previous);
+        }
+        self.hourly.insert(symbol.to_owned(), history);
+    }
+
     pub fn register(&mut self, condition: &ConditionOrder, cfg: &ExecutionConfig, now: i64) {
         if self
             .runs
@@ -283,10 +308,16 @@ impl ComparisonBook {
         {
             return;
         }
-        let signature = format!(
+        let factor_study = condition.origin.instance_id == super::instances::DEFAULT_INSTANCE
+            && condition.origin.strategy_id == super::strategy::N_STRATEGY;
+        let mut signature = format!(
             "{COMPARISON_VERSION}:{}",
             serde_json::to_string(cfg).unwrap()
         );
+        if factor_study {
+            signature.push(':');
+            signature.push_str(entry_factors::VERSION);
+        }
         let hash = blake3::hash(signature.as_bytes()).to_hex().to_string();
         if !self
             .runs
@@ -306,10 +337,25 @@ impl ComparisonBook {
                     extra_roundtrip_cost_ticks: COST_TICKS,
                     close_minutes_before: 2,
                     basis: "同信号盘口影子推演；首手1R兑现，次手1.6R起回撤0.8R连续追踪；不模拟五万元组合保证金和排队成交".into(),
+                    entry_factor_version: factor_study.then(|| entry_factors::VERSION.into()),
                 },
                 signals: BTreeMap::new(),
                 archive: RunArchive::default(),
             });
+        }
+        let mut variants = vec![
+            VariantTrade::new("base_hold", "原规则·常规退出", 0, false),
+            VariantTrade::new("filter_hold", "10 tick·常规退出", FILTER_TICKS, false),
+            VariantTrade::new("base_flat", "原规则·收盘前清仓", 0, true),
+            VariantTrade::new("filter_flat", "10 tick·收盘前清仓", FILTER_TICKS, true),
+        ];
+        if factor_study && !matches!(cfg.min_entry_risk_ticks, 0 | FILTER_TICKS) {
+            variants.push(VariantTrade::new(
+                baseline_lane(cfg.min_entry_risk_ticks),
+                "因子实验基线·常规退出",
+                cfg.min_entry_risk_ticks,
+                false,
+            ));
         }
         self.runs.last_mut().unwrap().signals.insert(
             condition.id.clone(),
@@ -324,12 +370,8 @@ impl ComparisonBook {
                 last_bar: Some(condition.warning_bar_ts.clone()),
                 last_quote: None,
                 quote_gap_count: 0,
-                variants: vec![
-                    VariantTrade::new("base_hold", "原规则·常规退出", 0, false),
-                    VariantTrade::new("filter_hold", "10 tick·常规退出", FILTER_TICKS, false),
-                    VariantTrade::new("base_flat", "原规则·收盘前清仓", 0, true),
-                    VariantTrade::new("filter_flat", "10 tick·收盘前清仓", FILTER_TICKS, true),
-                ],
+                variants,
+                entry_factor_evidence: None,
             },
         );
     }
@@ -361,6 +403,9 @@ impl ComparisonBook {
     ) -> bool {
         let mut changed = false;
         for run in &mut self.runs {
+            let min_ticks = run.definition.execution_config.min_entry_risk_ticks;
+            let factor_study = run.definition.entry_factor_version.as_deref()
+                == Some(entry_factors::VERSION);
             for record in run.signals.values_mut() {
                 if !record
                     .variants
@@ -413,6 +458,18 @@ impl ComparisonBook {
                 if record.last_quote.is_some_and(|old| q.timestamp < old.0) {
                     continue;
                 }
+                let sign = if record.condition.direction == "up" { 1.0 } else { -1.0 };
+                if factor_study
+                    && record.entry_factor_evidence.is_none()
+                    && record.variants.iter().any(|lane| lane.id == baseline_lane(min_ticks) && lane.status == "pending")
+                    && record.condition.risk / q.tick + 1e-6 >= f64::from(min_ticks)
+                    && (q.last - record.condition.entry_price) * sign >= 0.0
+                {
+                    record.entry_factor_evidence = Some(EntryFactorEvidence::freeze(
+                        record, q.timestamp, self.hourly.get(&record.condition.symbol),
+                    ));
+                    changed = true;
+                }
                 record.last_quote = Some(frame);
                 for lane in &mut record.variants {
                     lane.update(&record.condition, q, now, repeated);
@@ -457,8 +514,16 @@ impl ComparisonBook {
     }
 
     pub fn mark_quote_gap(&mut self) {
+        self.mark_quote_gap_for(None);
+    }
+
+    pub fn mark_quote_gap_for(&mut self, dropped: Option<&ExecutionQuote>) {
         for signal in self.runs.iter_mut().flat_map(|r| r.signals.values_mut()) {
-            if signal
+            if dropped.is_none_or(|quote| {
+                quote.instrument_id.eq_ignore_ascii_case(&signal.condition.instrument_id)
+                    && quote.timestamp >= signal.observed_at
+                    && signal.last_quote.is_none_or(|old| quote.timestamp >= old.0)
+            }) && signal
                 .variants
                 .iter()
                 .any(|v| v.status == "open" || v.status == "pending")
@@ -568,6 +633,10 @@ impl ComparisonBook {
             for pair in &mut run.archive.pairs {
                 pair.add(&record);
             }
+            if let Some(lane) = entry_factor_lane(&run.definition, &record) {
+                run.archive.entry_factors.get_or_insert_with(EntryFactorStats::default)
+                    .add(&record, lane);
+            }
             run.archive.signals += 1;
             run.archive.recent.push(signal_brief(&record));
             run.archive
@@ -596,17 +665,34 @@ impl ComparisonBook {
             recent.truncate(12);
             let mut pairs=if run.archive.pairs.is_empty(){pair_definitions()}else{run.archive.pairs.clone()};
             for record in run.signals.values(){for pair in &mut pairs{pair.add(record);}}
-            serde_json::json!({"definition":run.definition,"signals":run.archive.signals+run.signals.len(),"groups":groups,"recent":recent,"pairs":pairs})
+            let entry_factors = run.definition.entry_factor_version.as_ref().map(|version| {
+                let min_risk_ticks = run.definition.execution_config.min_entry_risk_ticks;
+                let mut stats = run.archive.entry_factors.clone().unwrap_or_default();
+                for record in run.signals.values() {
+                    if let Some(lane) = entry_factor_lane(&run.definition, record) {
+                        stats.add(record, lane);
+                    }
+                }
+                serde_json::json!({"version":version,"min_risk_ticks":min_risk_ticks,"stats":stats})
+            });
+            serde_json::json!({"definition":run.definition,"signals":run.archive.signals+run.signals.len(),"groups":groups,"recent":recent,"pairs":pairs,"entry_factors":entry_factors})
         }).collect();
         serde_json::json!({"active_run":self.active_run,"archived_runs":self.runs.len().saturating_sub(20),"runs":runs,"archive_error":self.archive_error,
             "basis":"四组均为同信号盘口影子推演；真实成交单独统计；成本为盘口之外额外2.5 tick假设；未模拟资金容量"})
     }
 }
 
+fn entry_factor_lane<'a>(definition: &ExperimentDefinition, signal: &'a PairedSignal) -> Option<&'a VariantTrade> {
+    definition.entry_factor_version.as_ref()?;
+    let id = baseline_lane(definition.execution_config.min_entry_risk_ticks);
+    signal.variants.iter().find(|lane| lane.id == id)
+}
+
 fn signal_brief(s: &PairedSignal) -> serde_json::Value {
     serde_json::json!({"condition_id":s.condition.id,"event_id":s.condition.event_id,"instrument_id":s.condition.instrument_id,
         "observed_at":s.observed_at,"risk_ticks":s.planned_risk_ticks,"quote_gap_count":s.quote_gap_count,
-        "variants":s.variants.iter().map(|v|serde_json::json!({"id":v.id,"status":v.status,"reason":v.reason})).collect::<Vec<_>>()})
+        "entry_factor_evidence":s.entry_factor_evidence,
+        "variants":s.variants.iter().filter(|v|v.id != "entry_factor_baseline").map(|v|serde_json::json!({"id":v.id,"status":v.status,"reason":v.reason})).collect::<Vec<_>>()})
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
