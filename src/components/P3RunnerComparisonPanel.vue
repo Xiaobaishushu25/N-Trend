@@ -16,6 +16,7 @@ const reasons: Record<string, string> = {
   quote_gap: '行情中断', atr_unavailable: '缺已收盘 ATR', execution_restarted: '服务重启，行情不连续',
   risk_budget: '实盘风险预算复核未通过', unavailable_close_book: '触发时缺可成交盘口',
   entry_time_corrected: '开仓时间校正，影子路径不完整',
+  bar_gap: '缺已收盘的持仓 K 线', quote_buffer_overflow: '等待 K 线时盘口缓存已满',
   stop: '初始止损', pre_holiday: '节前退出', pre_weekend: '周末前退出',
   time_exit: '持仓超时', no_follow: '无跟随', contract_expiry: '合约到期退出', pre_calendar_end: '日历到期退出',
   trailing: '追踪止盈', breakeven: '保本退出',

@@ -203,7 +203,7 @@ pub(super) struct EntryFactorStats {
 
 impl EntryFactorStats {
     pub(super) fn add(&mut self, signal: &PairedSignal, lane: &VariantTrade) {
-        if signal.quote_gap_count > 0 {
+        if signal.variant_has_gap(lane) {
             self.quote_gap_signals += 1;
             return;
         }

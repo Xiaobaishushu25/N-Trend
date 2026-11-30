@@ -536,6 +536,12 @@ struct ExecutionState {
     strategy_states: SharedState<HashMap<String, serde_json::Value>>,
     strategy_bars: HashMap<String, String>,
     quote_gaps: SharedState<Vec<i64>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    shadow_gap_since: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    shadow_market_checkpoint: Option<i64>,
+    #[serde(skip)]
+    shadow_restart_at: Option<i64>,
     paused: bool,
     strategy_error: Option<String>,
     conditions: SharedState<HashMap<String, ConditionOrder>>,
@@ -615,10 +621,37 @@ struct ExecutionState {
 }
 
 impl ExecutionState {
-    fn interrupt_quote_shadows(&mut self) {
-        self.comparison.mark_quote_gap();
-        self.p3_runner.invalidate_active("quote_gap");
-        self.p3_stall.interrupt(&self.positions, "quote_gap");
+    fn has_quote_shadows(&self) -> bool {
+        !self.p3_runner.contracts().is_empty()
+            || !self.comparison.contracts().is_empty()
+            || !self.p3_stall_history_symbols().is_empty()
+    }
+
+    fn interrupt_quote_shadows(&mut self, reason: &'static str, gap: &super::shadow_market::QuoteGap<'_>) {
+        self.comparison.mark_gap(gap);
+        self.p3_runner.invalidate_gap(reason, gap);
+        self.p3_stall.interrupt_gap(&self.positions, reason, gap);
+    }
+
+    fn begin_shadow_gap(&mut self, since: Option<i64>) {
+        if let Some(since) = since {
+            self.shadow_gap_since = Some(self.shadow_gap_since.map_or(since, |old| old.min(since)));
+        } else {
+            self.shadow_gap_since = None;
+            self.interrupt_quote_shadows("quote_gap", &super::shadow_market::QuoteGap::Unknown);
+        }
+    }
+
+    fn finish_shadow_gaps(&mut self, through: i64) -> bool {
+        let gap = self.shadow_gap_since.take();
+        let restart = self.shadow_restart_at.take();
+        if let Some(since) = gap {
+            self.interrupt_quote_shadows("quote_gap", &super::shadow_market::QuoteGap::Interval { since, through });
+        }
+        if let Some(since) = restart {
+            self.interrupt_quote_shadows("execution_restarted", &super::shadow_market::QuoteGap::Interval { since, through });
+        }
+        gap.is_some() || restart.is_some()
     }
 
     fn execution_error(&self) -> Option<&str> {
@@ -916,10 +949,15 @@ impl ExecutionEngine {
         state.rebuild_indices();
         state.symbol_release_after.retain(|k, _| k.contains(':'));
         state.normalize_legacy_trade_times();
-        state.comparison.mark_quote_gap();
-        state.p3_runner.invalidate_active("execution_restarted");
-        state.p3_stall.interrupt(&state.positions, "execution_restarted");
         state.started_at = chrono::Utc::now().timestamp();
+        if store.is_some() && state.has_quote_shadows() {
+            let through = state.started_at;
+            let checkpoint = state.shadow_market_checkpoint;
+            state.interrupt_quote_shadows("execution_restarted", &super::shadow_market::QuoteGap::Restart { through, checkpoint });
+            if state.has_quote_shadows() {
+                state.shadow_restart_at = Some(through);
+            }
+        }
         state.unresolved_open_observed_at = state.positions.values()
             .filter(|pos| !pos.is_closed && pos.volume > 0
                 && super::candidates::parse_time(&pos.open_ts).is_err())
@@ -1179,6 +1217,11 @@ impl ExecutionEngine {
         let mut symbols = state.p3_runner.history_symbols();
         symbols.extend(state.p3_stall_history_symbols());
         symbols
+    }
+
+    pub async fn p3_shadow_history_due(&self, now: i64) -> std::collections::BTreeSet<String> {
+        let state = self.state.lock().await;
+        state.p3_runner.history_due(now).into_iter().map(str::to_owned).collect()
     }
 
     pub async fn on_p3_shadow_history(&self, symbol: &str, raw: &[crate::fetch::kline::Kline]) -> Result<()> {
@@ -2484,10 +2527,14 @@ impl ExecutionEngine {
     }
 
     pub async fn market_unavailable(&self) {
+        self.market_unavailable_since(None).await;
+    }
+
+    pub async fn market_unavailable_since(&self, since: Option<i64>) {
         let mut s = self.state.lock().await;
         // A provider disconnect can confirm loss after an earlier failed poll.
         s.quote_gaps.push(self.now_utc().timestamp());
-        s.interrupt_quote_shadows();
+        s.begin_shadow_gap(since);
         s.quotes.clear();
         s.market_error = Some(MARKET_CONNECTION_ERROR.into());
         if let Err(e) = self.save(&mut s) {
@@ -2495,10 +2542,23 @@ impl ExecutionEngine {
         }
     }
 
-    pub async fn shadow_quote_gap(&self) -> Result<()> {
+    pub async fn shadow_quote_gap(&self, since: Option<i64>) -> Result<()> {
         let mut s = self.state.lock().await;
-        s.interrupt_quote_shadows();
+        s.begin_shadow_gap(since);
         self.save(&mut s)
+    }
+
+    pub async fn record_shadow_market_checkpoint(&self, at: i64) -> Result<()> {
+        let mut s = self.state.lock().await;
+        if s.shadow_gap_since.is_none()
+            && s.shadow_restart_at.is_none()
+            && s.shadow_market_checkpoint.is_none_or(|previous| at > previous)
+            && s.has_quote_shadows()
+        {
+            s.shadow_market_checkpoint = Some(at);
+            self.save(&mut s)?;
+        }
+        Ok(())
     }
 
     /// A successful stream response proves transport recovery even when the
@@ -2506,6 +2566,11 @@ impl ExecutionEngine {
     /// gaps, release latched exits, or clear broker/persistence/strategy errors.
     pub async fn market_recovered(&self) -> bool {
         let mut s = self.state.lock().await;
+        if s.finish_shadow_gaps(self.now_utc().timestamp()) {
+            if let Err(error) = self.save(&mut s) {
+                tracing::error!(%error, "影子行情恢复状态保存失败");
+            }
+        }
         if s.market_error.as_deref() == Some(MARKET_CONNECTION_ERROR) {
             s.market_error = None;
             return true;
@@ -2518,9 +2583,23 @@ impl ExecutionEngine {
     }
 
     pub async fn quote_gap_with_reason(&self, reason: &str) -> Result<()> {
+        self.quote_gap_since(reason, None).await
+    }
+
+    pub async fn quote_gap_since(&self, reason: &str, since: Option<i64>) -> Result<()> {
         let mut s = self.state.lock().await;
+        s.begin_shadow_gap(since);
+        self.latch_market_gap(&mut s, reason)
+    }
+
+    pub async fn quote_queue_gap(&self, dropped: &HashMap<String, i64>) -> Result<()> {
+        let mut s = self.state.lock().await;
+        s.interrupt_quote_shadows("quote_gap", &super::shadow_market::QuoteGap::Dropped(dropped));
+        self.latch_market_gap(&mut s, "本实例行情消费队列已满")
+    }
+
+    fn latch_market_gap(&self, s: &mut ExecutionState, reason: &str) -> Result<()> {
         s.quote_gaps.push(self.now_utc().timestamp());
-        s.interrupt_quote_shadows();
         let ids = s
             .orders
             .values()
@@ -2542,7 +2621,7 @@ impl ExecutionEngine {
                 continue;
             };
             let reference = condition.stop_price;
-            Self::latch_exit(&mut s, &id, "market_gap", reference, true);
+            Self::latch_exit(s, &id, "market_gap", reference, true);
             affected += 1;
         }
         // Recover transport health on the next fresh quote. The affected tasks
@@ -2552,7 +2631,7 @@ impl ExecutionEngine {
             "执行行情事件不连续（{reason}），{affected} 个未完成任务已停止补仓并锁定风险退出，等待新行情恢复"
         ));
         tracing::warn!(reason, affected, "执行行情缺口，已锁定未完成任务");
-        self.save(&mut s)
+        self.save(s)
     }
 
     pub async fn on_quote_batch(&self, events: Vec<(String, ExecutionQuote)>) -> Result<()> {
@@ -3012,6 +3091,7 @@ impl ExecutionEngine {
                     pos.trailing_grade = pos.trailing_grade.max(2);
                 }
                 if let Some((reason, volume)) = update.close {
+                    let first_exit = !s.closes.contains_key(&cond.id);
                     must_persist |= Self::latch_exit_quantity(
                         &mut s,
                         &cond.id,
@@ -3023,6 +3103,9 @@ impl ExecutionEngine {
                         },
                         volume,
                     );
+                    if first_exit {
+                        s.p3_runner.on_v4_exit_trigger(&cond.id, &reason, q.timestamp, Some(&q));
+                    }
                 }
             }
             s.positions.insert(cond.id, pos);

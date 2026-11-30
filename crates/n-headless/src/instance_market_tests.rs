@@ -97,9 +97,9 @@ async fn stalled_instance_publication_does_not_block_its_quotes_or_another_accou
     for round in 0..8 {
         for r in &instances {
             r.quote_tx
-                .send(vec![n_core::trader::model::ReceivedExecutionQuote {
+                .send(n_core::trader::instances::QuoteBatch { events: vec![n_core::trader::model::ReceivedExecutionQuote {
                     symbol: "PB0".into(), quote: q.clone(), received_at: q.timestamp,
-                }; 16])
+                }; 16], checkpoint: None })
                 .await
                 .unwrap();
         }
@@ -128,7 +128,7 @@ async fn stalled_instance_publication_does_not_block_its_quotes_or_another_accou
             128
         );
         assert_eq!(r.quote_tx.capacity(), 64);
-        assert!(!r.quote_gap.load(Ordering::Relaxed));
+        assert!(r.quote_gap.lock().await.is_empty());
         assert!(r.engine.get_trade_history().await.is_empty());
     }
     assert!(cache_gate.is_empty());

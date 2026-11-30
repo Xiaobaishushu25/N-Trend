@@ -53,6 +53,12 @@ struct Catalog {
     accounts: BTreeMap<String, AccountDefinition>,
     instances: BTreeMap<String, InstanceDefinition>,
 }
+#[derive(Debug, Default)]
+pub struct QuoteBatch {
+    pub events: Vec<ReceivedExecutionQuote>,
+    pub checkpoint: Option<i64>,
+}
+
 pub struct InstanceRuntime {
     pub definition: InstanceDefinition,
     pub account: AccountDefinition,
@@ -63,9 +69,9 @@ pub struct InstanceRuntime {
     pub snapshot: RwLock<Value>,
     pub error: RwLock<Option<String>>,
     pub runtime_error: RwLock<Option<String>>,
-    pub quote_tx: tokio::sync::mpsc::Sender<Vec<ReceivedExecutionQuote>>,
-    pub quote_rx: Mutex<Option<tokio::sync::mpsc::Receiver<Vec<ReceivedExecutionQuote>>>>,
-    pub quote_gap: std::sync::atomic::AtomicBool,
+    pub quote_tx: tokio::sync::mpsc::Sender<QuoteBatch>,
+    pub quote_rx: Mutex<Option<tokio::sync::mpsc::Receiver<QuoteBatch>>>,
+    pub quote_gap: Mutex<HashMap<String, i64>>,
 }
 pub struct InstanceManager {
     db: DatabaseConnection,
@@ -197,7 +203,7 @@ impl InstanceManager {
                     control: Mutex::new(()),
                     quote_tx,
                     quote_rx: Mutex::new(Some(quote_rx)),
-                    quote_gap: std::sync::atomic::AtomicBool::new(false),
+                    quote_gap: Mutex::new(HashMap::new()),
                     definition: d.clone(),
                     account,
                     engine: default.clone(),
@@ -273,7 +279,7 @@ impl InstanceManager {
             runtime_error: RwLock::new(None),
             quote_tx,
             quote_rx: Mutex::new(Some(quote_rx)),
-            quote_gap: std::sync::atomic::AtomicBool::new(false),
+            quote_gap: Mutex::new(HashMap::new()),
         })
     }
     fn validate_catalog(&self, c: &Catalog) -> Result<()> {
@@ -386,7 +392,7 @@ impl InstanceManager {
             control: Mutex::new(()),
             quote_tx,
             quote_rx: Mutex::new(Some(quote_rx)),
-            quote_gap: std::sync::atomic::AtomicBool::new(false),
+            quote_gap: Mutex::new(HashMap::new()),
             definition: d,
             account,
             engine,

@@ -1,5 +1,6 @@
 use super::super::execution::ConditionState;
 use super::*;
+use chrono::Local;
 use crate::trader::PositionTier;
 use std::collections::HashMap;
 
@@ -453,6 +454,21 @@ fn flat_before_close_is_independent_and_pairing_waits_for_the_other_exit() {
     assert_eq!(b.summary()["runs"][0]["pairs"][1]["matched_signals"], 0);
     b.advance(&quote(close + 1, 112.0), close + 1);
     assert_eq!(b.summary()["runs"][0]["pairs"][1]["matched_signals"], 1);
+}
+
+#[test]
+fn a_gap_in_open_hold_variants_leaves_finished_flat_variants_comparable() {
+    let now = ts("2026-10-20 14:55:00");
+    let mut book = ComparisonBook::default();
+    book.register(&signal("one", now, 10.0), &ExecutionConfig::default(), now);
+    book.advance(&quote(now, 100.), now);
+    let close = ts("2026-10-20 14:58:00");
+    book.advance(&quote(close, 102.), close);
+    book.mark_quote_gap();
+    let sample = record(&book);
+    assert!(sample.variant_has_gap(&sample.variants[0]));
+    assert!(!sample.variant_has_gap(&sample.variants[2]));
+    assert_eq!(book.summary()["runs"][0]["groups"][2]["closed"], 1);
 }
 
 #[test]

@@ -9,6 +9,7 @@ pub mod model;
 pub mod overnight;
 mod p3_comparison;
 pub mod policy;
+mod shadow_market;
 pub mod strategy;
 mod trailing;
 pub mod trade_time;

@@ -9,33 +9,33 @@ use n_core::notify::email::{
 };
 use n_core::scheduler::CloseScanMode;
 use n_core::service::{RefreshStats, ScanResult};
+use n_core::trader::instances::QuoteBatch;
 use n_core::trader::model::{ExecutionQuote, ReceivedExecutionQuote};
 use n_protocol::NewNotificationHistoryItem;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-type QuoteBatch = Vec<ReceivedExecutionQuote>;
-
 /// Drain only the batches already waiting; retain every tick and its order.
 pub(crate) fn drain_quote_batches(
     rx: &mut tokio::sync::mpsc::Receiver<QuoteBatch>,
-    mut events: QuoteBatch,
+    mut delivery: QuoteBatch,
 ) -> QuoteBatch {
     let waiting = rx.len();
     for _ in 0..waiting {
         if let Ok(batch) = rx.try_recv() {
-            events.extend(batch);
+            delivery.events.extend(batch.events);
+            delivery.checkpoint = delivery.checkpoint.max(batch.checkpoint);
         } else {
             break;
         }
     }
-    events
+    delivery
 }
 
 fn filter_quote_events(
-    events: &QuoteBatch,
+    events: &[ReceivedExecutionQuote],
     subscriptions: &std::collections::HashSet<String>,
-) -> QuoteBatch {
+) -> Vec<ReceivedExecutionQuote> {
     events
         .iter()
         .filter(|event| {
@@ -46,14 +46,14 @@ fn filter_quote_events(
         .collect()
 }
 
-async fn handle_quote_gap(quote_ctx: &ServerContext, reason: &str) {
+async fn handle_quote_gap(quote_ctx: &ServerContext, reason: &str, since: Option<i64>) {
     if let Some(manager) = quote_ctx.instances.get() {
         for r in manager.all().await {
-            if let Err(e) = r.engine.quote_gap_with_reason(reason).await {
+            if let Err(e) = r.engine.quote_gap_since(reason, since).await {
                 tracing::error!("实例 {} 行情缺口保存失败: {e}", r.definition.id);
             }
         }
-    } else if let Err(e) = quote_ctx.execution_engine.quote_gap_with_reason(reason).await {
+    } else if let Err(e) = quote_ctx.execution_engine.quote_gap_since(reason, since).await {
         tracing::error!("行情缺口保存失败: {e}");
     }
 }
@@ -73,12 +73,13 @@ async fn handle_market_recovered(quote_ctx: &ServerContext) {
     }
 }
 
-async fn handle_market_unavailable(quote_ctx: &ServerContext) {
-    quote_ctx.execution_engine.market_unavailable().await;
+async fn handle_market_unavailable(quote_ctx: &ServerContext, since: Option<i64>) {
     if let Some(manager) = quote_ctx.instances.get() {
         for r in manager.all().await {
-            r.engine.market_unavailable().await;
+            r.engine.market_unavailable_since(since).await;
         }
+    } else {
+        quote_ctx.execution_engine.market_unavailable_since(since).await;
     }
 }
 
@@ -92,14 +93,14 @@ async fn handle_market_poll_failed(quote_ctx: &ServerContext) {
     }
 }
 
-async fn handle_shadow_quote_gap(quote_ctx: &ServerContext) {
+async fn handle_shadow_quote_gap(quote_ctx: &ServerContext, since: Option<i64>) {
     if let Some(manager) = quote_ctx.instances.get() {
         for r in manager.all().await {
-            if let Err(e) = r.engine.shadow_quote_gap().await {
+            if let Err(e) = r.engine.shadow_quote_gap(since).await {
                 tracing::error!(instance_id = %r.definition.id, "影子行情缺口保存失败: {e}");
             }
         }
-    } else if let Err(e) = quote_ctx.execution_engine.shadow_quote_gap().await {
+    } else if let Err(e) = quote_ctx.execution_engine.shadow_quote_gap(since).await {
         tracing::error!("影子行情缺口保存失败: {e}");
     }
 }
@@ -108,11 +109,12 @@ async fn dispatch_quote_events(
     quote_ctx: &ServerContext,
     events: Vec<(String, ExecutionQuote)>,
     received_at: i64,
+    checkpoint: Option<i64>,
 ) {
-    if events.is_empty() {
+    if events.is_empty() && checkpoint.is_none() {
         return;
     }
-    let events = events.into_iter().map(|(symbol, quote)| ReceivedExecutionQuote {
+    let events: Vec<_> = events.into_iter().map(|(symbol, quote)| ReceivedExecutionQuote {
         symbol, quote, received_at,
     }).collect();
     if let Some(manager) = quote_ctx.instances.get() {
@@ -130,20 +132,27 @@ async fn dispatch_quote_events(
                 .map(|s| s.to_uppercase())
                 .collect();
             let events = filter_quote_events(&events, &subscriptions);
-            if events.is_empty() {
+            if events.is_empty() && checkpoint.is_none() {
                 continue;
             }
-            match r.quote_tx.try_send(events) {
+            match r.quote_tx.try_send(QuoteBatch { events, checkpoint }) {
                 Ok(()) => {}
-                Err(tokio::sync::mpsc::error::TrySendError::Full(events)) => {
-                    if !r.quote_gap.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                Err(tokio::sync::mpsc::error::TrySendError::Full(batch)) if !batch.events.is_empty() => {
+                    let mut dropped = r.quote_gap.lock().await;
+                    if dropped.is_empty() {
                         tracing::warn!(
                             instance_id = %r.definition.id,
-                            dropped_ticks = events.len(),
+                            dropped_ticks = batch.events.len(),
                             "本实例行情消费队列已满，启动缺口保护"
                         );
                     }
+                    for event in batch.events {
+                        let quote = event.quote;
+                        let at = dropped.entry(quote.instrument_id.to_ascii_uppercase()).or_insert(quote.timestamp);
+                        *at = (*at).max(quote.timestamp);
+                    }
                 }
+                Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {}
                 Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
                     tracing::warn!(instance_id = %r.definition.id, "实例行情消费者已关闭");
                 }
@@ -151,9 +160,34 @@ async fn dispatch_quote_events(
         }
     }
     if quote_ctx.instances.get().is_none() {
-        if let Err(e) = quote_ctx.execution_engine.on_received_quote_batch(events).await {
+        if let Err(e) = apply_execution_quote_batch(&quote_ctx.execution_engine, QuoteBatch { events, checkpoint }).await {
             tracing::warn!("执行行情推进失败: {e}");
         }
+    }
+}
+
+pub(crate) async fn apply_execution_quote_batch(
+    engine: &n_core::trader::ExecutionEngine,
+    batch: QuoteBatch,
+) -> anyhow::Result<()> {
+    if !batch.events.is_empty() {
+        if let Err(error) = engine.on_received_quote_batch(batch.events).await {
+            engine.shadow_quote_gap(None).await?;
+            return Err(error);
+        }
+    }
+    if let Some(at) = batch.checkpoint {
+        engine.record_shadow_market_checkpoint(at).await?;
+    }
+    Ok(())
+}
+
+fn market_checkpoint(last: &mut i64, at: i64) -> Option<i64> {
+    if at - *last >= 60 {
+        *last = at;
+        Some(at)
+    } else {
+        None
     }
 }
 
@@ -294,7 +328,7 @@ fn spawn_entry_factor_history(ctx: Arc<ServerContext>) {
 }
 
 fn spawn_p3_shadow_history(ctx: Arc<ServerContext>) {
-    use std::collections::{BTreeMap, HashMap};
+    use std::collections::{BTreeMap, BTreeSet, HashMap};
 
     use n_core::fetch::kline::Kline;
     use n_core::session::SessionCalendar;
@@ -316,8 +350,11 @@ fn spawn_p3_shadow_history(ctx: Arc<ServerContext>) {
             } else {
                 vec![ctx.execution_engine.clone()]
             };
+            let now = chrono::Utc::now().timestamp();
             let mut subscriptions = BTreeMap::<String, Vec<Arc<ExecutionEngine>>>::new();
+            let mut history_due = BTreeSet::new();
             for engine in engines {
+                history_due.extend(engine.p3_shadow_history_due(now).await);
                 for symbol in engine.p3_shadow_history_symbols().await {
                     subscriptions.entry(symbol).or_default().push(engine.clone());
                 }
@@ -325,13 +362,12 @@ fn spawn_p3_shadow_history(ctx: Arc<ServerContext>) {
             history.retain(|symbol, _| subscriptions.contains_key(symbol));
             retry_at.retain(|symbol, _| subscriptions.contains_key(symbol));
 
-            let now = chrono::Utc::now().timestamp();
             let bucket = now - now.rem_euclid(900);
             let before_close = chrono::DateTime::from_timestamp(bucket - 1, 0).unwrap()
                 .with_timezone(&shanghai).naive_local();
             for (symbol, watchers) in subscriptions {
                 let instrument = symbol.split_once('.').map_or(symbol.as_str(), |(_, code)| code);
-                let due = history.get(&symbol).is_none_or(|(loaded, _)| {
+                let due = history_due.contains(&symbol) || history.get(&symbol).is_none_or(|(loaded, _)| {
                     *loaded < bucket && SessionCalendar::get(instrument).is_in_trading_time_naive(&before_close)
                 });
                 if due && retry_at.get(&symbol).is_none_or(|time| Instant::now() >= *time) {
@@ -560,7 +596,7 @@ fn spawn_execution(ctx: Arc<ServerContext>) {
         };
         while let Some(events) = rx.recv().await {
             let events = drain_quote_batches(&mut rx, events);
-            let batch_quotes = events.len();
+            let batch_quotes = events.events.len();
             let processing_started = Instant::now();
             if worker
                 .is_shutting_down
@@ -568,15 +604,11 @@ fn spawn_execution(ctx: Arc<ServerContext>) {
             {
                 break;
             }
-            if r.quote_gap
-                .swap(false, std::sync::atomic::Ordering::Relaxed)
-            {
-                let _ = r
-                    .engine
-                    .quote_gap_with_reason("本实例行情消费队列已满")
-                    .await;
+            let dropped = std::mem::take(&mut *r.quote_gap.lock().await);
+            if !dropped.is_empty() {
+                let _ = r.engine.quote_queue_gap(&dropped).await;
             }
-            if let Err(e) = r.engine.on_received_quote_batch(events).await {
+            if let Err(e) = apply_execution_quote_batch(&r.engine, events).await {
                 tracing::warn!("默认实例行情推进失败: {e}");
             }
             if processing_started.elapsed() >= Duration::from_millis(250) {
@@ -595,6 +627,9 @@ fn spawn_execution(ctx: Arc<ServerContext>) {
         let mut cursor = 0;
         let mut stream_id = String::new();
         let mut active_source = None;
+        let mut last_complete_poll = None;
+        let mut last_checkpoint = 0;
+        let mut ctp_disconnected = false;
         loop {
             if quote_ctx
                 .is_shutting_down
@@ -652,16 +687,18 @@ fn spawn_execution(ctx: Arc<ServerContext>) {
             if active_source != Some(quote_source) {
                 tracing::info!(?quote_source, "执行行情源已切换，重置事件流游标");
                 if active_source.is_some() {
-                    handle_shadow_quote_gap(&quote_ctx).await;
+                    handle_shadow_quote_gap(&quote_ctx, last_complete_poll).await;
                 }
                 active_source = Some(quote_source);
                 stream_id.clear();
                 cursor = 0;
+                ctp_disconnected = false;
             }
 
             match quote_source {
                 n_core::trader::QuoteSource::Tianqin => {
                     let tq = quote_ctx.services.data_source.tq_client().await;
+                    let poll_started = chrono::Utc::now().timestamp();
                     match tq.execution_events(&codes, cursor, &stream_id).await {
                         Ok(batch) => {
                             let received_at = chrono::Utc::now().timestamp();
@@ -686,7 +723,7 @@ fn spawn_execution(ctx: Arc<ServerContext>) {
                                     "天勤行情源事件缓存已覆盖未消费数据"
                                 };
                                 tracing::warn!(cursor, stream_id, reason, "天勤执行行情源需要重新同步");
-                                handle_quote_gap(&quote_ctx, reason).await;
+                                handle_quote_gap(&quote_ctx, reason, last_complete_poll).await;
                                 stream_id.clear();
                                 cursor = 0;
                                 continue;
@@ -708,7 +745,9 @@ fn spawn_execution(ctx: Arc<ServerContext>) {
                                     )
                                 })
                                 .collect();
-                            dispatch_quote_events(&quote_ctx, events, received_at).await;
+                            let checkpoint = market_checkpoint(&mut last_checkpoint, poll_started);
+                            dispatch_quote_events(&quote_ctx, events, received_at, checkpoint).await;
+                            last_complete_poll = Some(poll_started);
                         }
                         Err(e) => {
                             handle_market_poll_failed(&quote_ctx).await;
@@ -729,6 +768,7 @@ fn spawn_execution(ctx: Arc<ServerContext>) {
                     }
                     let ctp = n_core::trader::CtpTraderClient::for_port(port);
                     let _ = ctp.subscribe_market(&codes).await;
+                    let poll_started = chrono::Utc::now().timestamp();
                     match ctp.fetch_market_ticks(&stream_id, cursor, 500).await {
                         Ok(batch) => {
                             let received_at = chrono::Utc::now().timestamp();
@@ -743,7 +783,7 @@ fn spawn_execution(ctx: Arc<ServerContext>) {
                                     "CTP行情源环形缓存已覆盖未消费数据"
                                 };
                                 tracing::warn!(cursor, stream_id = %batch.stream_id, reason, "CTP执行行情源需要重新同步");
-                                handle_quote_gap(&quote_ctx, reason).await;
+                                handle_quote_gap(&quote_ctx, reason, last_complete_poll).await;
                                 stream_id.clear();
                                 cursor = 0;
                                 continue;
@@ -754,18 +794,17 @@ fn spawn_execution(ctx: Arc<ServerContext>) {
                                 .events
                                 .last()
                                 .map_or(batch.latest_seq_id, |event| event.seq_id());
-                            handle_market_recovered(&quote_ctx).await;
-
                             let mut events = Vec::new();
                             for ev in batch.events {
                                 match ev {
                                     n_core::trader::CtpMarketEvent::Status { ref status, .. } => {
                                         if status == "disconnected" {
                                             tracing::warn!("收到 CTP 行情前置断开事件，标记行情不可用");
-                                            handle_market_unavailable(&quote_ctx).await;
+                                            ctp_disconnected = true;
+                                            handle_market_unavailable(&quote_ctx, last_complete_poll).await;
                                         } else if status == "logged_in" {
                                             tracing::info!("收到 CTP 行情前置登录成功事件");
-                                            handle_market_recovered(&quote_ctx).await;
+                                            ctp_disconnected = false;
                                         }
                                     }
                                     n_core::trader::CtpMarketEvent::Tick {
@@ -809,7 +848,17 @@ fn spawn_execution(ctx: Arc<ServerContext>) {
                                     _ => {}
                                 }
                             }
-                            dispatch_quote_events(&quote_ctx, events, received_at).await;
+                            if !ctp_disconnected {
+                                handle_market_recovered(&quote_ctx).await;
+                            }
+                            let caught_up = !ctp_disconnected && cursor >= batch.latest_seq_id;
+                            let checkpoint = if caught_up {
+                                last_complete_poll = Some(poll_started);
+                                market_checkpoint(&mut last_checkpoint, poll_started)
+                            } else {
+                                None
+                            };
+                            dispatch_quote_events(&quote_ctx, events, received_at, checkpoint).await;
                             if cursor == 0 {
                                 tokio::time::sleep(Duration::from_millis(50)).await;
                             }
@@ -2198,20 +2247,22 @@ mod quote_delivery_tests {
     #[tokio::test]
     async fn drains_full_queue_without_discarding_intermediate_ticks() {
         let (tx, mut rx) = tokio::sync::mpsc::channel(64);
-        let first = vec![quote("pb2611", 1000.0)];
+        let first = QuoteBatch { events: vec![quote("pb2611", 1000.0)], checkpoint: None };
         for price in 0..64 {
             let mut event = quote("pb2611", 990.0 + price as f64);
             event.received_at = price;
-            tx.try_send(vec![event]).unwrap();
+            tx.try_send(QuoteBatch { events: vec![event], checkpoint: (price == 63).then_some(64) }).unwrap();
         }
-        let events = drain_quote_batches(&mut rx, first);
+        let batch = drain_quote_batches(&mut rx, first);
+        assert_eq!(batch.checkpoint, Some(64));
+        let events = batch.events;
         assert_eq!(events.len(), 65);
         assert_eq!(events[0].quote.last, 1000.0);
         assert_eq!(events[1].quote.last, 990.0);
         assert_eq!(events[64].quote.last, 1053.0);
         assert_eq!(events[64].received_at, 63);
         assert!(rx.is_empty());
-        tx.try_send(vec![quote("pb2611", 1054.0)]).unwrap();
+        tx.try_send(QuoteBatch { events: vec![quote("pb2611", 1054.0)], checkpoint: None }).unwrap();
     }
 
     #[test]

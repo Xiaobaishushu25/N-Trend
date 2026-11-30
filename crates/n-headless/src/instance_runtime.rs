@@ -354,8 +354,6 @@ struct HistoryMessage {
     applied: oneshot::Sender<bool>,
 }
 
-type QuoteBatch = Vec<n_core::trader::model::ReceivedExecutionQuote>;
-
 enum AccountEvent {
     Quotes(QuoteBatch),
     History(HistoryMessage),
@@ -847,7 +845,7 @@ async fn run_account(ctx: Arc<ServerContext>, r: Arc<InstanceRuntime>) {
         let waiting_batches_at_start = rx.len();
         queue_high_water = queue_high_water.max(waiting_batches_at_start);
         let quotes = quotes.map(|events| crate::runtime::drain_quote_batches(&mut rx, events));
-        let batch_quotes = quotes.as_ref().map_or(0, Vec::len);
+        let batch_quotes = quotes.as_ref().map_or(0, |batch| batch.events.len());
         total_quotes = total_quotes.saturating_add(batch_quotes as u64);
         let mut cycle = AccountCycleTimings {
             batch_quotes,
@@ -855,7 +853,7 @@ async fn run_account(ctx: Arc<ServerContext>, r: Arc<InstanceRuntime>) {
             ..Default::default()
         };
         let dequeued_at = chrono::Utc::now().timestamp();
-        for event in quotes.iter().flatten() {
+        for event in quotes.iter().flat_map(|batch| &batch.events) {
             let age = dequeued_at.saturating_sub(event.quote.timestamp);
             cycle.oldest_quote_age_seconds = cycle.oldest_quote_age_seconds.max(age);
             cycle.oldest_feed_to_consumer_seconds = cycle
@@ -873,23 +871,28 @@ async fn run_account(ctx: Arc<ServerContext>, r: Arc<InstanceRuntime>) {
             break;
         }
         let (result, execution) = ExecutionTimings::measure(async {
-            if r.quote_gap.swap(false, Ordering::Relaxed) {
+            let dropped = std::mem::take(&mut *r.quote_gap.lock().await);
+            if !dropped.is_empty() {
                 r.engine
-                    .quote_gap_with_reason("本实例行情消费队列已满")
+                    .quote_queue_gap(&dropped)
                     .await?;
             }
-            if let Some(events) = quotes {
-                if let BrokerClient::Paper(p) = &r.broker {
-                    measure_stage(&mut cycle.paper_quotes, async {
-                        p.on_received_quotes(&events)?;
+            if let Some(batch) = quotes {
+                if let (BrokerClient::Paper(p), false) = (&r.broker, batch.events.is_empty()) {
+                    let result = measure_stage(&mut cycle.paper_quotes, async {
+                        p.on_received_quotes(&batch.events)?;
                         let evs = r.engine.reconcile(&p.snapshot()).await?;
                         dispatch_live_trade_emails(&ctx, &r.definition.name, evs);
                         Ok::<_, anyhow::Error>(())
-                    }).await?;
+                    }).await;
+                    if let Err(error) = result {
+                        r.engine.shadow_quote_gap(None).await?;
+                        return Err(error);
+                    }
                 }
                 measure_stage(
                     &mut cycle.engine_quotes,
-                    r.engine.on_received_quote_batch(events),
+                    crate::runtime::apply_execution_quote_batch(&r.engine, batch),
                 ).await?;
             }
             if timer_due {
@@ -1133,7 +1136,7 @@ mod history_revision_tests {
         let mut timer = tokio::time::interval(Duration::from_secs(3600));
         timer.tick().await;
         // The history sender is alive but no I/O result is available.
-        quotes_tx.send(Vec::new()).await.unwrap();
+        quotes_tx.send(QuoteBatch::default()).await.unwrap();
         let event = tokio::time::timeout(
             Duration::from_secs(1),
             next_account_event(&mut timer, &mut quotes, &mut history),
@@ -1182,7 +1185,7 @@ mod history_revision_tests {
         )
         .await
         .is_err());
-        quotes_tx.send(Vec::new()).await.unwrap();
+        quotes_tx.send(QuoteBatch::default()).await.unwrap();
         assert!(matches!(
             next_account_event(&mut timer, &mut quotes, &mut history).await,
             AccountEvent::Quotes(_)

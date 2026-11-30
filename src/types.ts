@@ -1245,12 +1245,23 @@ export interface P3StallComparison {
 
 export interface P3V4Comparison {
   observed: number
+  single_exits?: {
+    observed: number
+    s1_lock: P3SingleExitTotals
+    soft_no_follow: P3SingleExitTotals
+    recent: Array<{
+      id: string; instrument: string; event_id: number | null; opened_at: number
+      min_net_rr: number; actual_net_yuan: number | null; actual_reason: string | null
+      s1_lock: P3SingleExitResult; soft_no_follow: P3SingleExitResult
+    }>
+  }
   v3_two_lot: {
     paired: number; pending: number; unavailable: number; over_budget: number
     net_yuan: number; v4_net_yuan: number; delta_yuan: number
   }
   far_s1: {
     kept: number; skipped: number; comparable: number; settled: number; unavailable: number
+    excluded?: number
     net_yuan: number; v4_net_yuan: number; delta_yuan: number
   }
   recent: Array<{
@@ -1260,6 +1271,20 @@ export interface P3V4Comparison {
     v3_net_yuan: number | null; v3_invalid: string | null
     v3_first: P3ShadowExit | null; v3_tail: P3ShadowExit | null; v3_common_exit: P3ShadowExit | null
   }>
+}
+
+interface P3SingleExitTotals {
+  triggered: number; paired: number; pending: number; unchanged: number
+  unavailable: number; delta_yuan: number
+  excluded?: number
+}
+
+interface P3SingleExitResult {
+  status: 'paired' | 'pending' | 'unchanged' | 'unavailable' | 'excluded'
+  triggered_at: number | null
+  fill: P3ShadowExit | null
+  delta_yuan: number | null
+  unavailable: string | null
 }
 
 export interface P3RunnerComparison {

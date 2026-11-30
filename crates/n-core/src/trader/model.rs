@@ -13,7 +13,7 @@ pub(super) fn max_entry_price_deviation(risk: f64, tick: f64) -> f64 {
     (risk * 0.2).max(2.0 * tick)
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ExecutionQuote {
     pub instrument_id: String,
     pub exchange_id: String,

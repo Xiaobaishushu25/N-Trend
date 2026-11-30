@@ -633,7 +633,7 @@ async fn p3_runner_comparison_continues_both_lanes_after_external_close() {
         .unwrap();
     assert_eq!(e.comparison_summary().await["p3_runner"]["active"], 1);
     let mut disconnected = e.state.lock().await.p3_runner.clone();
-    disconnected.invalidate_active("quote_gap");
+    disconnected.invalidate_gap("quote_gap", &super::super::super::shadow_market::QuoteGap::Unknown);
     assert_eq!(disconnected.summary(true)["unavailable"], 1);
     assert_eq!(disconnected.summary(true)["paired"], 0);
 
@@ -659,10 +659,13 @@ async fn p3_runner_comparison_continues_both_lanes_after_external_close() {
         .unwrap());
     assert_eq!(stale_replay.p3_runner.summary(true)["unavailable"], 1);
 
-    let bars: Vec<Kline> = (0..46)
-        .rev()
-        .map(|n| Kline {
-            datetime: candidates::label(at - 300 * n),
+    let session = crate::session::SessionCalendar::get("pb2611");
+    let mut bars: Vec<Kline> = (0..576)
+        .map(|n| at - 300 * n)
+        .filter(|end| session.is_in_trading_time_naive(&candidates::local(*end - 1).naive_local()))
+        .take(46)
+        .map(|end| Kline {
+            datetime: candidates::label(end),
             open: 1000.,
             high: 1020.,
             low: 980.,
@@ -671,6 +674,7 @@ async fn p3_runner_comparison_continues_both_lanes_after_external_close() {
             hold: 1.,
         })
         .collect();
+    bars.reverse();
     e.on_p3_shadow_history("SHFE.pb2611", &bars).await.unwrap();
     clock.advance(at + 2).unwrap();
     let mut external = trade(
@@ -781,18 +785,23 @@ async fn p3_v4_executes_one_lot_and_compares_two_lot_and_far_s1_without_shadow_o
         e.reconcile(&snapshot(vec![open_order, order(&close, "all_traded", 1)],
             vec![entry, exit])).await.unwrap();
         assert!(e.list_positions().await[0].is_closed);
-        if two_lot_eligible {
-            clock.advance(at + 3).unwrap();
-            quote(&e, cost + sign * position.risk * 4.).await;
-            clock.advance(at + 4).unwrap();
-            quote(&e, cost + sign * position.risk * 2.).await;
-        }
+        assert!(e.p3_shadow_history_symbols().await.contains("SHFE.pb2611"));
+        clock.advance(at + 3).unwrap();
+        quote(&e, cost + sign * position.risk * 4.).await;
+        clock.advance(at + 4).unwrap();
+        quote(&e, cost + sign * position.risk * 2.).await;
         let comparison = e.comparison_summary().await["p3_v4"].clone();
         assert_eq!(comparison["far_s1"]["comparable"], 1);
         assert_eq!(comparison["far_s1"]["settled"], usize::from(far_s1));
         let actual = ((target - cost) * sign * 5.) - 6.;
         assert_eq!(comparison["far_s1"]["delta_yuan"], if far_s1 { 0. } else { -actual });
         assert_eq!(comparison["v3_two_lot"]["paired"], usize::from(two_lot_eligible));
+        let exits = &comparison["single_exits"];
+        assert_eq!(exits["s1_lock"]["paired"], 1);
+        assert_eq!(exits["soft_no_follow"]["unchanged"], 1);
+        assert_eq!(exits["recent"][0]["s1_lock"]["fill"]["reason"], "s1_lock_stop");
+        assert_eq!(exits["recent"][0]["s1_lock"]["fill"]["price"], cost + sign * (2. * position.risk - 1.));
+        assert!(e.p3_shadow_history_symbols().await.is_empty());
         if two_lot_eligible {
             let row = &comparison["recent"][0];
             assert_eq!(row["v3_tail"]["reason"], "trailing");
@@ -803,6 +812,101 @@ async fn p3_v4_executes_one_lot_and_compares_two_lot_and_far_s1_without_shadow_o
         drop(e);
         let restarted = counter.engine(ExecutionMode::FullAuto, 2);
         assert_eq!(restarted.comparison_summary().await["p3_v4"], comparison);
+    }
+}
+
+#[tokio::test]
+async fn p3_v4_soft_no_follow_follows_live_five_bucket_decision_and_uses_next_quote() {
+    for (crossed, gap, can_pair) in [
+        (true, "none", true),
+        (false, "none", true),
+        (false, "unknown", false),
+        (false, "lunch", true),
+        (false, "through_reopen", false),
+    ] {
+        let counter = Counter::new();
+        let mut e = counter.engine(ExecutionMode::FullAuto, 2);
+        let at = candidates::parse_time("2026-10-16 10:00:00").unwrap();
+        let clock = Arc::new(ReplayClock::new(at));
+        e.clock = clock.clone();
+        let mut cfg = e.get_config().await;
+        cfg.slippage_ticks = 0;
+        e.configure_strategy(p3::definition_v4(parameters(ExitMode::FixedS1)), cfg).await.unwrap();
+        let snapshot = |orders, fills| {
+            json!({"bridge_online":true,
+                "health":{"ready":true,"logged_in":true,"sync_pending":false,"trading_day":"20261016","broker_id":"fake","user_id":"offline-test"},
+                "account":{"available":50000.,"curr_margin":0.,"updated_at":at},
+                "orders":orders,"trades":fills,"broker_positions":[]})
+        };
+        e.reconcile(&snapshot(vec![], vec![])).await.unwrap();
+        let mut payload = signal("v4-soft-no-follow", false, 20., 36.);
+        let warning = candidates::label(at - 900);
+        payload["created_at_epoch"] = json!(at);
+        payload["warning_ts"] = json!(warning);
+        payload["warning_context"]["as_of"] = json!(warning);
+        send(&e, payload).await;
+        quote(&e, 1000.).await;
+        clock.advance(at + 1).unwrap();
+        age(&e).await;
+        quote(&e, 1001.).await;
+        let open = counter.inserts()[0].clone();
+        let entry = trade(&open, "v4-soft-entry", 1, 1002.);
+        let open_order = order(&open, "all_traded", 1);
+        e.reconcile(&snapshot(vec![open_order.clone()], vec![entry.clone()])).await.unwrap();
+        let position = e.list_positions().await.remove(0);
+        // The 10:15–10:30 break has no completed holding bucket.
+        for (index, offset) in [900, 2700, 3600, 4500, 5400].into_iter().enumerate() {
+            let bar_at = at + offset;
+            clock.advance(bar_at).unwrap();
+            e.dispatch(StrategyEvent::BarClosed {
+                symbol: position.symbol.clone(), timeframe: "candidate15m".into(),
+                timestamp: candidates::label(bar_at), high: 1002., low: 986., close: 987.,
+            }).await.unwrap();
+            let exits = &e.comparison_summary().await["p3_v4"]["single_exits"];
+            assert_eq!(exits["soft_no_follow"]["triggered"], usize::from(index == 4));
+            assert!(exits["recent"][0]["soft_no_follow"]["fill"].is_null());
+        }
+        age(&e).await;
+        quote(&e, if crossed { 987. } else { 998. }).await;
+        let close = counter.inserts()[1].clone();
+        assert_eq!(e.state.lock().await.closes[&position.id].reason, "no_follow");
+        let mut exit = trade(&close, "v4-soft-actual", 1, if crossed { 986. } else { 997. });
+        exit["trade_time"] = json!("11:30:00");
+        e.reconcile(&snapshot(vec![open_order, order(&close, "all_traded", 1)], vec![entry, exit])).await.unwrap();
+        if !crossed {
+            assert!(e.p3_shadow_history_symbols().await.contains("SHFE.pb2611"));
+            let reopen = candidates::parse_time("2026-10-16 13:30:01").unwrap();
+            let lunch = candidates::parse_time("2026-10-16 12:00:00").unwrap();
+            if matches!(gap, "lunch" | "through_reopen") {
+                clock.advance(lunch + 60).unwrap();
+                e.quote_gap_since("reconnect", Some(lunch)).await.unwrap();
+                if gap == "lunch" {
+                    e.market_recovered().await;
+                    assert!(e.state.lock().await.shadow_gap_since.is_none());
+                }
+            }
+            clock.advance(reopen).unwrap();
+            if gap == "unknown" {
+                e.quote_gap().await.unwrap();
+            } else if gap == "through_reopen" {
+                e.market_recovered().await;
+                assert!(e.state.lock().await.shadow_gap_since.is_none());
+            }
+            quote(&e, position.target_price).await;
+        }
+        let comparison = e.comparison_summary().await;
+        let exits = &comparison["p3_v4"]["single_exits"];
+        assert_eq!(exits["s1_lock"]["unchanged"], 1);
+        assert_eq!(exits["soft_no_follow"]["paired"], usize::from(can_pair), "{gap}");
+        let shadow = &exits["recent"][0]["soft_no_follow"];
+        if !can_pair {
+            assert_eq!(shadow["unavailable"], "quote_gap");
+            assert!(shadow["fill"].is_null());
+        } else {
+            assert_eq!(shadow["fill"]["reason"], if crossed { "soft_no_follow_stop" } else { "fixed_target" });
+            assert_eq!(shadow["fill"]["price"], if crossed { 986. } else { position.target_price - 1. });
+        }
+        assert_eq!(counter.inserts().len(), 2);
     }
 }
 

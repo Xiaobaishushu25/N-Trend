@@ -120,7 +120,7 @@ macro_rules! state_fields {
         $apply!(scalar: definition, active_config, paused, strategy_error,
             time_normalization_version, last_ref, account, trading_day, loss_r,
             comparison, p3_runner);
-        $apply!(scalar_default: p3_stall);
+        $apply!(scalar_default: p3_stall, shadow_gap_since, shadow_market_checkpoint);
         $apply!(map: strategy_states, strategy_bars, conditions, positions, closes,
             trade_times, fill_links, settlement_days, entry_timeouts, last_bars, overnight_snapshots, entry_funding_waits,
             quote_sequences, entry_trigger_sequences, symbol_slots, symbol_release_after,
@@ -767,12 +767,20 @@ mod tests {
         let (mut store, mut state) = ExecutionStore::open(&path).unwrap();
         assert_eq!(state.last_ref, 42);
         assert_eq!(state.seen_trades.len(), 3);
+        assert!(state.shadow_market_checkpoint.is_none());
+        assert!(state.shadow_gap_since.is_none());
         assert!(serde_json::from_slice::<ExecutionState>(&fs::read(&path).unwrap()).is_err());
         state.last_ref = 43;
+        state.shadow_market_checkpoint = Some(123);
+        state.shadow_gap_since = Some(456);
         store.save(&mut state).unwrap();
         assert_eq!(export(&path).unwrap()["last_ref"], 43);
         drop(store);
 
+        let (store, state) = ExecutionStore::open(&path).unwrap();
+        assert_eq!(state.shadow_market_checkpoint, Some(123));
+        assert_eq!(state.shadow_gap_since, Some(456));
+        drop(store);
         let db_path = path.with_file_name(DB_NAME);
         fs::remove_file(&db_path).unwrap();
         assert!(ExecutionStore::open(&path).is_err());

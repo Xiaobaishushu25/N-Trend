@@ -2,7 +2,7 @@ use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::Path;
 
-use chrono::{DateTime, Days, Local, Timelike};
+use chrono::{DateTime, Days, Timelike};
 use serde::{Deserialize, Serialize};
 
 use super::execution::ManagedPosition;
@@ -552,9 +552,9 @@ pub fn append_snapshot_jsonl(path: &Path, snapshot: &OvernightSnapshot) -> std::
 /// 检查给定时刻是否落在该品种的收盘前 N 分钟打点窗口内（默认 pre_close_minutes = 2）
 ///
 /// 返回 `Some(CheckpointType)` 表示当前时刻属于对应时段的收盘前打点时刻。
-pub fn check_pre_close_checkpoint(
+pub fn check_pre_close_checkpoint<Tz: chrono::TimeZone>(
     symbol: &str,
-    now: &DateTime<Local>,
+    now: &DateTime<Tz>,
     pre_close_minutes: u32,
 ) -> Option<CheckpointType> {
     let date = now.date_naive();
@@ -617,7 +617,7 @@ pub fn check_pre_close_checkpoint(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::TimeZone;
+    use chrono::{Local, TimeZone};
 
     fn snapshot_at(checkpoint: &str, kind: &str) -> OvernightSnapshot {
         serde_json::from_value(serde_json::json!({

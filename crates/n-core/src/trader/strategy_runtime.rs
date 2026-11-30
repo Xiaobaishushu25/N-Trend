@@ -1314,7 +1314,7 @@ impl ExecutionEngine {
                         Ok(())
                     }
                 }
-                other => Self::apply_control_intent(&mut s, &d, other),
+                other => Self::apply_control_intent(&mut s, &d, other, self.now_utc().timestamp()),
             };
             if let Err(e) = result {
                 guard.paused = true;
@@ -1330,6 +1330,7 @@ impl ExecutionEngine {
         s: &mut ExecutionState,
         d: &StrategyDefinition,
         intent: TradeIntent,
+        now: i64,
     ) -> Result<()> {
         let id = match &intent {
             TradeIntent::Close { position_id, .. } | TradeIntent::Protect { position_id, .. } => {
@@ -1367,7 +1368,11 @@ impl ExecutionEngine {
                     "平仓数量无效"
                 );
                 let reference = p.fill_price;
+                let first_exit = !s.closes.contains_key(&position_id);
                 Self::latch_exit_quantity(s, &position_id, &reason, reference, volume);
+                if first_exit {
+                    s.p3_runner.on_v4_exit_trigger(&position_id, &reason, now, None);
+                }
             }
             TradeIntent::Protect {
                 position_id,

@@ -2,7 +2,7 @@
 //! All four lanes use the same quotes and fill/cost model; none reserve capital.
 use std::collections::{BTreeMap, BTreeSet};
 
-use chrono::{Days, Local, TimeZone};
+use chrono::{Days, TimeZone};
 use serde::{Deserialize, Serialize};
 
 use super::execution::{ConditionOrder, ExecutionConfig};
@@ -253,9 +253,18 @@ pub struct PairedSignal {
     pub last_bar: Option<String>,
     pub last_quote: Option<(i64, f64, f64, f64)>,
     pub quote_gap_count: usize,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    gap_variants: BTreeSet<String>,
     pub variants: Vec<VariantTrade>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     entry_factor_evidence: Option<EntryFactorEvidence>,
+}
+
+impl PairedSignal {
+    pub(super) fn variant_has_gap(&self, lane: &VariantTrade) -> bool {
+        self.quote_gap_count > 0
+            && (self.gap_variants.is_empty() || self.gap_variants.contains(&lane.id))
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -370,6 +379,7 @@ impl ComparisonBook {
                 last_bar: Some(condition.warning_bar_ts.clone()),
                 last_quote: None,
                 quote_gap_count: 0,
+                gap_variants: BTreeSet::new(),
                 variants,
                 entry_factor_evidence: None,
             },
@@ -518,16 +528,37 @@ impl ComparisonBook {
     }
 
     pub fn mark_quote_gap_for(&mut self, dropped: Option<&ExecutionQuote>) {
-        for signal in self.runs.iter_mut().flat_map(|r| r.signals.values_mut()) {
-            if dropped.is_none_or(|quote| {
+        self.mark_matching_gaps(|signal| {
+            dropped.is_none_or(|quote| {
                 quote.instrument_id.eq_ignore_ascii_case(&signal.condition.instrument_id)
                     && quote.timestamp >= signal.observed_at
                     && signal.last_quote.is_none_or(|old| quote.timestamp >= old.0)
-            }) && signal
+            })
+        });
+    }
+
+    pub(super) fn mark_gap(&mut self, gap: &super::shadow_market::QuoteGap<'_>) {
+        self.mark_matching_gaps(|signal| {
+            gap.affects(
+                &signal.condition.instrument_id, signal.observed_at, signal.last_quote.map(|quote| quote.0),
+            )
+        });
+    }
+
+    fn mark_matching_gaps(&mut self, affected: impl Fn(&PairedSignal) -> bool) {
+        for signal in self.runs.iter_mut().flat_map(|r| r.signals.values_mut()) {
+            if affected(signal) && signal
                 .variants
                 .iter()
                 .any(|v| v.status == "open" || v.status == "pending")
             {
+                // Old stored gap flags have no per-lane evidence. Keep those
+                // exclusions in effect when observations are resumed.
+                if signal.quote_gap_count == 0 || !signal.gap_variants.is_empty() {
+                    signal.gap_variants.extend(signal.variants.iter()
+                        .filter(|lane| lane.status == "open" || lane.status == "pending")
+                        .map(|lane| lane.id.clone()));
+                }
                 signal.quote_gap_count += 1;
             }
         }
@@ -734,7 +765,7 @@ impl PairedEffect {
         {
             return;
         }
-        if signal.quote_gap_count > 0 {
+    if signal.variant_has_gap(a) || signal.variant_has_gap(b) {
             return;
         }
         self.matched_signals += 1;
@@ -776,7 +807,7 @@ impl VariantStats {
         self.id = lane.id.clone();
         self.label = lane.label.clone();
         self.signals += 1;
-        if signal.quote_gap_count > 0 && (lane.status == "open" || lane.status == "closed") {
+        if signal.variant_has_gap(lane) && (lane.status == "open" || lane.status == "closed") {
             self.invalid += 1;
             self.quote_gap_signals += 1;
             return;
@@ -817,18 +848,16 @@ impl VariantStats {
 
 fn in_flat_window(symbol: &str, now: i64) -> bool {
     [0, 60].iter().any(|back| {
-        Local
-            .timestamp_opt(now - back, 0)
-            .single()
-            .is_some_and(|time| check_pre_close_checkpoint(symbol, &time, 2).is_some())
+        check_pre_close_checkpoint(symbol, &super::candidates::local(now - back), 2).is_some()
     })
 }
 fn next_flat_checkpoint(symbol: &str, now: i64) -> Option<i64> {
-    let date = Local.timestamp_opt(now, 0).single()?.date_naive();
+    let local = super::candidates::local(now);
+    let date = local.date_naive();
     for day in 0..=7 {
         let day = date.checked_add_days(Days::new(day))?;
         for (h, m) in [(0, 58), (2, 28), (14, 58), (22, 58), (23, 28)] {
-            let at = Local
+            let at = local.offset()
                 .from_local_datetime(&day.and_hms_opt(h, m, 0)?)
                 .single()?;
             if at.timestamp() > now && check_pre_close_checkpoint(symbol, &at, 2).is_some() {

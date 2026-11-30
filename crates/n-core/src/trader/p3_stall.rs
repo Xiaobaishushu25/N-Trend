@@ -5,9 +5,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use super::{ExecutionState, ManagedPosition, TradeRecord};
+use super::super::shadow_market::{is_session_bar, is_trading_instant, next_session_bar, quote_window_elapsed, QuoteGap, BAR, BAR_GRACE};
 use crate::{
     fetch::kline::Kline,
-    session::{SessionCalendar, TradingSessionSpec},
+    session::SessionCalendar,
     trader::{
         candidates::{self, p3, Fees},
         model::ExecutionQuote,
@@ -16,12 +17,10 @@ use crate::{
 };
 
 const VERSION: &str = "p3-single-stall-v1";
-const BAR: i64 = 15 * 60;
 const RAW_BAR: i64 = 5 * 60;
 const ARM_R: f64 = 0.85;
 const STALLED_BARS: u8 = 2;
 const QUOTE_WINDOW: i64 = 60;
-const BAR_GRACE: i64 = 120;
 const EPSILON: f64 = 1e-8;
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -44,6 +43,8 @@ struct Observation {
     fees: Fees,
     multiplier: f64,
     last_bar_at: i64,
+    #[serde(default)]
+    last_quote_at: Option<i64>,
     peak_r: f64,
     entry_slice_peak_r: f64,
     stale_bars: u8,
@@ -146,6 +147,7 @@ impl P3StallBook {
                 fees,
                 multiplier,
                 last_bar_at: opened_at - opened_at.rem_euclid(BAR),
+                last_quote_at: None,
                 peak_r: 0.,
                 entry_slice_peak_r: 0.,
                 stale_bars: 0,
@@ -163,12 +165,15 @@ impl P3StallBook {
         }
     }
 
-    pub(super) fn interrupt(
+    pub(super) fn interrupt_gap(
         &mut self,
         positions: &HashMap<String, ManagedPosition>,
         reason: &'static str,
+        gap: &QuoteGap<'_>,
     ) {
-        self.interrupt_for(positions, reason, None);
+        self.interrupt_matching(positions, reason, |row| {
+            gap.affects(&row.instrument, row.registered_at, row.last_quote_at)
+        });
     }
 
     pub(super) fn interrupt_for(
@@ -177,9 +182,20 @@ impl P3StallBook {
         reason: &'static str,
         dropped: Option<&ExecutionQuote>,
     ) {
+        self.interrupt_matching(positions, reason, |row| {
+            dropped.is_none_or(|quote| row.accepts_quote(quote, quote.timestamp))
+        });
+    }
+
+    fn interrupt_matching(
+        &mut self,
+        positions: &HashMap<String, ManagedPosition>,
+        reason: &'static str,
+        affected: impl Fn(&Observation) -> bool,
+    ) {
         for (id, row) in &mut self.0 {
             if row.watching() && positions.get(id).is_some_and(|p| !p.is_closed)
-                && dropped.is_none_or(|quote| row.accepts_quote(quote, quote.timestamp))
+                && affected(row)
             {
                 row.invalid = Some(reason.into());
             }
@@ -365,21 +381,21 @@ impl Observation {
     }
 
     fn on_bars(&mut self, bars: &[Kline], raw: &[Kline], now: i64) -> bool {
+        let session = SessionCalendar::get(&self.instrument);
         if let Some(signal) = &self.signal {
-            if now > signal.bar_at + QUOTE_WINDOW {
+            if quote_window_elapsed(&session, signal.bar_at, now, QUOTE_WINDOW) {
                 self.invalid = Some("quote_timeout".into());
                 return true;
             }
             return false;
         }
-        let session = SessionCalendar::get(&self.instrument);
         let mut changed = false;
         for bar in bars {
             let at = candidates::parse_time(&bar.datetime).expect("validated aggregate timestamp");
             if at <= self.last_bar_at || !is_session_bar(&session, at) {
                 continue;
             }
-            if has_session_bar(&session, self.last_bar_at + BAR, at - BAR) {
+            if next_session_bar(&session, self.last_bar_at + BAR, at - BAR).is_some() {
                 self.invalid = Some("bar_gap".into());
                 return true;
             }
@@ -422,13 +438,13 @@ impl Observation {
                     close: bar.close,
                     peak_r: self.peak_r,
                 });
-                if now > at + QUOTE_WINDOW {
+                if quote_window_elapsed(&session, at, now, QUOTE_WINDOW) {
                     self.invalid = Some("late_bar".into());
                 }
                 return true;
             }
         }
-        if has_session_bar(&session, self.last_bar_at + BAR, now - BAR_GRACE - 1) {
+        if next_session_bar(&session, self.last_bar_at + BAR, now - BAR_GRACE - 1).is_some() {
             self.invalid = Some("bar_gap".into());
             return true;
         }
@@ -455,6 +471,7 @@ impl Observation {
     }
 
     fn on_quote(&mut self, q: &ExecutionQuote, now: i64) -> bool {
+        self.last_quote_at = Some(self.last_quote_at.map_or(q.timestamp, |last| last.max(q.timestamp)));
         let Some(signal) = &self.signal else {
             let r = self.r(q.last);
             if q.timestamp
@@ -466,9 +483,13 @@ impl Observation {
             }
             return false;
         };
-        if now > signal.bar_at + QUOTE_WINDOW {
+        let session = SessionCalendar::get(&self.instrument);
+        if quote_window_elapsed(&session, signal.bar_at, now, QUOTE_WINDOW) {
             self.invalid = Some("quote_timeout".into());
             return true;
+        }
+        if !is_trading_instant(&session, q.timestamp) {
+            return false;
         }
         if (q.last - self.stop) * self.sign <= 0. || (q.last - self.target) * self.sign >= 0. {
             self.invalid = Some("real_exit_boundary".into());
@@ -490,14 +511,4 @@ impl Observation {
         });
         true
     }
-}
-
-fn is_session_bar(session: &TradingSessionSpec, end: i64) -> bool {
-    session.is_in_trading_time_naive(&candidates::local(end - 1).naive_local())
-}
-
-fn has_session_bar(session: &TradingSessionSpec, start: i64, end: i64) -> bool {
-    (start..=end)
-        .step_by(BAR as usize)
-        .any(|at| is_session_bar(session, at))
 }
