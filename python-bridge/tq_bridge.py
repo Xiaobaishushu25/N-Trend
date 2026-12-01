@@ -942,12 +942,139 @@ class TqDataWorker:
         return res
 
 
-# Global worker instance
+# Historical HTTP requests use a separate TqApi session. TqSdk retains kline
+# serials for the lifetime of an API object, so deleting a dict entry does not
+# release their subscriptions or memory from the live quote session.
+class TqHistoryWorker:
+    MAX_SESSION_KEYS = 32
+    IDLE_CLOSE_SECS = 600.0
+
+    def __init__(self, account: str, password: str):
+        self.account = account
+        self.password = password
+        self.running = False
+        self.thread: Optional[threading.Thread] = None
+        self.api: Optional[TqApi] = None
+        self.klines = {}
+        self.queue = queue.Queue(maxsize=32)
+        self.last_used_at = 0.0
+        self.connected = False
+        self.rotations = 0
+        self.last_error: Optional[str] = None
+
+    def start(self):
+        self.running = True
+        self.thread = threading.Thread(target=self._run, daemon=True, name="tq-history")
+        self.thread.start()
+
+    def stop(self):
+        self.running = False
+        try:
+            self.queue.put_nowait(None)
+        except queue.Full:
+            pass
+        if self.thread:
+            self.thread.join(timeout=3.0)
+        # TqApi is owned by the worker thread; _run closes it before exiting.
+        # Never race a still-running wait_update from the HTTP/main thread.
+
+    def _close(self):
+        api = self.api
+        self.api = None
+        self.connected = False
+        self.klines.clear()
+        if api:
+            try:
+                api.close()
+            except Exception as error:
+                logger.debug("Historical TqApi close failed: %s", error)
+
+    def _open(self):
+        self._close()
+        self.api = TqApi(auth=TqAuth(self.account, self.password))
+        self.connected = True
+        self.last_error = None
+
+    def _fetch(self, tq_symbol: str, duration: int, data_length: int):
+        key = (tq_symbol, duration)
+        idle = self.last_used_at and time.monotonic() - self.last_used_at >= self.IDLE_CLOSE_SECS
+        if self.api is None or idle or (key not in self.klines and len(self.klines) >= self.MAX_SESSION_KEYS):
+            if self.api is not None:
+                self.rotations += 1
+            self._open()
+        requested = max(data_length, 1000)
+        serial = self.klines.get(key)
+        if serial is None or len(serial) < data_length:
+            serial = self.api.get_kline_serial(
+                tq_symbol, duration_seconds=duration, data_length=requested
+            )
+            self.klines[key] = serial
+        deadline = time.time() + 12.0
+        while time.time() < deadline:
+            if len(serial) > 0 and not pd.isna(serial.iloc[-1]["close"]):
+                break
+            self.api.wait_update(deadline=min(deadline, time.time() + 0.2))
+        self.last_used_at = time.monotonic()
+        return serial.copy()
+
+    def _run(self):
+        while self.running:
+            try:
+                request = self.queue.get(timeout=1.0)
+            except queue.Empty:
+                if self.api is not None and self.last_used_at and (
+                    time.monotonic() - self.last_used_at >= self.IDLE_CLOSE_SECS
+                ):
+                    self.rotations += 1
+                    self._close()
+                continue
+            if request is None:
+                break
+            args, response, cancelled = request
+            if cancelled.is_set():
+                continue
+            try:
+                result = self._fetch(
+                    args["tq_symbol"], args["duration_seconds"], args["data_length"]
+                )
+                if not cancelled.is_set():
+                    response.put_nowait((True, result))
+            except Exception as error:
+                self.last_error = f"{type(error).__name__}: {str(error)[:500]}"
+                logger.warning("Historical TqApi request failed: %s", self.last_error)
+                self._close()
+                if not cancelled.is_set():
+                    response.put_nowait((False, self.last_error))
+        self._close()
+
+    def fetch(self, args: dict, timeout: float = 15.0):
+        if not self.running:
+            raise RuntimeError("historical TqApi worker is not running")
+        response = queue.Queue(maxsize=1)
+        cancelled = threading.Event()
+        try:
+            self.queue.put((args, response, cancelled), timeout=min(timeout, 0.25))
+        except queue.Full as exc:
+            raise BridgeQueueFull("historical TqApi queue is full") from exc
+        try:
+            ok, result = response.get(timeout=timeout)
+        except queue.Empty as exc:
+            cancelled.set()
+            raise BridgeCommandTimeout(
+                f"historical kline command timed out after {timeout:.1f}s"
+            ) from exc
+        if not ok:
+            raise RuntimeError(result)
+        return result
+
+
+# Global worker instances
 worker: Optional[TqDataWorker] = None
+history_worker: Optional[TqHistoryWorker] = None
 
 
 async def handle_health(request: web.Request) -> web.Response:
-    global worker
+    global worker, history_worker
     if not worker or not worker.running:
         return web.json_response({
             "service": SERVICE_NAME,
@@ -1062,6 +1189,12 @@ async def handle_health(request: web.Request) -> web.Response:
         "subscriptions": len(worker.subscription_specs),
         "quotes_cached": len(worker.quotes),
         "klines_cached": len(worker.klines),
+        "persistent_klines_cached": len(worker.kline_meta),
+        "transient_history_keys": len(history_worker.klines) if history_worker else 0,
+        "transient_history_connected": bool(history_worker and history_worker.connected),
+        "transient_history_rotations": history_worker.rotations if history_worker else 0,
+        "transient_history_queue": history_worker.queue.qsize() if history_worker else 0,
+        "transient_history_error": history_worker.last_error if history_worker else None,
         "queue_size": worker.cmd_queue.qsize(),
         "heartbeat_age": round(heartbeat_age, 3),
         "last_wait_update_at": datetime.datetime.fromtimestamp(
@@ -1291,7 +1424,7 @@ async def handle_quotes(request: web.Request) -> web.Response:
 
 
 async def handle_kline(request: web.Request) -> web.Response:
-    global worker
+    global worker, history_worker
     if not worker or not worker.connected:
         return web.json_response({"error": "TianQin data service not connected"}, status=503)
 
@@ -1319,9 +1452,10 @@ async def handle_kline(request: web.Request) -> web.Response:
     _, _, tq_symbol = SymbolMapper.parse_code(symbol)
 
     try:
+        if not history_worker:
+            raise RuntimeError("historical TqApi worker is unavailable")
         klines_df = await asyncio.to_thread(
-            worker.exec_cmd,
-            "get_kline",
+            history_worker.fetch,
             {"tq_symbol": tq_symbol, "duration_seconds": duration_secs, "data_length": count},
             15.0,
         )
@@ -1475,7 +1609,7 @@ class SilentEventAccessLogger(AccessLogger):
 
 
 def main():
-    global worker
+    global worker, history_worker
     parser = argparse.ArgumentParser(description="TqSdk Bridge for N-Trend")
     parser.add_argument("--port", type=int, default=8765, help="HTTP port to listen on")
     parser.add_argument("--parent-pid", type=int, default=0, help="Parent ntrend process PID")
@@ -1528,6 +1662,8 @@ def main():
     logger.info("Initializing TqBridge on 127.0.0.1:%d ...", port)
     worker = TqDataWorker(account=account, password=password)
     worker.start()
+    history_worker = TqHistoryWorker(account=account, password=password)
+    history_worker.start()
 
     app = create_app()
     try:
@@ -1543,6 +1679,8 @@ def main():
     finally:
         if worker:
             worker.stop()
+        if history_worker:
+            history_worker.stop()
 
 
 if __name__ == "__main__":

@@ -1,6 +1,7 @@
 use super::*;
 use crate::storage::cache_revisions::{
-    market_series_boundary, market_series_revisions, SeriesRevision, SeriesRevisions,
+    market_series_boundary, market_series_change_start, market_series_revisions, SeriesRevision,
+    SeriesRevisions,
 };
 
 #[derive(Clone, PartialEq, Eq)]
@@ -25,15 +26,34 @@ impl BarHistoryStamp {
         self.raw.is_some()
     }
 
-    fn patch_start<'a>(&'a self, previous: &'a Self) -> Option<&'a str> {
+    async fn patch_start(
+        &self,
+        previous: &Self,
+        db: &impl ConnectionTrait,
+        symbol: &str,
+        timeframe: &str,
+    ) -> Result<Option<String>> {
         if self.uses_raw() || previous.uses_raw() || self.rollovers != previous.rollovers {
-            return None;
+            return Ok(None);
         }
-        let boundary = self.visible.as_deref()?.min(previous.visible.as_deref()?);
+        let (Some(current_visible), Some(previous_visible)) =
+            (self.visible.as_deref(), previous.visible.as_deref())
+        else {
+            return Ok(None);
+        };
+        let boundary = current_visible.min(previous_visible);
         match self.series.revision.checked_sub(previous.series.revision) {
-            Some(0) => Some(boundary),
-            Some(1) => Some(boundary.min(self.series.changed_at.as_str())),
-            _ => None,
+            Some(0) => Ok(Some(boundary.to_owned())),
+            Some(_) => Ok(market_series_change_start(
+                db,
+                symbol,
+                timeframe,
+                previous.series.revision,
+                self.series.revision,
+            )
+            .await?
+            .map(|changed| boundary.min(changed.as_str()).to_owned())),
+            None => Ok(None),
         }
     }
 }
@@ -48,13 +68,13 @@ impl Services {
             .lock((symbol.to_owned(), timeframe.to_owned()))
             .await;
         if let Some((stamp, rows)) = slot.as_ref() {
-            let current = market_series_boundary(&self.db, symbol, timeframe).await?;
+            let current = market_series_boundary(&self.chart_db, symbol, timeframe).await?;
             if *stamp == BarHistoryStamp::new(current.versions, current.visible, stamp.uses_raw()) {
                 return Ok(rows.clone());
             }
         }
         let _read = self.history_reads.acquire().await?;
-        let conn = self.db.begin().await?;
+        let conn = self.chart_db.begin().await?;
         let current = market_series_boundary(&conn, symbol, timeframe).await?;
         let cutoff = current.cutoff;
         let with_raw =
@@ -67,17 +87,22 @@ impl Services {
             }
         }
 
-        let (mut bars, incremental) = if let Some(((_, rows), start)) = slot
-            .as_ref()
-            .and_then(|cached| derived.patch_start(&cached.0).map(|start| (cached, start)))
-        {
-            let start_dt = parse_dt(start);
+        let patch = if let Some((stamp, rows)) = slot.as_ref() {
+            derived
+                .patch_start(stamp, &conn, symbol, timeframe)
+                .await?
+                .map(|start| (rows, start))
+        } else {
+            None
+        };
+        let (mut bars, incremental) = if let Some((rows, start)) = patch {
+            let start_dt = parse_dt(&start);
             match start_dt {
                 Some(start_dt) if rows.windows(2).all(|pair| pair[0].dt < pair[1].dt) => {
                     let prefix = rows.partition_point(|bar| bar.dt < start_dt);
                     let mut bars = rows[..prefix].to_vec();
                     bars.extend(
-                        repo::series_window(&conn, symbol, timeframe, start, &cutoff)
+                        repo::series_window(&conn, symbol, timeframe, &start, &cutoff)
                             .await?
                             .iter()
                             .filter_map(model_to_bar),
@@ -132,12 +157,16 @@ impl Services {
             .lock((symbol.to_owned(), "5m".into()))
             .await;
         if let Some((stamp, rows)) = slot.as_ref() {
-            if *stamp == market_series_revisions(&self.db, symbol, "5m").await?.raw {
+            if *stamp
+                == market_series_revisions(&self.chart_db, symbol, "5m")
+                    .await?
+                    .raw
+            {
                 return Ok(rows.clone());
             }
         }
         let _read = self.history_reads.acquire().await?;
-        let conn = self.db.begin().await?;
+        let conn = self.chart_db.begin().await?;
         let stamp = market_series_revisions(&conn, symbol, "5m").await?.raw;
         if let Some((old, rows)) = slot.as_ref() {
             if *old == stamp {
@@ -145,15 +174,22 @@ impl Services {
                 return Ok(rows.clone());
             }
         }
-        let rows = match slot.as_ref() {
-            Some((old, rows)) if stamp.revision.checked_sub(old.revision) == Some(1) => {
-                let prefix = rows.partition_point(|bar| bar.datetime < stamp.changed_at);
+        let patch = if let Some((old, rows)) = slot.as_ref() {
+            market_series_change_start(&conn, symbol, "5m", old.revision, stamp.revision)
+                .await?
+                .map(|start| (rows, start))
+        } else {
+            None
+        };
+        let rows = match patch {
+            Some((rows, start)) => {
+                let prefix = rows.partition_point(|bar| bar.datetime.as_str() < start.as_str());
                 let mut bars = rows[..prefix].to_vec();
                 let last = repo::latest_raw_ts(&conn, symbol)
                     .await?
                     .unwrap_or_default();
                 bars.extend(
-                    repo::raw_klines_window(&conn, symbol, &stamp.changed_at, &last)
+                    repo::raw_klines_window(&conn, symbol, &start, &last)
                         .await?
                         .iter()
                         .map(model_to_fetch),

@@ -93,9 +93,16 @@ mod tests {
         use std::io::Read;
         let hub = RealtimeHub::new();
         let (id, mut modern, modern_disconnect) = hub
-            .register_with_baseline("new".into(), "admin".into(), ClientCapabilities {
-                trader_delta: true, gzip: true, ..Default::default()
-            }, None)
+            .register_with_baseline(
+                "new".into(),
+                "admin".into(),
+                ClientCapabilities {
+                    trader_delta: true,
+                    gzip: true,
+                    ..Default::default()
+                },
+                None,
+            )
             .await;
         let (_, legacy, legacy_disconnect) =
             hub.register_client("old".into(), "admin".into()).await;
@@ -131,9 +138,16 @@ mod tests {
     async fn compact_diagnostics_preserve_legacy_deltas() {
         let hub = RealtimeHub::new();
         let (_, mut modern, _) = hub
-            .register_with_baseline("new".into(), "admin".into(), ClientCapabilities {
-                trader_delta: true, compact_diagnostics: true, ..Default::default()
-            }, None)
+            .register_with_baseline(
+                "new".into(),
+                "admin".into(),
+                ClientCapabilities {
+                    trader_delta: true,
+                    compact_diagnostics: true,
+                    ..Default::default()
+                },
+                None,
+            )
             .await;
         let (_, mut legacy, _) = hub.register_client("old".into(), "admin".into()).await;
         let mut publisher = n_protocol::trader_stream::TraderPublisher::new("test".into());
@@ -640,7 +654,12 @@ impl RealtimeHub {
         };
         if let Some(frame) = PreparedEvent::new(msg, gzip).await {
             self.clients.write().await.retain(|id, session| {
-                Self::enqueue(*id, session, frame.message(session.capabilities.gzip), topic)
+                Self::enqueue(
+                    *id,
+                    session,
+                    frame.message(session.capabilities.gzip),
+                    topic,
+                )
             });
         }
     }

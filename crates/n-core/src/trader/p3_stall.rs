@@ -4,8 +4,11 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use super::super::shadow_market::{
+    is_session_bar, is_trading_instant, next_session_bar, quote_window_elapsed, QuoteGap, BAR,
+    BAR_GRACE,
+};
 use super::{ExecutionState, ManagedPosition, TradeRecord};
-use super::super::shadow_market::{is_session_bar, is_trading_instant, next_session_bar, quote_window_elapsed, QuoteGap, BAR, BAR_GRACE};
 use crate::{
     fetch::kline::Kline,
     session::SessionCalendar,
@@ -194,9 +197,7 @@ impl P3StallBook {
         affected: impl Fn(&Observation) -> bool,
     ) {
         for (id, row) in &mut self.0 {
-            if row.watching() && positions.get(id).is_some_and(|p| !p.is_closed)
-                && affected(row)
-            {
+            if row.watching() && positions.get(id).is_some_and(|p| !p.is_closed) && affected(row) {
                 row.invalid = Some(reason.into());
             }
         }
@@ -326,6 +327,9 @@ impl ExecutionState {
         quotes: &HashMap<String, ExecutionQuote>,
         now: i64,
     ) -> bool {
+        if !self.p3_stall.0.values().any(|row| row.watching()) {
+            return false;
+        }
         let mut changed = false;
         let (positions, closes) = (&self.positions, &self.closes);
         for (id, row) in &mut self.p3_stall.0 {
@@ -471,7 +475,10 @@ impl Observation {
     }
 
     fn on_quote(&mut self, q: &ExecutionQuote, now: i64) -> bool {
-        self.last_quote_at = Some(self.last_quote_at.map_or(q.timestamp, |last| last.max(q.timestamp)));
+        self.last_quote_at = Some(
+            self.last_quote_at
+                .map_or(q.timestamp, |last| last.max(q.timestamp)),
+        );
         let Some(signal) = &self.signal else {
             let r = self.r(q.last);
             if q.timestamp

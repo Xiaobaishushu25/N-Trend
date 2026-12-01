@@ -1,6 +1,6 @@
-use super::*;
 use super::execution_settlement::ReconciledFee;
 use super::execution_versions::RevisionSource;
+use super::*;
 use n_protocol::trader_stream::{ConditionRows, SharedTraderSnapshot};
 use serde_json::{json, Value};
 
@@ -49,6 +49,34 @@ impl<T: Clone + PartialEq> FieldUpdate<T> {
     }
 }
 
+#[derive(Clone)]
+struct SharedArc<T>(Arc<T>);
+
+impl<T: PartialEq> PartialEq for SharedArc<T> {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0) || self.0 == other.0
+    }
+}
+
+#[derive(Clone, PartialEq)]
+struct ComparisonSummaryKey {
+    comparison_version: u64,
+    p3_runner_version: u64,
+    p3_stall_version: u64,
+    definition: StrategyDefinition,
+    positions: SharedState<HashMap<String, ManagedPosition>>,
+    history: SharedState<Vec<TradeRecord>>,
+}
+
+#[derive(Clone, PartialEq)]
+struct CalendarHealthKey {
+    definition: StrategyDefinition,
+    conditions: SharedState<HashMap<String, ConditionOrder>>,
+    positions: SharedState<HashMap<String, ManagedPosition>>,
+    orders_revision: u64,
+    minute: i64,
+}
+
 /// Owned by a single account publisher. Compare typed fields under the
 /// execution lock and serialize changed fields after releasing it.
 #[derive(Default)]
@@ -56,19 +84,29 @@ pub struct ExecutionSnapshotCache {
     conditions: SharedState<HashMap<String, ConditionOrder>>,
     condition_rows: Arc<ConditionRows>,
     positions: Option<CachedField<SharedState<HashMap<String, ManagedPosition>>>>,
-    history: Option<CachedField<(SharedState<Vec<TradeRecord>>, Option<Arc<HashMap<String, ReconciledFee>>>)>>,
+    history: Option<
+        CachedField<(
+            SharedState<Vec<TradeRecord>>,
+            Option<SharedArc<HashMap<String, ReconciledFee>>>,
+        )>,
+    >,
     statistics: Arc<Value>,
+    comparison_summary: Option<CachedField<ComparisonSummaryKey>>,
+    calendar_health: Option<CachedField<CalendarHealthKey>>,
     strategy_revisions: Option<CachedField<RevisionSource>>,
     strategy_states: Option<CachedField<SharedState<HashMap<String, Value>>>>,
     entry_decisions: Option<CachedField<SharedState<HashMap<String, Value>>>>,
-    symbol_slots: Option<CachedField<HashMap<String, String>>>,
+    symbol_slots: Option<CachedField<SharedState<HashMap<String, String>>>>,
 }
 
 impl ExecutionState {
     fn close_progress(&self, now: i64) -> Value {
         let mut rows = Vec::new();
         for (id, task) in &self.closes {
-            let Some(position) = self.positions.get(id).filter(|position| !position.is_closed)
+            let Some(position) = self
+                .positions
+                .get(id)
+                .filter(|position| !position.is_closed)
             else {
                 continue;
             };
@@ -104,36 +142,37 @@ impl ExecutionState {
                 }
             }
             let unreserved = (remaining - reserved).max(0);
-            let (status, reference, detail) = if let Some(error) =
-                self.persistence_error.as_deref().or(self.error.as_deref())
-            {
-                ("blocked", None, Some(error))
-            } else if let Some(((_, _, reference), status, order)) =
-                pending.filter(|_| unreserved == 0)
-            {
-                (status, Some(reference.as_str()), Some(order.note.as_str()))
-            } else if !self.broker_ready || !self.broker_connected {
-                ("waiting_broker", None, None)
-            } else if self.market_error.is_some()
-                || !self
-                    .quotes
-                    .get(&position.instrument_id.to_uppercase())
-                    .is_some_and(|quote| quote.valid_at(now))
-            {
-                ("waiting_quote", None, self.market_error.as_deref())
-            } else {
-                let rejections = self.rejected_submission_state();
-                let rejection = rejections
-                    .latest_exit_rejections
-                    .get(id)
-                    .and_then(|reference| self.orders.get_key_value(reference));
-                match rejection {
-                    Some((reference, order)) => {
-                        ("rejected", Some(reference.as_str()), Some(order.note.as_str()))
+            let (status, reference, detail) =
+                if let Some(error) = self.persistence_error.as_deref().or(self.error.as_deref()) {
+                    ("blocked", None, Some(error))
+                } else if let Some(((_, _, reference), status, order)) =
+                    pending.filter(|_| unreserved == 0)
+                {
+                    (status, Some(reference.as_str()), Some(order.note.as_str()))
+                } else if !self.broker_ready || !self.broker_connected {
+                    ("waiting_broker", None, None)
+                } else if self.market_error.is_some()
+                    || !self
+                        .quotes
+                        .get(&position.instrument_id.to_uppercase())
+                        .is_some_and(|quote| quote.valid_at(now))
+                {
+                    ("waiting_quote", None, self.market_error.as_deref())
+                } else {
+                    let rejections = self.rejected_submission_state();
+                    let rejection = rejections
+                        .latest_exit_rejections
+                        .get(id)
+                        .and_then(|reference| self.orders.get_key_value(reference));
+                    match rejection {
+                        Some((reference, order)) => (
+                            "rejected",
+                            Some(reference.as_str()),
+                            Some(order.note.as_str()),
+                        ),
+                        None => ("waiting_submit", None, None),
                     }
-                    None => ("waiting_submit", None, None),
-                }
-            };
+                };
             rows.push(json!({
                 "position_id": id,
                 "instrument_id": position.instrument_id,
@@ -150,7 +189,11 @@ impl ExecutionState {
             left["instrument_id"]
                 .as_str()
                 .cmp(&right["instrument_id"].as_str())
-                .then_with(|| left["position_id"].as_str().cmp(&right["position_id"].as_str()))
+                .then_with(|| {
+                    left["position_id"]
+                        .as_str()
+                        .cmp(&right["position_id"].as_str())
+                })
         });
         Value::Array(rows)
     }
@@ -163,33 +206,82 @@ impl ExecutionEngine {
         include_strategy_details: bool,
     ) -> Result<SharedTraderSnapshot> {
         let cfg = self.config.read().await;
+        let config_json = serde_json::to_value(&*cfg)?;
+        let cfg_snapshot = include_strategy_details.then(|| cfg.clone());
+        drop(cfg);
         let fee_projection = self.settlement_projection.read().await.clone();
+        let now = self.now_utc().timestamp();
+
         let s = self.state.lock().await;
         let mut fields = SharedTraderSnapshot::default();
-        fields.insert("config", serde_json::to_value(&*cfg)?);
-        let revisions = include_strategy_details.then(|| {
-            FieldUpdate::capture(&cache.strategy_revisions, &RevisionSource::capture(&s, &cfg))
+        fields.insert("config", config_json);
+        let revisions = cfg_snapshot.as_ref().map(|cfg| {
+            FieldUpdate::capture(&cache.strategy_revisions, &RevisionSource::capture(&s, cfg))
         });
-        drop(cfg);
         let conditions = s.conditions.clone();
         let positions = FieldUpdate::capture(&cache.positions, &s.positions);
-        let settlement_rows = fee_projection.as_ref()
+        let settlement_rows = fee_projection
+            .as_ref()
             .filter(|projection| projection.belongs_to(s.account.as_deref()))
-            .map(|projection| projection.rows.clone());
+            .map(|projection| SharedArc(projection.rows.clone()));
         let history = FieldUpdate::capture(&cache.history, &(s.history.clone(), settlement_rows));
-        fields.insert("execution_error", json!(s.execution_error()));
-        fields.insert(
-            "strategy_comparison",
-            Self::comparison_summary_for_state(&s),
-        );
+        let execution_error = s.execution_error().map(str::to_owned);
 
-        let now = self.now_utc().timestamp();
-        let calendar = self.calendar_health_for_state(&s, now);
+        let comparison_key = ComparisonSummaryKey {
+            comparison_version: s.comparison.version(),
+            p3_runner_version: s.p3_runner.version(),
+            p3_stall_version: s.p3_stall.version(),
+            definition: s.definition.clone(),
+            positions: s.positions.clone(),
+            history: s.history.clone(),
+        };
+        let comparison_summary = if let Some(cached) = cache
+            .comparison_summary
+            .as_ref()
+            .filter(|cached| cached.data == comparison_key)
+        {
+            Ok(cached.json.clone())
+        } else {
+            let value = Self::comparison_summary_for_state(&s);
+            let json = Arc::new(value);
+            cache.comparison_summary = Some(CachedField {
+                data: comparison_key,
+                json: json.clone(),
+            });
+            Ok::<_, anyhow::Error>(json)
+        }?;
+
+        let calendar_key = CalendarHealthKey {
+            definition: s.definition.clone(),
+            conditions: s.conditions.clone(),
+            positions: s.positions.clone(),
+            orders_revision: s.orders.revision(),
+            minute: now / 60,
+        };
+        enum CalendarCapture {
+            Reuse(Arc<Value>),
+            Compute(CalendarHealthKey, HashSet<String>),
+        }
+        let calendar_capture = if let Some(cached) = cache
+            .calendar_health
+            .as_ref()
+            .filter(|cached| cached.data == calendar_key)
+        {
+            CalendarCapture::Reuse(cached.json.clone())
+        } else {
+            CalendarCapture::Compute(calendar_key, s.unsettled_condition_ids())
+        };
+
         let details = if include_strategy_details {
-            fields.insert("strategy", serde_json::to_value(&s.definition)?);
-            fields.insert("paused", json!(s.paused));
-            fields.insert("close_progress", s.close_progress(now));
+            let close_progress = if s.closes.is_empty() {
+                Value::Array(Vec::new())
+            } else {
+                s.close_progress(now)
+            };
             Some((
+                s.definition.clone(),
+                s.paused,
+                close_progress,
                 FieldUpdate::capture(&cache.strategy_states, &s.strategy_states),
                 FieldUpdate::capture(&cache.entry_decisions, &s.entry_decisions),
                 FieldUpdate::capture(&cache.symbol_slots, &s.symbol_slots),
@@ -198,6 +290,27 @@ impl ExecutionEngine {
             None
         };
         drop(s);
+
+        fields.insert("execution_error", json!(execution_error));
+        fields.insert_shared("strategy_comparison", comparison_summary);
+        let calendar = match calendar_capture {
+            CalendarCapture::Reuse(cached) => cached,
+            CalendarCapture::Compute(key, unsettled) => {
+                let value = self.calendar_health_for_parts(
+                    &key.definition,
+                    &key.conditions,
+                    &key.positions,
+                    &unsettled,
+                    now,
+                );
+                let json = Arc::new(json!(value));
+                cache.calendar_health = Some(CachedField {
+                    data: key,
+                    json: json.clone(),
+                });
+                json
+            }
+        };
 
         if !Arc::ptr_eq(&cache.conditions.0, &conditions.0) {
             let updates = conditions
@@ -226,7 +339,7 @@ impl ExecutionEngine {
                 let mut confirmed = 0;
                 let (mut commission, mut net_pnl) = (0_i64, 0_i64);
                 for (record, json) in data.iter().zip(history.as_array_mut().unwrap()) {
-                    if let Some(fee) = fees.get(&record.id) {
+                    if let Some(fee) = fees.0.get(&record.id) {
                         json["fee_reconciliation"] = serde_json::to_value(fee)?;
                         if fee.status == "confirmed" {
                             confirmed += 1;
@@ -254,8 +367,13 @@ impl ExecutionEngine {
             );
         }
         let mut diagnostics = SharedTraderSnapshot::default();
-        diagnostics.insert("calendar_health", json!(calendar));
-        if let Some((states, entry_decisions, symbol_slots)) = details {
+        diagnostics.insert_shared("calendar_health", calendar);
+        if let Some((definition, paused, close_progress, states, entry_decisions, symbol_slots)) =
+            details
+        {
+            fields.insert("strategy", serde_json::to_value(&definition)?);
+            fields.insert("paused", json!(paused));
+            fields.insert("close_progress", close_progress);
             diagnostics.insert_shared("states", states.render_json(&mut cache.strategy_states)?);
             diagnostics.insert_shared(
                 "entry_decisions",

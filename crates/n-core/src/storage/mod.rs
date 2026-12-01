@@ -8,7 +8,7 @@ use anyhow::{anyhow, Context, Result};
 use sea_orm::{
     ConnectionTrait, DatabaseConnection, DbBackend, Schema, SqlxSqliteConnector, Statement,
 };
-use tracing::info;
+use tracing::{info, warn};
 
 pub mod cache_revisions;
 pub mod entities;
@@ -43,6 +43,11 @@ pub async fn connect(path: &Path) -> Result<DatabaseConnection> {
 
     let db = SqlxSqliteConnector::from_sqlx_sqlite_pool(pool);
     migrate_with_path(&db, Some(path)).await?;
+    // Let SQLite refresh only statistics it considers stale. This is bounded
+    // and safe to run at every start, unlike a full ANALYZE on the trading DB.
+    if let Err(error) = db.execute_unprepared("PRAGMA optimize").await {
+        warn!(%error, "SQLite 自动优化失败，继续启动");
+    }
     Ok(db)
 }
 
@@ -65,6 +70,28 @@ pub async fn connect_chart_reader(path: &Path) -> Result<DatabaseConnection> {
     Ok(SqlxSqliteConnector::from_sqlx_sqlite_pool(pool))
 }
 
+/// A bounded read/write pool for review jobs. It intentionally shares the WAL
+/// file but not the latency-sensitive connection budget used by trading and
+/// market ingestion.
+pub async fn connect_review_pool(path: &Path) -> Result<DatabaseConnection> {
+    use sea_orm::sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+    let pool = SqlitePoolOptions::new()
+        .max_connections(2)
+        .acquire_timeout(Duration::from_secs(10))
+        .acquire_slow_threshold(Duration::from_millis(500))
+        .connect_with(
+            SqliteConnectOptions::new()
+                .filename(path)
+                .journal_mode(sea_orm::sqlx::sqlite::SqliteJournalMode::Wal)
+                .synchronous(sea_orm::sqlx::sqlite::SqliteSynchronous::Normal)
+                .foreign_keys(true)
+                .busy_timeout(Duration::from_secs(15)),
+        )
+        .await
+        .with_context(|| format!("连接复盘隔离池失败 ({})", path.display()))?;
+    Ok(SqlxSqliteConnector::from_sqlx_sqlite_pool(pool))
+}
+
 #[cfg(test)]
 mod pool_tests {
     use super::*;
@@ -72,20 +99,37 @@ mod pool_tests {
 
     #[tokio::test]
     async fn chart_pool_can_read_when_shared_pool_is_fully_leased() {
-        let path = std::env::temp_dir().join(format!("ntrend-chart-{}.sqlite", uuid::Uuid::new_v4()));
+        let path =
+            std::env::temp_dir().join(format!("ntrend-chart-{}.sqlite", uuid::Uuid::new_v4()));
         let primary = connect(&path).await.unwrap();
-        primary.execute_unprepared("CREATE TABLE chart_pool_probe(n INTEGER); INSERT INTO chart_pool_probe VALUES(1)").await.unwrap();
+        primary
+            .execute_unprepared(
+                "CREATE TABLE chart_pool_probe(n INTEGER); INSERT INTO chart_pool_probe VALUES(1)",
+            )
+            .await
+            .unwrap();
         let chart = connect_chart_reader(&path).await.unwrap();
         let pool = primary.get_sqlite_connection_pool();
         let mut leases = Vec::new();
         for _ in 0..8 {
             leases.push(pool.acquire().await.unwrap());
         }
-        let row = tokio::time::timeout(Duration::from_secs(1), chart.query_one(
-            Statement::from_string(DbBackend::Sqlite, "SELECT n FROM chart_pool_probe"),
-        )).await.unwrap().unwrap().unwrap();
+        let row = tokio::time::timeout(
+            Duration::from_secs(1),
+            chart.query_one(Statement::from_string(
+                DbBackend::Sqlite,
+                "SELECT n FROM chart_pool_probe",
+            )),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
         assert_eq!(row.try_get::<i64>("", "n").unwrap(), 1);
-        assert!(chart.execute_unprepared("UPDATE chart_pool_probe SET n=2").await.is_err());
+        assert!(chart
+            .execute_unprepared("UPDATE chart_pool_probe SET n=2")
+            .await
+            .is_err());
         drop(leases);
         chart.get_sqlite_connection_pool().close().await;
         pool.close().await;

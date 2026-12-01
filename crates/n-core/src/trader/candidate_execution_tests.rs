@@ -560,7 +560,9 @@ fn test_condition(id: &str, symbol: &str, instrument_id: &str) -> ConditionOrder
 #[test]
 fn rollover_slot_release_does_not_block_new_contract() {
     let mut state = ExecutionState::default();
-    state.symbol_release_after.insert("EB0:EB2612".into(), 77256);
+    state
+        .symbol_release_after
+        .insert("EB0:EB2612".into(), 77256);
     state.quote_sequences.insert("EB2701".into(), 29940);
     state.quote_sequences.insert("EB2612".into(), 70000);
 
@@ -608,14 +610,20 @@ fn old_binary_can_load_sqlite_records_written_by_new_binary_on_rollback() {
     let (mut store, mut state) = super::ExecutionStore::open(&path).unwrap();
 
     // 模拟新版：释放槽位并记录新格式 "EB0:EB2701" -> 29940 (数值型)
-    state.symbol_release_after.insert("EB0:EB2701".into(), 29940);
+    state
+        .symbol_release_after
+        .insert("EB0:EB2701".into(), 29940);
     store.save(&state).unwrap();
     drop(store);
 
     // 模拟旧版直接读取 SQLite execution_fields 字段
     let db_path = path.with_file_name("trader_execution.sqlite3");
-    let conn = rusqlite::Connection::open_with_flags(&db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
-    let mut stmt = conn.prepare("SELECT key, value FROM execution_fields WHERE field='symbol_release_after'").unwrap();
+    let conn =
+        rusqlite::Connection::open_with_flags(&db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap();
+    let mut stmt = conn
+        .prepare("SELECT key, value FROM execution_fields WHERE field='symbol_release_after'")
+        .unwrap();
     let mut rows = stmt.query([]).unwrap();
 
     let mut old_loaded_map: HashMap<String, u64> = HashMap::new();

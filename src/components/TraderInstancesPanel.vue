@@ -249,11 +249,11 @@ function openConfigure() {
   strategyChangeNote.value = ''
   if (!selected.value) return
   config.value = {
-    quote_source: 'tianqin',
+    quote_source: 'ctp',
     ...selected.value.config,
   }
   if (!config.value.quote_source) {
-    config.value.quote_source = 'tianqin'
+    config.value.quote_source = 'ctp'
   }
   strategy.value = { ...selected.value.strategy }
   parameters.value = JSON.stringify(selected.value.strategy.parameters ?? {}, null, 2)
@@ -281,7 +281,7 @@ async function create() {
       account.config = { initial_balance: balance.value, contracts: mapping }
     }
     const preset = presets.value.find(p => presetKey(p) === createPreset.value || p.definition.strategy_id === createPreset.value)
-    const candidateConfig: ExecutionConfig = { mode: 'SemiAuto', max_risk_percent: 1, daily_loss_limit_r: 3, default_large_volume: 1, default_small_volume: 1, order_wait_seconds: 3, slippage_ticks: 0, max_slippage_ticks: 20, max_exit_slippage_ticks: 0, min_entry_risk_ticks: 10, quote_source: 'tianqin' }
+    const candidateConfig: ExecutionConfig = { mode: 'SemiAuto', max_risk_percent: 1, daily_loss_limit_r: 3, default_large_volume: 1, default_small_volume: 1, order_wait_seconds: 3, slippage_ticks: 0, max_slippage_ticks: 20, max_exit_slippage_ticks: 0, min_entry_risk_ticks: 10, quote_source: 'ctp' }
     const result = await api.traderInstanceRequest<{ instance_id: string }>('create', undefined, { name: name.value, ...(kind.value === 'simnow' ? { simnow: { ...simnow.value } } : { account }), copy_from: copyFrom.value,
       ...(preset ? { strategy: preset.definition, config: candidateConfig } : {}) })
     await trader.loadInstances(); await trader.selectInstance(result.instance_id)

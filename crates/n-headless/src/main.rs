@@ -37,7 +37,7 @@ fn log_filter(level: &str) -> tracing_subscriber::EnvFilter {
             .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(level));
     }
     let base = format!(
-        "{level},sqlx=warn,sea-orm=warn,sea_orm=warn,hyper=warn,reqwest=warn,rustls=warn,h2=warn,tower_http=warn"
+        "{level},sqlx=warn,sqlx::query=error,sea-orm=warn,sea_orm=warn,hyper=warn,reqwest=warn,rustls=warn,h2=warn,tower_http=warn"
     );
     tracing_subscriber::EnvFilter::try_new(&base)
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info,sqlx=warn,sea-orm=warn"))
@@ -120,7 +120,10 @@ async fn main() -> anyhow::Result<()> {
         return Ok(());
     }
     let mut args = std::env::args_os().skip(1);
-    if let Some(path) = args.find(|arg| arg == "--export-execution-state").and_then(|_| args.next()) {
+    if let Some(path) = args
+        .find(|arg| arg == "--export-execution-state")
+        .and_then(|_| args.next())
+    {
         let state = n_core::trader::execution::export_execution_state(Path::new(&path))?;
         serde_json::to_writer(std::io::stdout().lock(), &state)?;
         return Ok(());
@@ -230,6 +233,7 @@ async fn main() -> anyhow::Result<()> {
     }
 
     let chart_db = storage::connect_chart_reader(&db_path).await?;
+    let review_db = storage::connect_review_pool(&db_path).await?;
     let services = Arc::new(
         Services::new(db.clone(), config.clone(), config_path.clone())
             .await?
@@ -255,7 +259,7 @@ async fn main() -> anyhow::Result<()> {
     }
 
     // 初始化全局上下文
-    let ctx = ServerContext::new(db, services, data_dir, secrets);
+    let ctx = ServerContext::new_with_review(db, review_db, services, data_dir, secrets);
 
     n_core::trader::instances::migrate_default(&ctx.data_dir)?;
     let instances = n_core::trader::instances::InstanceManager::open(
@@ -334,6 +338,11 @@ async fn main() -> anyhow::Result<()> {
 
 fn init_logging(dir: &Path, level: &str) -> anyhow::Result<()> {
     std::fs::create_dir_all(dir)?;
+    prune_application_logs(
+        dir,
+        std::time::Duration::from_secs(14 * 24 * 3600),
+        512 * 1024 * 1024,
+    );
     let file_appender = tracing_appender::rolling::daily(dir, "ntrend.log");
     let (file_writer, guard) = tracing_appender::non_blocking(file_appender);
     std::mem::forget(guard);
@@ -353,4 +362,44 @@ fn init_logging(dir: &Path, level: &str) -> anyhow::Result<()> {
         .with(file)
         .init();
     Ok(())
+}
+
+fn prune_application_logs(dir: &Path, max_age: std::time::Duration, max_bytes: u64) {
+    let now = std::time::SystemTime::now();
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut logs = entries
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if !name.starts_with("ntrend.log.") {
+                return None;
+            }
+            let metadata = entry.metadata().ok()?;
+            if !metadata.is_file() {
+                return None;
+            }
+            Some((entry.path(), metadata.modified().ok()?, metadata.len()))
+        })
+        .collect::<Vec<_>>();
+    logs.sort_by_key(|(_, modified, _)| *modified);
+    logs.retain(|(path, modified, _)| {
+        if now.duration_since(*modified).is_ok_and(|age| age > max_age) {
+            let _ = std::fs::remove_file(path);
+            false
+        } else {
+            true
+        }
+    });
+    let mut total = logs.iter().map(|(_, _, bytes)| *bytes).sum::<u64>();
+    for (path, _, bytes) in logs {
+        if total <= max_bytes {
+            break;
+        }
+        if std::fs::remove_file(path).is_ok() {
+            total = total.saturating_sub(bytes);
+        }
+    }
 }

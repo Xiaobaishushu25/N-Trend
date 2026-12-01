@@ -1116,6 +1116,7 @@ export interface StrategyDiagnostics {
 
 export interface StrategyEntryDecision {
   reason: string
+  at?: number
   chase_limit?: {
     phase: 'trigger_quote' | 'pre_submit_quote' | 'proposed_limit'
     side: 'buy' | 'sell'
@@ -1125,6 +1126,9 @@ export interface StrategyEntryDecision {
     limit_price: number
     max_deviation: number
     excess: number
+    quote?: {
+      timestamp?: number
+    }
   }
 }
 

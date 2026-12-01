@@ -118,20 +118,16 @@ pub fn spawn(ctx: Arc<ServerContext>) {
                                     let started = Instant::now();
                                     let mut validate_time = Duration::ZERO;
                                     let mut reconcile_time = Duration::ZERO;
-                                    let mut dispatch_time = Duration::ZERO;
                                     let (result, execution) = ExecutionTimings::measure(async {
                                         measure_stage(
                                             &mut validate_time,
                                             manager.validate_snapshot(&account.definition.id, &s),
                                         ).await?;
                                         let evs = measure_stage(
-                                            &mut reconcile_time, account.engine.reconcile(&s),
+                                            &mut reconcile_time, account.engine.reconcile_and_dispatch(&s),
                                         ).await?;
                                         dispatch_live_trade_emails(&c, &account.definition.name, evs);
-                                        measure_stage(
-                                            &mut dispatch_time,
-                                            account.engine.dispatch(StrategyEvent::ExecutionUpdate(s.clone())),
-                                        ).await
+                                        Ok::<_, anyhow::Error>(())
                                     }).await;
                                     let elapsed = started.elapsed();
                                     if elapsed >= Duration::from_millis(500)
@@ -142,8 +138,9 @@ pub fn spawn(ctx: Arc<ServerContext>) {
                                             processing_ms = elapsed.as_millis(),
                                             validate_ms = validate_time.as_millis(),
                                             reconcile_ms = reconcile_time.as_millis(),
-                                            strategy_dispatch_ms = dispatch_time.as_millis(),
+                                            strategy_dispatch_ms = execution.strategy_handler.as_millis(),
                                             state_lock_wait_ms = execution.state_lock_wait.as_millis(),
+                                            state_lock_hold_ms = execution.state_lock_hold.as_millis(),
                                             save_ms = execution.save_total.as_millis(),
                                             sqlite_write_ms = execution.sqlite_write.as_millis(),
                                             sqlite_commit_ms = execution.sqlite_commit.as_millis(),
@@ -191,7 +188,9 @@ pub fn spawn(ctx: Arc<ServerContext>) {
 }
 
 async fn run_settlement(
-    ctx: Arc<ServerContext>, r: Arc<InstanceRuntime>, client: n_core::trader::CtpTraderClient,
+    ctx: Arc<ServerContext>,
+    r: Arc<InstanceRuntime>,
+    client: n_core::trader::CtpTraderClient,
 ) {
     let mut timer = tokio::time::interval(Duration::from_secs(15));
     timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -199,7 +198,14 @@ async fn run_settlement(
     loop {
         timer.tick().await;
         if ctx.is_shutting_down.load(Ordering::Relaxed)
-            || ctx.instances.get().unwrap().get(&r.definition.id).await.is_err() {
+            || ctx
+                .instances
+                .get()
+                .unwrap()
+                .get(&r.definition.id)
+                .await
+                .is_err()
+        {
             break;
         }
         if let Err(error) = r.engine.refresh_settlement_projection().await {
@@ -210,19 +216,29 @@ async fn run_settlement(
             if snapshot["health"]["logged_in"] != true || snapshot["bridge_online"] == false {
                 continue;
             }
-            snapshot["health"]["trading_day"].as_str().unwrap_or("").to_owned()
+            snapshot["health"]["trading_day"]
+                .as_str()
+                .unwrap_or("")
+                .to_owned()
         };
         if trading_day.len() != 8 {
             continue;
         }
-        let shanghai = chrono::Utc::now().with_timezone(&chrono::FixedOffset::east_opt(8 * 3600).unwrap());
+        let shanghai =
+            chrono::Utc::now().with_timezone(&chrono::FixedOffset::east_opt(8 * 3600).unwrap());
         let can_try_today = trading_day == shanghai.format("%Y%m%d").to_string()
             && shanghai.time() >= chrono::NaiveTime::from_hms_opt(15, 30, 0).unwrap();
         let now = Instant::now();
-        let Some(day) = r.engine.settlement_days_to_query().await.into_iter().find(|day| {
-            (day < &trading_day || (can_try_today && day == &trading_day))
-                && retry_at.get(day).is_none_or(|retry| *retry <= now)
-        }) else {
+        let Some(day) = r
+            .engine
+            .settlement_days_to_query()
+            .await
+            .into_iter()
+            .find(|day| {
+                (day < &trading_day || (can_try_today && day == &trading_day))
+                    && retry_at.get(day).is_none_or(|retry| *retry <= now)
+            })
+        else {
             continue;
         };
         let delay = match client.settlement(&day).await {
@@ -735,13 +751,17 @@ impl SlowAccountCycles {
         }
         self.slow_cycles += usize::from(slow);
         self.quotes_past_age_limit += cycle.quotes_past_age_limit;
-        self.max_quote_age_seconds = self.max_quote_age_seconds.max(cycle.oldest_quote_age_seconds);
+        self.max_quote_age_seconds = self
+            .max_quote_age_seconds
+            .max(cycle.oldest_quote_age_seconds);
         self.max_feed_to_consumer_seconds = self
             .max_feed_to_consumer_seconds
             .max(cycle.oldest_feed_to_consumer_seconds);
-        self.max_waiting_batches = self
-            .max_waiting_batches
-            .max(cycle.waiting_batches_at_start.max(cycle.waiting_batches_at_end));
+        self.max_waiting_batches = self.max_waiting_batches.max(
+            cycle
+                .waiting_batches_at_start
+                .max(cycle.waiting_batches_at_end),
+        );
         if self
             .slowest
             .as_ref()
@@ -757,12 +777,14 @@ impl SlowAccountCycles {
         };
         let execution = cycle.execution;
         tracing::warn!(
-            instance_id, slow_cycles = self.slow_cycles,
+            instance_id,
+            slow_cycles = self.slow_cycles,
             quotes_past_age_limit = self.quotes_past_age_limit,
             max_quote_age_seconds = self.max_quote_age_seconds,
             max_feed_to_consumer_seconds = self.max_feed_to_consumer_seconds,
             max_waiting_batches = self.max_waiting_batches,
-            batch_quotes = cycle.batch_quotes, failed = cycle.failed,
+            batch_quotes = cycle.batch_quotes,
+            failed = cycle.failed,
             sampled_cycle_finished_at_ms = cycle.finished_at_ms,
             processing_ms = cycle.elapsed.as_millis(),
             paper_quotes_ms = cycle.paper_quotes.as_millis(),
@@ -777,8 +799,10 @@ impl SlowAccountCycles {
             drive_after_quotes_ms = execution.drive_after_quotes.as_millis(),
             drive_lock_wait_ms = execution.drive_lock_wait.as_millis(),
             state_lock_wait_ms = execution.state_lock_wait.as_millis(),
+            state_lock_hold_ms = execution.state_lock_hold.as_millis(),
             broker_request_ms = execution.broker_requests.as_millis(),
-            save_count = execution.save_count, save_ms = execution.save_total.as_millis(),
+            save_count = execution.save_count,
+            save_ms = execution.save_total.as_millis(),
             sqlite_write_ms = execution.sqlite_write.as_millis(),
             sqlite_commit_ms = execution.sqlite_commit.as_millis(),
             "实例执行消费较慢或报价过期"
@@ -873,9 +897,7 @@ async fn run_account(ctx: Arc<ServerContext>, r: Arc<InstanceRuntime>) {
         let (result, execution) = ExecutionTimings::measure(async {
             let dropped = std::mem::take(&mut *r.quote_gap.lock().await);
             if !dropped.is_empty() {
-                r.engine
-                    .quote_queue_gap(&dropped)
-                    .await?;
+                r.engine.quote_queue_gap(&dropped).await?;
             }
             if let Some(batch) = quotes {
                 if let (BrokerClient::Paper(p), false) = (&r.broker, batch.events.is_empty()) {
@@ -884,7 +906,8 @@ async fn run_account(ctx: Arc<ServerContext>, r: Arc<InstanceRuntime>) {
                         let evs = r.engine.reconcile(&p.snapshot()).await?;
                         dispatch_live_trade_emails(&ctx, &r.definition.name, evs);
                         Ok::<_, anyhow::Error>(())
-                    }).await;
+                    })
+                    .await;
                     if let Err(error) = result {
                         r.engine.shadow_quote_gap(None).await?;
                         return Err(error);
@@ -893,7 +916,8 @@ async fn run_account(ctx: Arc<ServerContext>, r: Arc<InstanceRuntime>) {
                 measure_stage(
                     &mut cycle.engine_quotes,
                     crate::runtime::apply_execution_quote_batch(&r.engine, batch),
-                ).await?;
+                )
+                .await?;
             }
             if timer_due {
                 last_timer = Some(Instant::now());
@@ -902,7 +926,8 @@ async fn run_account(ctx: Arc<ServerContext>, r: Arc<InstanceRuntime>) {
                     r.engine.dispatch(StrategyEvent::Timer {
                         timestamp: chrono::Utc::now().timestamp(),
                     }),
-                ).await
+                )
+                .await
                 {
                     r.engine.pause(true).await?;
                     tracing::error!("实例策略定时处理失败，继续执行平仓: {e}");
@@ -911,12 +936,12 @@ async fn run_account(ctx: Arc<ServerContext>, r: Arc<InstanceRuntime>) {
             if let BrokerClient::Paper(p) = &r.broker {
                 measure_stage(&mut cycle.paper_sync, async {
                     let s = p.snapshot();
-                    let evs = r.engine.reconcile(&s).await?;
+                    let evs = r.engine.reconcile_and_dispatch(&s).await?;
                     dispatch_live_trade_emails(&ctx, &r.definition.name, evs);
-                    r.engine.dispatch(StrategyEvent::ExecutionUpdate(s.clone())).await?;
                     *r.snapshot.write().await = s;
                     Ok::<_, anyhow::Error>(())
-                }).await?;
+                })
+                .await?;
             }
             // Apply at most one loaded symbol between quote batches. Slow I/O
             // remains in the background; engine mutations stay serialized here.
@@ -955,7 +980,8 @@ async fn run_account(ctx: Arc<ServerContext>, r: Arc<InstanceRuntime>) {
             }
             *r.runtime_error.write().await = None;
             Ok::<_, anyhow::Error>(())
-        }).await;
+        })
+        .await;
         cycle.execution = execution;
         cycle.failed = result.is_err();
         if let Err(e) = result {

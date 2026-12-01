@@ -55,7 +55,7 @@ impl ExecutionEngine {
         let Some(f) = &c.frozen else {
             return EntryDecision::Allow;
         };
-        let Ok(strategy) = self.registry.strategy(&f.definition) else {
+        let Ok(strategy) = self.registry.shared_strategy(&f.definition) else {
             return EntryDecision::Reject("strategy_unavailable".into());
         };
         strategy.check_portfolio(
@@ -157,17 +157,41 @@ impl ExecutionEngine {
         }
         Ok(())
     }
-    pub(super) fn calendar_health_for_state(
+    fn active_calendar_condition(
         &self,
-        s: &ExecutionState,
+        conditions_unsettled: &HashSet<String>,
+        positions: &HashMap<String, ManagedPosition>,
+        c: &ConditionOrder,
+    ) -> bool {
+        c.frozen.as_ref().is_some_and(|f| {
+            self.registry
+                .shared_strategy(&f.definition)
+                .is_ok_and(|p| p.entry_constraints().complete_15m)
+        }) && (matches!(
+            c.state,
+            ConditionState::Pending
+                | ConditionState::Triggered
+                | ConditionState::WaitingConfirm
+                | ConditionState::Working
+                | ConditionState::Unknown
+                | ConditionState::PartFilled
+                | ConditionState::Closing
+        ) || positions.get(&c.id).is_some_and(|p| !p.is_closed)
+            || conditions_unsettled.contains(&c.id))
+    }
+    pub(super) fn calendar_health_for_parts(
+        &self,
+        definition: &StrategyDefinition,
+        conditions: &HashMap<String, ConditionOrder>,
+        positions: &HashMap<String, ManagedPosition>,
+        unsettled_conditions: &HashSet<String>,
         now: i64,
     ) -> Vec<serde_json::Value> {
         let mut definitions =
-            std::collections::BTreeMap::from([(s.definition.revision.clone(), &s.definition)]);
-        for c in s
-            .conditions
+            std::collections::BTreeMap::from([(definition.revision.clone(), definition)]);
+        for c in conditions
             .values()
-            .filter(|c| self.completed_bar_condition(&s, c))
+            .filter(|c| self.active_calendar_condition(unsettled_conditions, positions, c))
         {
             if let Some(frozen) = &c.frozen {
                 definitions.insert(frozen.definition.revision.clone(), &frozen.definition);
@@ -177,6 +201,14 @@ impl ExecutionEngine {
             .values()
             .filter_map(|d| super::super::candidates::calendar_health(d, now))
             .collect()
+    }
+    pub(super) fn calendar_health_for_state(
+        &self,
+        s: &ExecutionState,
+        now: i64,
+    ) -> Vec<serde_json::Value> {
+        let unsettled = s.unsettled_condition_ids();
+        self.calendar_health_for_parts(&s.definition, &s.conditions, &s.positions, &unsettled, now)
     }
     pub async fn calendar_health(&self) -> Vec<serde_json::Value> {
         let s = self.state.lock().await;
@@ -258,7 +290,11 @@ impl ExecutionEngine {
         });
     }
     pub(super) fn symbol_slot_blocked(s: &ExecutionState, c: &ConditionOrder) -> bool {
-        let release_key = format!("{}:{}", c.symbol.to_uppercase(), c.instrument_id.to_uppercase());
+        let release_key = format!(
+            "{}:{}",
+            c.symbol.to_uppercase(),
+            c.instrument_id.to_uppercase()
+        );
         s.symbol_slots.get(&c.symbol).is_some_and(|id| id != &c.id)
             || s.symbol_release_after.get(&release_key).is_some_and(|seq| {
                 s.quote_sequences
@@ -321,8 +357,10 @@ impl ExecutionEngine {
             s.symbol_slots.remove(&symbol);
             let symbol_upper = symbol.to_uppercase();
             let prefix = format!("{symbol_upper}:");
-            s.symbol_release_after.retain(|k, _| !k.to_uppercase().starts_with(&prefix));
-            s.symbol_release_after.insert(format!("{symbol_upper}:{instrument}"), seq);
+            s.symbol_release_after
+                .retain(|k, _| !k.to_uppercase().starts_with(&prefix));
+            s.symbol_release_after
+                .insert(format!("{symbol_upper}:{instrument}"), seq);
         }
         changed
     }
@@ -427,10 +465,14 @@ impl ExecutionEngine {
                 p.origin = o.clone();
             }
         }
-        let order_origin_updates: Vec<_> = s.orders.iter().filter_map(|(reference, order)| {
-            let origin = origins.get(&order.condition_id)?;
-            (origin != &order.origin).then(|| (reference.clone(), origin))
-        }).collect();
+        let order_origin_updates: Vec<_> = s
+            .orders
+            .iter()
+            .filter_map(|(reference, order)| {
+                let origin = origins.get(&order.condition_id)?;
+                (origin != &order.origin).then(|| (reference.clone(), origin))
+            })
+            .collect();
         for (reference, origin) in order_origin_updates {
             s.orders.get_mut(&reference).unwrap().origin = origin.clone();
         }
@@ -483,7 +525,9 @@ impl ExecutionEngine {
 
         self.registry.validate(&d)?;
         Self::validate_config(&cfg)?;
-        let note = note.map(|note| note.trim().to_owned()).filter(|note| !note.is_empty());
+        let note = note
+            .map(|note| note.trim().to_owned())
+            .filter(|note| !note.is_empty());
         anyhow::ensure!(
             note.as_ref().is_none_or(|note| note.chars().count() <= 240),
             "策略变更备注最多240字"
@@ -513,7 +557,8 @@ impl ExecutionEngine {
         }
         d.revision = uuid::Uuid::new_v4().to_string();
         let mut next = s.clone();
-        let had_previous = s.active_config.is_some() || !s.conditions.is_empty() || !s.history.is_empty();
+        let had_previous =
+            s.active_config.is_some() || !s.conditions.is_empty() || !s.history.is_empty();
         if had_previous && next.strategy_revisions.is_empty() {
             next.strategy_revisions.push(SavedRevision {
                 definition: s.definition.clone(),
@@ -594,7 +639,8 @@ impl ExecutionEngine {
         }
         let position_ids = positions.iter().map(|p| p.id.clone()).collect();
         for p in positions {
-            let actual: i32 = s.broker_positions
+            let actual: i32 = s
+                .broker_positions
                 .iter()
                 .filter(|bp| {
                     bp.instrument_id.eq_ignore_ascii_case(&p.instrument_id)
@@ -605,12 +651,21 @@ impl ExecutionEngine {
 
             if actual <= 0 {
                 let mult = self.client.multiplier(&p.instrument_id);
-                let exit_price = s.quotes.get(&p.symbol).map(|q| q.last).unwrap_or(p.fill_price);
-                let points = (exit_price - p.fill_price) * if p.direction == "up" { 1.0 } else { -1.0 };
+                let exit_price = s
+                    .quotes
+                    .get(&p.symbol)
+                    .map(|q| q.last)
+                    .unwrap_or(p.fill_price);
+                let points =
+                    (exit_price - p.fill_price) * if p.direction == "up" { 1.0 } else { -1.0 };
                 let pnl_amount = points * mult * p.volume as f64;
                 let r = points / p.risk.max(1e-9);
                 let cond = s.conditions.get(&p.id).cloned();
-                let key = format!("manual_flatten:{}:{}", p.id, chrono::Utc::now().timestamp_millis());
+                let key = format!(
+                    "manual_flatten:{}:{}",
+                    p.id,
+                    chrono::Utc::now().timestamp_millis()
+                );
                 let rec = TradeRecord {
                     origin: p.origin.clone(),
                     signal_evidence: None,
@@ -636,10 +691,19 @@ impl ExecutionEngine {
                     max_mae_r: p.max_mae_r,
                     bars_held: p.bars_held,
                     event_id: cond.as_ref().and_then(|c| c.event_id).or(p.event_id),
-                    planned_entry_price: cond.as_ref().map(|c| c.entry_price).or(p.planned_entry_price),
+                    planned_entry_price: cond
+                        .as_ref()
+                        .map(|c| c.entry_price)
+                        .or(p.planned_entry_price),
                     score: cond.as_ref().map(|c| c.score).or(p.score),
-                    warning_bar_ts: cond.as_ref().map(|c| c.warning_bar_ts.clone()).or_else(|| p.warning_bar_ts.clone()),
-                    trigger_ts: cond.as_ref().and_then(|c| c.trigger_ts.clone()).or_else(|| p.trigger_ts.clone()),
+                    warning_bar_ts: cond
+                        .as_ref()
+                        .map(|c| c.warning_bar_ts.clone())
+                        .or_else(|| p.warning_bar_ts.clone()),
+                    trigger_ts: cond
+                        .as_ref()
+                        .and_then(|c| c.trigger_ts.clone())
+                        .or_else(|| p.trigger_ts.clone()),
                     order_insert_ts: p.order_insert_ts.clone(),
                     user_note: Some("一键平仓（按柜台零持仓核销）".into()),
                     is_manual: true,
@@ -673,7 +737,12 @@ impl ExecutionEngine {
         note: Option<String>,
     ) -> Result<bool> {
         let mut s = self.state.lock().await;
-        let Some(p) = s.positions.get(position_id).cloned().filter(|p| !p.is_closed && p.volume > 0) else {
+        let Some(p) = s
+            .positions
+            .get(position_id)
+            .cloned()
+            .filter(|p| !p.is_closed && p.volume > 0)
+        else {
             return Ok(false);
         };
         let close_qty = volume.unwrap_or(p.volume).min(p.volume);
@@ -681,7 +750,8 @@ impl ExecutionEngine {
             return Ok(false);
         }
 
-        let actual: i32 = s.broker_positions
+        let actual: i32 = s
+            .broker_positions
             .iter()
             .filter(|bp| {
                 bp.instrument_id.eq_ignore_ascii_case(&p.instrument_id)
@@ -695,12 +765,20 @@ impl ExecutionEngine {
         if actual <= 0 {
             // Broker position is 0: reconcile directly
             let mult = self.client.multiplier(&p.instrument_id);
-            let exit_price = s.quotes.get(&p.symbol).map(|q| q.last).unwrap_or(p.fill_price);
+            let exit_price = s
+                .quotes
+                .get(&p.symbol)
+                .map(|q| q.last)
+                .unwrap_or(p.fill_price);
             let points = (exit_price - p.fill_price) * if p.direction == "up" { 1.0 } else { -1.0 };
             let pnl_amount = points * mult * close_qty as f64;
             let r = points / p.risk.max(1e-9);
             let cond = s.conditions.get(&p.id).cloned();
-            let key = format!("manual_close:{}:{}", p.id, chrono::Utc::now().timestamp_millis());
+            let key = format!(
+                "manual_close:{}:{}",
+                p.id,
+                chrono::Utc::now().timestamp_millis()
+            );
             let rec = TradeRecord {
                 origin: p.origin.clone(),
                 signal_evidence: None,
@@ -726,10 +804,19 @@ impl ExecutionEngine {
                 max_mae_r: p.max_mae_r,
                 bars_held: p.bars_held,
                 event_id: cond.as_ref().and_then(|c| c.event_id).or(p.event_id),
-                planned_entry_price: cond.as_ref().map(|c| c.entry_price).or(p.planned_entry_price),
+                planned_entry_price: cond
+                    .as_ref()
+                    .map(|c| c.entry_price)
+                    .or(p.planned_entry_price),
                 score: cond.as_ref().map(|c| c.score).or(p.score),
-                warning_bar_ts: cond.as_ref().map(|c| c.warning_bar_ts.clone()).or_else(|| p.warning_bar_ts.clone()),
-                trigger_ts: cond.as_ref().and_then(|c| c.trigger_ts.clone()).or_else(|| p.trigger_ts.clone()),
+                warning_bar_ts: cond
+                    .as_ref()
+                    .map(|c| c.warning_bar_ts.clone())
+                    .or_else(|| p.warning_bar_ts.clone()),
+                trigger_ts: cond
+                    .as_ref()
+                    .and_then(|c| c.trigger_ts.clone())
+                    .or_else(|| p.trigger_ts.clone()),
                 order_insert_ts: p.order_insert_ts.clone(),
                 user_note: note,
                 is_manual: true,
@@ -753,7 +840,14 @@ impl ExecutionEngine {
             s.rebuild_indices();
             s.error = None;
         } else {
-            Self::latch_exit_with_note(&mut s, position_id, &final_reason, p.fill_price, Some(close_qty), note);
+            Self::latch_exit_with_note(
+                &mut s,
+                position_id,
+                &final_reason,
+                p.fill_price,
+                Some(close_qty),
+                note,
+            );
         }
         self.save(&mut s)?;
         Ok(true)
@@ -762,14 +856,17 @@ impl ExecutionEngine {
     pub async fn sync_broker_positions(&self) -> Result<usize> {
         let mut s = self.state.lock().await;
         let mut reconciled = 0;
-        let unclosed_ids: Vec<String> = s.positions.iter()
+        let unclosed_ids: Vec<String> = s
+            .positions
+            .iter()
             .filter(|(_, p)| !p.is_closed && p.volume > 0)
             .map(|(id, _)| id.clone())
             .collect();
 
         for id in unclosed_ids {
             let p = s.positions[&id].clone();
-            let actual: i32 = s.broker_positions
+            let actual: i32 = s
+                .broker_positions
                 .iter()
                 .filter(|bp| {
                     bp.instrument_id.eq_ignore_ascii_case(&p.instrument_id)
@@ -781,12 +878,21 @@ impl ExecutionEngine {
             if actual < p.volume {
                 let diff = p.volume - actual;
                 let mult = self.client.multiplier(&p.instrument_id);
-                let exit_price = s.quotes.get(&p.symbol).map(|q| q.last).unwrap_or(p.fill_price);
-                let points = (exit_price - p.fill_price) * if p.direction == "up" { 1.0 } else { -1.0 };
+                let exit_price = s
+                    .quotes
+                    .get(&p.symbol)
+                    .map(|q| q.last)
+                    .unwrap_or(p.fill_price);
+                let points =
+                    (exit_price - p.fill_price) * if p.direction == "up" { 1.0 } else { -1.0 };
                 let pnl_amount = points * mult * diff as f64;
                 let r = points / p.risk.max(1e-9);
                 let cond = s.conditions.get(&p.id).cloned();
-                let key = format!("sync_broker:{}:{}", p.id, chrono::Utc::now().timestamp_millis());
+                let key = format!(
+                    "sync_broker:{}:{}",
+                    p.id,
+                    chrono::Utc::now().timestamp_millis()
+                );
                 let rec = TradeRecord {
                     origin: p.origin.clone(),
                     signal_evidence: None,
@@ -812,10 +918,19 @@ impl ExecutionEngine {
                     max_mae_r: p.max_mae_r,
                     bars_held: p.bars_held,
                     event_id: cond.as_ref().and_then(|c| c.event_id).or(p.event_id),
-                    planned_entry_price: cond.as_ref().map(|c| c.entry_price).or(p.planned_entry_price),
+                    planned_entry_price: cond
+                        .as_ref()
+                        .map(|c| c.entry_price)
+                        .or(p.planned_entry_price),
                     score: cond.as_ref().map(|c| c.score).or(p.score),
-                    warning_bar_ts: cond.as_ref().map(|c| c.warning_bar_ts.clone()).or_else(|| p.warning_bar_ts.clone()),
-                    trigger_ts: cond.as_ref().and_then(|c| c.trigger_ts.clone()).or_else(|| p.trigger_ts.clone()),
+                    warning_bar_ts: cond
+                        .as_ref()
+                        .map(|c| c.warning_bar_ts.clone())
+                        .or_else(|| p.warning_bar_ts.clone()),
+                    trigger_ts: cond
+                        .as_ref()
+                        .and_then(|c| c.trigger_ts.clone())
+                        .or_else(|| p.trigger_ts.clone()),
                     order_insert_ts: p.order_insert_ts.clone(),
                     user_note: Some("按柜台真实持仓核销".into()),
                     is_manual: true,
@@ -845,14 +960,28 @@ impl ExecutionEngine {
                 continue;
             }
             let expected_direction = if bp.direction == "buy" { "up" } else { "down" };
-            let managed_volume: i32 = s.positions.values()
-                .filter(|p| !p.is_closed && p.volume > 0 && p.instrument_id.eq_ignore_ascii_case(&bp.instrument_id) && p.direction == expected_direction)
+            let managed_volume: i32 = s
+                .positions
+                .values()
+                .filter(|p| {
+                    !p.is_closed
+                        && p.volume > 0
+                        && p.instrument_id.eq_ignore_ascii_case(&bp.instrument_id)
+                        && p.direction == expected_direction
+                })
                 .map(|p| p.volume)
                 .sum();
             if bp.position > managed_volume {
                 let diff = bp.position - managed_volume;
-                let candidate_id = s.positions.iter()
-                    .filter(|(_, p)| p.is_closed && p.instrument_id.eq_ignore_ascii_case(&bp.instrument_id) && p.direction == expected_direction && p.exit_reason.as_deref() == Some("external_manual"))
+                let candidate_id = s
+                    .positions
+                    .iter()
+                    .filter(|(_, p)| {
+                        p.is_closed
+                            && p.instrument_id.eq_ignore_ascii_case(&bp.instrument_id)
+                            && p.direction == expected_direction
+                            && p.exit_reason.as_deref() == Some("external_manual")
+                    })
                     .max_by_key(|(_, p)| p.open_ts.clone())
                     .map(|(id, _)| id.clone());
 
@@ -868,7 +997,9 @@ impl ExecutionEngine {
                         cond.state = ConditionState::Filled;
                         cond.note = format!("按柜台真实持仓恢复托管 ({}手)", diff);
                     }
-                    s.history.retain(|t| !(t.condition_order_id == revive_id && t.exit_reason == "external_manual"));
+                    s.history.retain(|t| {
+                        !(t.condition_order_id == revive_id && t.exit_reason == "external_manual")
+                    });
                     s.p3_runner.remove_reconciled_interventions(&revive_id);
                     reconciled += 1;
                     tracing::info!(instrument_id = %bp.instrument_id, revive_id = %revive_id, "按柜台真实持仓恢复被误平的持仓");
@@ -1104,16 +1235,72 @@ impl ExecutionEngine {
     ) -> Result<()> {
         let fallback = self.get_config().await;
         let identity = self.identity.read().await.clone();
-        let instance_id = identity.1.clone();
         let lock_started = Instant::now();
         let mut guard = self.state.lock().await;
         execution_timing::record(|timings| timings.state_lock_wait += lock_started.elapsed());
-        if matches!(&event, StrategyEvent::Quote(quote) if !quote.valid_at(self.now_utc().timestamp())) {
+        let _state_lock_hold = execution_timing::StateLockHold::start();
+        self.dispatch_observation_locked(&mut guard, &event, &fallback, &identity, persist)
+    }
+
+    pub(super) fn handles_execution_update(
+        &self,
+        guard: &ExecutionState,
+        fallback: &ExecutionConfig,
+    ) -> bool {
+        let active = &guard.definition;
+        let config = guard.active_config.as_ref().unwrap_or(fallback);
+        let mut definitions = vec![active];
+        let unsettled_conditions = guard.unsettled_condition_ids();
+        for c in guard.conditions.values().filter(|c| {
+            matches!(
+                c.state,
+                ConditionState::Pending
+                    | ConditionState::WaitingConfirm
+                    | ConditionState::Triggered
+                    | ConditionState::Unknown
+                    | ConditionState::Working
+                    | ConditionState::PartFilled
+                    | ConditionState::Closing
+            ) || guard
+                .positions
+                .get(&c.id)
+                .is_some_and(|p| !p.is_closed || p.volume > 0)
+                || unsettled_conditions.contains(&c.id)
+        }) {
+            if let Some(f) = &c.frozen {
+                if !definitions
+                    .iter()
+                    .any(|d| d.revision == f.definition.revision)
+                {
+                    definitions.push(&f.definition);
+                }
+            }
+        }
+        let _ = config;
+        let probe = StrategyEvent::ExecutionUpdate(serde_json::Value::Null);
+        definitions.into_iter().any(|d| {
+            self.registry
+                .shared_strategy(d)
+                .is_ok_and(|strategy| strategy.handles_event(&probe))
+        })
+    }
+
+    pub(super) fn dispatch_observation_locked(
+        &self,
+        guard: &mut ExecutionState,
+        event: &StrategyEvent,
+        fallback: &ExecutionConfig,
+        identity: &(String, String),
+        persist: bool,
+    ) -> Result<()> {
+        let instance_id = identity.1.clone();
+        if matches!(event, StrategyEvent::Quote(quote) if !quote.valid_at(self.now_utc().timestamp()))
+        {
             return Ok(());
         }
         let active = guard.definition.clone();
         // Once configured, the state commit owns both the revision and its mode.
-        let config = guard.active_config.as_ref().unwrap_or(&fallback).clone();
+        let config = guard.active_config.as_ref().unwrap_or(fallback).clone();
         let mut versions = HashMap::from([(active.revision.clone(), (active.clone(), config))]);
         let unsettled_conditions = guard.unsettled_condition_ids();
         for c in guard.conditions.values().filter(|c| {
@@ -1133,23 +1320,24 @@ impl ExecutionEngine {
                 || unsettled_conditions.contains(&c.id)
         }) {
             if let Some(f) = &c.frozen {
-                versions.entry(f.definition.revision.clone())
+                versions
+                    .entry(f.definition.revision.clone())
                     .or_insert_with(|| (f.definition.clone(), f.execution.clone()));
             }
         }
         let handlers = versions
             .values()
-            .map(|(d, config)| (d, config, self.registry.strategy(d)))
+            .map(|(d, config)| (d, config, self.registry.shared_strategy(d)))
             .collect::<Vec<_>>();
         // The N signal module does not consume quote events. Avoid cloning the
         // entire persistent order archive for a no-op dispatch on every tick.
         if handlers
             .iter()
-            .all(|(_, _, strategy)| strategy.as_ref().is_ok_and(|p| !p.handles_event(&event)))
+            .all(|(_, _, strategy)| strategy.as_ref().is_ok_and(|p| !p.handles_event(event)))
         {
             return Ok(());
         }
-        if let StrategyEvent::Quote(q) = &event {
+        if let StrategyEvent::Quote(q) = event {
             guard
                 .quotes
                 .insert(q.instrument_id.to_uppercase(), q.clone());
@@ -1171,7 +1359,7 @@ impl ExecutionEngine {
                     continue;
                 }
             };
-            if !strategy.handles_event(&event) {
+            if !strategy.handles_event(event) {
                 continue;
             }
             let bar_key = if let StrategyEvent::BarClosed {
@@ -1179,7 +1367,7 @@ impl ExecutionEngine {
                 timeframe,
                 timestamp,
                 ..
-            } = &event
+            } = event
             {
                 let key = format!("{}:{}:{}", d.revision, symbol, timeframe);
                 if guard
@@ -1222,7 +1410,7 @@ impl ExecutionEngine {
                     .cloned()
                     .collect::<Vec<_>>()
             };
-            let scope = strategy.event_state_scope(&event);
+            let scope = strategy.event_state_scope(event);
             let mut state = scope.select(
                 guard
                     .strategy_states
@@ -1241,10 +1429,12 @@ impl ExecutionEngine {
             };
             let handler_started = Instant::now();
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                strategy.on_event(&event, &context, &mut state)
+                strategy.on_event(event, &context, &mut state)
             }))
             .unwrap_or_else(|_| Err(anyhow::anyhow!("策略模块发生panic")));
-            execution_timing::record(|timings| timings.strategy_handler += handler_started.elapsed());
+            execution_timing::record(|timings| {
+                timings.strategy_handler += handler_started.elapsed()
+            });
             match result {
                 Ok(intents) => {
                     let state_changed = !scope.unchanged(
@@ -1287,7 +1477,7 @@ impl ExecutionEngine {
                 guard.strategy_bars.insert(key, ts);
             }
             return if persist {
-                self.save(&mut guard)
+                self.save(guard)
             } else {
                 guard.quote_observations_dirty = true;
                 Ok(())
@@ -1319,12 +1509,12 @@ impl ExecutionEngine {
             if let Err(e) = result {
                 guard.paused = true;
                 guard.strategy_error = Some(e.to_string());
-                let _ = self.save(&mut guard);
+                let _ = self.save(guard);
                 return Err(e);
             }
         }
         // Strategy state and its resulting intents commit together: no crash window can lose a signal.
-        self.commit_state(&mut guard, s)
+        self.commit_state(guard, s)
     }
     fn apply_control_intent(
         s: &mut ExecutionState,
@@ -1371,7 +1561,8 @@ impl ExecutionEngine {
                 let first_exit = !s.closes.contains_key(&position_id);
                 Self::latch_exit_quantity(s, &position_id, &reason, reference, volume);
                 if first_exit {
-                    s.p3_runner.on_v4_exit_trigger(&position_id, &reason, now, None);
+                    s.p3_runner
+                        .on_v4_exit_trigger(&position_id, &reason, now, None);
                 }
             }
             TradeIntent::Protect {

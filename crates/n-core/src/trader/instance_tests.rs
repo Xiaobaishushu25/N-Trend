@@ -621,7 +621,9 @@ async fn equity_comparison_uses_the_requested_interval_and_marks_missing_samples
          SELECT 'default',1000 + x*60,
              CASE x WHEN 1000 THEN 1500.0 WHEN 1001 THEN 750.0 ELSE 1000.0 END,
              CASE x WHEN 1100 THEN 800.0 ELSE 500.0 END, x, '20261024' FROM minutes",
-    ).await.unwrap();
+    )
+    .await
+    .unwrap();
     let builds_before = m.comparison_builds();
     let (a, b) = tokio::join!(m.comparison(1000, 2_593_000), m.comparison(1000, 2_593_000));
     assert_eq!(m.comparison_builds(), builds_before + 1);

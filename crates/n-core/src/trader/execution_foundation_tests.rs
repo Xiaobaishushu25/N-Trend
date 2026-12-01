@@ -21,15 +21,25 @@ async fn unchanged_counter_replay_updates_funds_without_rewriting_state() {
     ready(&e, working.clone(), vec![]).await;
     let path = counter.directory.join("trader_execution.json");
     let connection = rusqlite::Connection::open(path.with_extension("sqlite3")).unwrap();
-    let data_version = || connection.pragma_query_value(None, "data_version", |row| row.get::<_, i64>(0)).unwrap();
+    let data_version = || {
+        connection
+            .pragma_query_value(None, "data_version", |row| row.get::<_, i64>(0))
+            .unwrap()
+    };
     let before_replay = data_version();
     let before = e.state.lock().await.clone();
     ready_with_funds(&e, working, vec![], 49000., 20.).await;
     assert_eq!(data_version(), before_replay);
     {
         let current = e.state.lock().await;
-        assert!(Arc::ptr_eq(before.broker_trade_replay.as_ref().unwrap(), current.broker_trade_replay.as_ref().unwrap()));
-        assert!(Arc::ptr_eq(before.broker_order_replay.as_ref().unwrap(), current.broker_order_replay.as_ref().unwrap()));
+        assert!(Arc::ptr_eq(
+            before.broker_trade_replay.as_ref().unwrap(),
+            current.broker_trade_replay.as_ref().unwrap()
+        ));
+        assert!(Arc::ptr_eq(
+            before.broker_order_replay.as_ref().unwrap(),
+            current.broker_order_replay.as_ref().unwrap()
+        ));
         assert!(std::ptr::eq(&*before.orders, &*current.orders));
     }
     assert_eq!(
@@ -204,7 +214,8 @@ async fn sizing_failure_after_real_fill_keeps_the_fill_and_protects_it() {
     assert_eq!(counter.inserts()[1]["volume"], 2);
     let persisted: ExecutionState = serde_json::from_value(
         export_execution_state(&counter.directory.join("trader_execution.json")).unwrap(),
-    ).unwrap();
+    )
+    .unwrap();
     assert_eq!(persisted.positions[&id].volume, 2);
     assert_eq!(persisted.seen_trades.len(), 1);
 }
@@ -729,4 +740,467 @@ async fn partial_entry_stop_does_not_wait_for_the_open_order_cancel_ack() {
         .unwrap()
         .iter()
         .any(|(route, _)| route == "/order/cancel"));
+}
+
+#[test]
+fn strategy_registry_caches_instances_and_clears_on_reregistration() {
+    let builds = Arc::new(AtomicUsize::new(0));
+    let mut r = registry();
+    let counter_a = builds.clone();
+    r.register_strategy("cached-foundation-test", "1", move |_| {
+        counter_a.fetch_add(1, Ordering::Relaxed);
+        Ok(Box::new(Passive))
+    });
+    let def = StrategyDefinition {
+        strategy_id: "cached-foundation-test".into(),
+        code_version: "1".into(),
+        revision: "rev-1".into(),
+        sizing_policy: "fixed_v1".into(),
+        exit_policy: "protect_only_v1".into(),
+        parameters: Value::Null,
+    };
+    r.validate(&def).unwrap();
+    let first = r.shared_strategy(&def).unwrap();
+    let second = r.shared_strategy(&def).unwrap();
+    assert!(Arc::ptr_eq(&first, &second));
+    assert_eq!(builds.load(Ordering::Relaxed), 1);
+
+    let counter_b = builds.clone();
+    r.register_strategy("cached-foundation-test", "1", move |_| {
+        counter_b.fetch_add(1, Ordering::Relaxed);
+        Ok(Box::new(Passive))
+    });
+    let third = r.shared_strategy(&def).unwrap();
+    assert!(!Arc::ptr_eq(&first, &third));
+    assert_eq!(builds.load(Ordering::Relaxed), 2);
+
+    let original = r.clone();
+    let original_strategy = original.shared_strategy(&def).unwrap();
+    r.register_strategy("cached-foundation-test", "1", |_| Ok(Box::new(Passive)));
+    let replacement = r.shared_strategy(&def).unwrap();
+    let original_again = original.shared_strategy(&def).unwrap();
+    assert!(!Arc::ptr_eq(&replacement, &original_again));
+    assert!(Arc::ptr_eq(&original_strategy, &original_again));
+}
+
+#[tokio::test]
+async fn wait_decision_leaves_trigger_ts_unset_and_rejected_condition_stops_waiting() {
+    struct WaitThenReject;
+    impl Strategy for WaitThenReject {
+        fn entry_constraints(&self) -> EntryConstraints {
+            EntryConstraints {
+                one_per_symbol: true,
+                ..Default::default()
+            }
+        }
+        fn check_entry(
+            &self,
+            plan: &EntryPlan,
+            q: &ExecutionQuote,
+            fill: f64,
+            now: i64,
+        ) -> EntryDecision {
+            if !(0..=2).contains(&(now - q.timestamp)) {
+                return EntryDecision::Wait("unavailable_quote".into());
+            }
+            if fill > plan.reference_price + 5. {
+                return EntryDecision::Reject("unfilled".into());
+            }
+            EntryDecision::Allow
+        }
+        fn on_event(
+            &self,
+            _: &StrategyEvent,
+            _: &StrategyContext<'_>,
+            _: &mut Value,
+        ) -> Result<Vec<TradeIntent>> {
+            Ok(vec![])
+        }
+    }
+
+    let counter = Counter::new();
+    let mut r = registry();
+    r.register_strategy("foundation-test", "1", |_| Ok(Box::new(WaitThenReject)));
+    let e = setup(&counter, "fixed_v1", "protect_only_v1", r).await;
+    let id = e
+        .register_plan(
+            plan("wait-then-reject", Direction::Long, 990.),
+            e.definition().await,
+            e.get_config().await,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+    // A breakout price carried by a stale quote triggers Wait("unavailable_quote")
+    // and must NOT freeze trigger_ts on the still-Pending condition.
+    let now = e.now_utc().timestamp();
+    let stale_q = ExecutionQuote {
+        instrument_id: "pb2611".into(),
+        exchange_id: "SHFE".into(),
+        underlying_symbol: "PB0".into(),
+        last: 1001.,
+        bid: 1000.,
+        ask: 1002.,
+        tick: 1.,
+        lower: 500.,
+        upper: 2000.,
+        timestamp: now - 10,
+    };
+    e.on_received_quote_batch(vec![ReceivedExecutionQuote {
+        symbol: "PB2611".into(),
+        quote: stale_q,
+        received_at: now,
+    }])
+    .await
+    .unwrap();
+    {
+        let s = e.state.lock().await;
+        let cond = &s.conditions[&id];
+        assert_eq!(cond.state, ConditionState::Pending);
+        assert!(cond.trigger_ts.is_none());
+    }
+
+    // Subsequent fresh gap quote fails check_entry -> stamps trigger_ts at rejection time.
+    let fresh_now = e.now_utc().timestamp();
+    let fresh_gap = ExecutionQuote {
+        instrument_id: "pb2611".into(),
+        exchange_id: "SHFE".into(),
+        underlying_symbol: "PB0".into(),
+        last: 1020.,
+        bid: 1019.,
+        ask: 1021.,
+        tick: 1.,
+        lower: 500.,
+        upper: 2000.,
+        timestamp: fresh_now,
+    };
+    e.on_received_quote_batch(vec![ReceivedExecutionQuote {
+        symbol: "PB2611".into(),
+        quote: fresh_gap,
+        received_at: fresh_now,
+    }])
+    .await
+    .unwrap();
+    {
+        let s = e.state.lock().await;
+        let cond = &s.conditions[&id];
+        assert_eq!(cond.state, ConditionState::Rejected);
+        assert_eq!(cond.note, "unfilled");
+        assert!(cond.trigger_ts.is_some());
+        assert_eq!(cond.bars_waited, 0);
+    }
+
+    // Rejected conditions must not continue accumulating bars_waited across new bars.
+    e.on_price_update("PB0", 1025., 1015., 1020., "2026-10-16 10:15:00", true)
+        .await
+        .unwrap();
+    e.reconcile_entry_age("PB0", &["2026-10-16 10:30:00".into()])
+        .await
+        .unwrap();
+    assert_eq!(e.state.lock().await.conditions[&id].bars_waited, 0);
+    assert!(counter.inserts().is_empty());
+}
+
+#[tokio::test]
+async fn on_received_quote_batch_dispatches_multiple_symbols_in_one_batch() {
+    let counter = Counter::new();
+    let e = setup(&counter, "fixed_v1", "protect_only_v1", registry()).await;
+    let pb_id = e
+        .register_plan(
+            plan("batch-pb", Direction::Long, 990.),
+            e.definition().await,
+            e.get_config().await,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let mut rb_plan = plan("batch-rb", Direction::Long, 2990.);
+    rb_plan.symbol = "RB0".into();
+    rb_plan.instrument_id = "rb2611".into();
+    rb_plan.reference_price = 3000.;
+    rb_plan.trigger = EntryTrigger::Breakout { price: 3000. };
+    rb_plan.target_price = Some(3200.);
+    rb_plan.risk_per_unit = 10.;
+    let rb_id = e
+        .register_plan(rb_plan, e.definition().await, e.get_config().await)
+        .await
+        .unwrap()
+        .unwrap();
+
+    e.reconcile_entry_age("RB0", &["2026-10-16 10:00:00".into()])
+        .await
+        .unwrap();
+
+    let now = e.now_utc().timestamp();
+    let pb_q = ExecutionQuote {
+        instrument_id: "pb2611".into(),
+        exchange_id: "SHFE".into(),
+        underlying_symbol: "PB0".into(),
+        last: 1001.,
+        bid: 1000.,
+        ask: 1001.,
+        tick: 1.,
+        lower: 500.,
+        upper: 2000.,
+        timestamp: now,
+    };
+    let rb_q = ExecutionQuote {
+        instrument_id: "rb2611".into(),
+        exchange_id: "SHFE".into(),
+        underlying_symbol: "RB0".into(),
+        last: 3001.,
+        bid: 3000.,
+        ask: 3001.,
+        tick: 1.,
+        lower: 2000.,
+        upper: 4000.,
+        timestamp: now,
+    };
+    e.on_received_quote_batch(vec![
+        ReceivedExecutionQuote {
+            symbol: "PB2611".into(),
+            quote: pb_q,
+            received_at: now,
+        },
+        ReceivedExecutionQuote {
+            symbol: "RB2611".into(),
+            quote: rb_q,
+            received_at: now,
+        },
+    ])
+    .await
+    .unwrap();
+    {
+        let s = e.state.lock().await;
+        assert!(s.conditions[&pb_id].trigger_ts.is_some());
+        assert!(s.conditions[&rb_id].trigger_ts.is_some());
+    }
+    age(&e).await;
+    e.drive().await.unwrap();
+    assert_eq!(counter.inserts().len(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn large_quote_batch_yields_the_state_lock_between_slices() {
+    struct SlowQuote {
+        observations: Arc<AtomicUsize>,
+    }
+    impl Strategy for SlowQuote {
+        fn handles_event(&self, event: &StrategyEvent) -> bool {
+            matches!(event, StrategyEvent::Quote(_))
+        }
+        fn on_event(
+            &self,
+            _: &StrategyEvent,
+            _: &StrategyContext<'_>,
+            _: &mut Value,
+        ) -> Result<Vec<TradeIntent>> {
+            self.observations.fetch_add(1, Ordering::Release);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            Ok(vec![])
+        }
+    }
+
+    let counter = Counter::new();
+    let observations = Arc::new(AtomicUsize::new(0));
+    let mut r = registry();
+    let strategy_observations = observations.clone();
+    r.register_strategy("foundation-test", "1", move |_| {
+        Ok(Box::new(SlowQuote {
+            observations: strategy_observations.clone(),
+        }))
+    });
+    let engine = Arc::new(setup(&counter, "fixed_v1", "protect_only_v1", r).await);
+    let now = engine.now_utc().timestamp();
+    let events = (0..128)
+        .map(|_| ReceivedExecutionQuote {
+            symbol: "PB2611".into(),
+            quote: ExecutionQuote {
+                instrument_id: "pb2611".into(),
+                exchange_id: "SHFE".into(),
+                underlying_symbol: "PB0".into(),
+                last: 1000.,
+                bid: 999.,
+                ask: 1001.,
+                tick: 1.,
+                lower: 500.,
+                upper: 2000.,
+                timestamp: now,
+            },
+            received_at: now,
+        })
+        .collect();
+    let batch_engine = engine.clone();
+    let batch = tokio::spawn(async move { batch_engine.on_received_quote_batch(events).await });
+
+    tokio::time::timeout(std::time::Duration::from_secs(1), async {
+        while observations.load(Ordering::Acquire) < 2 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    tokio::time::timeout(
+        std::time::Duration::from_millis(100),
+        engine.strategy_diagnostics(),
+    )
+    .await
+    .expect("quote batch must release the state lock before it finishes");
+    assert!(observations.load(Ordering::Acquire) < 128);
+    batch.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn reconcile_and_dispatch_delivers_execution_update_and_skips_steady_state_churn() {
+    struct ExecWatcher;
+    impl Strategy for ExecWatcher {
+        fn handles_event(&self, event: &StrategyEvent) -> bool {
+            matches!(event, StrategyEvent::ExecutionUpdate(_))
+        }
+        fn on_event(
+            &self,
+            event: &StrategyEvent,
+            _: &StrategyContext<'_>,
+            state: &mut Value,
+        ) -> Result<Vec<TradeIntent>> {
+            if let StrategyEvent::ExecutionUpdate(snap) = event {
+                let count = state["count"].as_u64().unwrap_or(0) + 1;
+                *state = json!({
+                    "count": count,
+                    "last_avail": snap["account"]["available"].as_f64().unwrap_or(0.0),
+                });
+            }
+            Ok(vec![])
+        }
+    }
+
+    let counter = Counter::new();
+    let mut r = registry();
+    r.register_strategy("foundation-test", "1", |_| Ok(Box::new(ExecWatcher)));
+    let e = setup(&counter, "fixed_v1", "protect_only_v1", r).await;
+
+    let snap = |available: f64, updated_at: f64| {
+        json!({
+            "bridge_online": true,
+            "health": {
+                "ready": true, "logged_in": true, "sync_pending": false,
+                "trading_day": "20261016", "broker_id": "fake", "user_id": "offline-test"
+            },
+            "account": { "available": available, "curr_margin": 0.0, "updated_at": updated_at },
+            "orders": [],
+            "trades": [],
+            "broker_positions": []
+        })
+    };
+
+    let now_f = e.now_utc().timestamp() as f64;
+    e.reconcile_and_dispatch(&snap(48000.0, now_f))
+        .await
+        .unwrap();
+    {
+        let s = e.state.lock().await;
+        let rev = s.definition.revision.clone();
+        assert_eq!(s.strategy_states[&rev]["count"], 1);
+        assert_eq!(s.strategy_states[&rev]["last_avail"], 48000.0);
+    }
+
+    // When the active strategy ignores ExecutionUpdate (like candidate/B5 strategies),
+    // repeating steady-state reconcile_and_dispatch with only updated_at ticking performs
+    // zero saves and zero ExecutionUpdate dispatches.
+    struct NoExecUpdate;
+    impl Strategy for NoExecUpdate {
+        fn handles_event(&self, event: &StrategyEvent) -> bool {
+            !matches!(event, StrategyEvent::ExecutionUpdate(_))
+        }
+        fn on_event(
+            &self,
+            _: &StrategyEvent,
+            _: &StrategyContext<'_>,
+            _: &mut Value,
+        ) -> Result<Vec<TradeIntent>> {
+            Ok(vec![])
+        }
+    }
+    let counter2 = Counter::new();
+    let mut r2 = registry();
+    r2.register_strategy("foundation-test", "1", |_| Ok(Box::new(NoExecUpdate)));
+    let e2 = setup(&counter2, "fixed_v1", "protect_only_v1", r2).await;
+    let (_, first_timings) = execution_timing::ExecutionTimings::measure(
+        e2.reconcile_and_dispatch(&snap(50000.0, now_f + 1.0)),
+    )
+    .await;
+    assert_eq!(first_timings.save_count, 0);
+    assert_eq!(first_timings.strategy_handler, std::time::Duration::ZERO);
+    let (_, steady_timings) = execution_timing::ExecutionTimings::measure(
+        e2.reconcile_and_dispatch(&snap(50000.0, now_f + 2.0)),
+    )
+    .await;
+    assert_eq!(steady_timings.save_count, 0);
+    assert_eq!(steady_timings.strategy_handler, std::time::Duration::ZERO);
+}
+
+#[tokio::test]
+async fn snapshot_fields_reuses_comparison_and_calendar_arcs_across_unchanged_publishes() {
+    let counter = Counter::new();
+    let e = setup(&counter, "fixed_v1", "protect_only_v1", registry()).await;
+    let mut cache = execution_snapshot::ExecutionSnapshotCache::default();
+
+    let first = e.snapshot_fields(&mut cache, true).await.unwrap();
+    let second = e.snapshot_fields(&mut cache, true).await.unwrap();
+
+    assert!(std::ptr::eq(
+        first.get("strategy_comparison").unwrap(),
+        second.get("strategy_comparison").unwrap(),
+    ));
+    assert!(std::ptr::eq(
+        first.get("managed_positions").unwrap(),
+        second.get("managed_positions").unwrap(),
+    ));
+    assert!(std::ptr::eq(
+        first.get("history").unwrap(),
+        second.get("history").unwrap(),
+    ));
+    assert!(std::ptr::eq(
+        first.get("statistics").unwrap(),
+        second.get("statistics").unwrap(),
+    ));
+    assert!(std::ptr::eq(
+        first
+            .object("strategy_diagnostics")
+            .unwrap()
+            .get("calendar_health")
+            .unwrap(),
+        second
+            .object("strategy_diagnostics")
+            .unwrap()
+            .get("calendar_health")
+            .unwrap(),
+    ));
+    assert!(std::ptr::eq(
+        first
+            .object("strategy_diagnostics")
+            .unwrap()
+            .get("symbol_slots")
+            .unwrap(),
+        second
+            .object("strategy_diagnostics")
+            .unwrap()
+            .get("symbol_slots")
+            .unwrap(),
+    ));
+
+    // Registering a condition updates conditions and comparison, invalidating strategy_comparison.
+    e.register_plan(
+        plan("snapshot-cache-invalidate", Direction::Long, 990.),
+        e.definition().await,
+        e.get_config().await,
+    )
+    .await
+    .unwrap();
+    let third = e.snapshot_fields(&mut cache, true).await.unwrap();
+    assert!(!std::ptr::eq(
+        second.get("strategy_comparison").unwrap(),
+        third.get("strategy_comparison").unwrap(),
+    ));
 }

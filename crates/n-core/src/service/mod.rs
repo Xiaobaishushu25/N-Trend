@@ -1603,7 +1603,8 @@ pub struct Services {
     /// R5a: quotes and entry detection share two revision-aware memory snapshots.
     market_cache: market_cache::MarketCache,
     analysis_history: market_cache::AnalysisHistory<Bar, history_reads::BarHistoryStamp>,
-    raw_history: market_cache::AnalysisHistory<Kline, crate::storage::cache_revisions::SeriesRevision>,
+    raw_history:
+        market_cache::AnalysisHistory<Kline, crate::storage::cache_revisions::SeriesRevision>,
     chart_history: market_cache::AnalysisHistory<KlineDto, history_reads::BarHistoryStamp>,
     history_reads: tokio::sync::Semaphore,
     /// 已发过入场价提醒的形态（symbol+direction+level+entry），避免重复通知
@@ -4118,9 +4119,7 @@ impl Services {
     ) -> Result<Vec<Bar>> {
         // Preserve the existing insufficient-derived-history fallback decision.
         let limit = limit.map(|n| n.max(ATR_PERIOD + 2));
-        let cutoff = repo::latest_raw_ts(db, symbol)
-            .await?
-            .unwrap_or_default();
+        let cutoff = repo::latest_raw_ts(db, symbol).await?.unwrap_or_default();
         let rows = repo::klines(db, symbol, timeframe, limit, Some(&cutoff)).await?;
         let mut bars: Vec<Bar> = rows
             .iter()
@@ -4202,20 +4201,31 @@ impl Services {
         let timeframe = tf.as_str();
         let waiting = Instant::now();
         let mut slot = match limit.filter(|limit| *limit <= 1200) {
-            Some(limit) => Some(self.chart_history.lock((symbol.to_owned(), format!("{timeframe}/{limit}"))).await),
+            Some(limit) => Some(
+                self.chart_history
+                    .lock((symbol.to_owned(), format!("{timeframe}/{limit}")))
+                    .await,
+            ),
             None => None,
         };
         let started = Instant::now();
         let conn = self.chart_db.begin().await?;
-        tracing::info!(trace_id, slot_wait_ms = started.duration_since(waiting).as_millis(),
-            acquire_ms = started.elapsed().as_millis(), "K线数据库连接就绪");
+        tracing::info!(
+            trace_id,
+            slot_wait_ms = started.duration_since(waiting).as_millis(),
+            acquire_ms = started.elapsed().as_millis(),
+            "K线数据库连接就绪"
+        );
         let revision = market_history_revision(&conn, symbol).await?;
         let stamp = if slot.is_some() {
             let (revisions, visible) = if matches!(tf, Timeframe::M15 | Timeframe::M60) {
                 let view = market_series_boundary(&conn, symbol, timeframe).await?;
                 (view.versions, view.visible)
             } else {
-                (market_series_revisions(&conn, symbol, timeframe).await?, None)
+                (
+                    market_series_revisions(&conn, symbol, timeframe).await?,
+                    None,
+                )
             };
             let uses_raw = tf != Timeframe::M5 && visible.is_none();
             Some(BarHistoryStamp::new(revisions, visible, uses_raw))
@@ -4248,7 +4258,9 @@ impl Services {
         let rollovers = repo::symbol_rollovers(db, symbol).await?;
         if tf == Timeframe::M5 {
             let rows = match trace_id {
-                Some(trace) => repo::profiled_chart_klines(db, symbol, "5m", limit, None, false, trace).await?,
+                Some(trace) => {
+                    repo::profiled_chart_klines(db, symbol, "5m", limit, None, false, trace).await?
+                }
                 None => repo::klines(db, symbol, "5m", limit, None).await?,
             };
             log_chart_sql(trace_id, sql_started, rows.len());
@@ -4258,7 +4270,18 @@ impl Services {
         if matches!(tf, Timeframe::M15 | Timeframe::M60) {
             // 截止时间和数量都下推到 SQL；派生库尾部的未闭合桶不能挤占显示数量。
             let rows = match trace_id {
-                Some(trace) => repo::profiled_chart_klines(db, symbol, tf.as_str(), limit, Some(&raw_cutoff), false, trace).await?,
+                Some(trace) => {
+                    repo::profiled_chart_klines(
+                        db,
+                        symbol,
+                        tf.as_str(),
+                        limit,
+                        Some(&raw_cutoff),
+                        false,
+                        trace,
+                    )
+                    .await?
+                }
                 None => repo::klines(db, symbol, tf.as_str(), limit, Some(&raw_cutoff)).await?,
             };
             if !rows.is_empty() {
@@ -4270,7 +4293,9 @@ impl Services {
         // trailing bucket. Even a full trading day contains at most 288 5m bars.
         let raw_limit = aggregation_raw_limit(tf, limit);
         let raw = match trace_id {
-            Some(trace) => repo::profiled_chart_klines(db, symbol, "5m", raw_limit, None, true, trace).await?,
+            Some(trace) => {
+                repo::profiled_chart_klines(db, symbol, "5m", raw_limit, None, true, trace).await?
+            }
             None => repo::raw_klines_tail(db, symbol, raw_limit).await?,
         };
         log_chart_sql(trace_id, sql_started, raw.len());
@@ -4280,18 +4305,23 @@ impl Services {
         let build = move || {
             let bars: Vec<Kline> = raw.iter().map(model_to_fetch).collect();
             let derived = aggregate(&bars, tf);
-            let mut bars: Vec<Bar> = derived.iter()
+            let mut bars: Vec<Bar> = derived
+                .iter()
                 .filter(|r| r.datetime <= raw_cutoff)
-                .filter_map(fetch_to_bar).collect();
+                .filter_map(fetch_to_bar)
+                .collect();
             mark_rollover_bars(&mut bars, &rollovers, tf.as_str());
-            bars.iter().map(|b| bar_to_kline_dto(&symbol, tf.as_str(), "derived", b)).collect()
+            bars.iter()
+                .map(|b| bar_to_kline_dto(&symbol, tf.as_str(), "derived", b))
+                .collect()
         };
         let rows: Vec<KlineDto> = if large_read {
             let permit = CHART_AGGREGATION.acquire().await?;
             tokio::task::spawn_blocking(move || {
                 let _permit = permit;
                 build()
-            }).await?
+            })
+            .await?
         } else {
             build()
         };
@@ -4352,8 +4382,12 @@ impl Services {
         if !tq_ready {
             self.data_source.request_chart_health_probe().await;
         }
-        tracing::info!(trace_id, elapsed_ms = started.elapsed().as_millis(), tq_ready,
-            "K线天勤健康检查完成");
+        tracing::info!(
+            trace_id,
+            elapsed_ms = started.elapsed().as_millis(),
+            tq_ready,
+            "K线天勤健康检查完成"
+        );
 
         if tq_ready {
             let recovery_pending = self.chart_fallback_cache.lock().await.contains_key(symbol);
@@ -4531,10 +4565,17 @@ impl Services {
                 .client
                 .fetch_minute(symbol, "5", CHART_FALLBACK_COUNT)
                 .await?;
-            let local = match (bars_5m.iter().map(|bar| bar.datetime.as_str()).min(),
-                bars_5m.iter().map(|bar| bar.datetime.as_str()).max()) {
-                (Some(first), Some(last)) => repo::raw_klines_window(&self.chart_db, symbol, first, last)
-                    .await?.iter().map(model_to_fetch).collect::<Vec<_>>(),
+            let local = match (
+                bars_5m.iter().map(|bar| bar.datetime.as_str()).min(),
+                bars_5m.iter().map(|bar| bar.datetime.as_str()).max(),
+            ) {
+                (Some(first), Some(last)) => {
+                    repo::raw_klines_window(&self.chart_db, symbol, first, last)
+                        .await?
+                        .iter()
+                        .map(model_to_fetch)
+                        .collect::<Vec<_>>()
+                }
                 _ => Vec::new(),
             };
             let (status, message) = compare_chart_sources(&local, &bars_5m);
@@ -4571,7 +4612,8 @@ impl Services {
             })
             .collect();
 
-        let mut local_rows = Self::read_chart_rows(&self.chart_db, symbol, timeframe, limit, None).await?;
+        let mut local_rows =
+            Self::read_chart_rows(&self.chart_db, symbol, timeframe, limit, None).await?;
         if let Some(first_temp_ts) = temp_rows.first().map(|row| row.ts.as_str()) {
             // 异常模式允许视觉拼接，但用新浪最近100根替换同时间窗口，避免重复时间戳。
             local_rows.retain(|row| row.ts.as_str() < first_temp_ts);
@@ -6575,11 +6617,18 @@ mod tests {
 
     #[tokio::test]
     async fn analysis_history_ignores_unrelated_period_changes_and_repairs_the_tail() {
-        let db = crate::storage::connect(std::path::Path::new(":memory:")).await.unwrap();
+        let db = crate::storage::connect(std::path::Path::new(":memory:"))
+            .await
+            .unwrap();
         let mut config = Config::default();
         config.data_source.primary_source = "offline".into();
-        let services = Services::new(db.clone(), config, "chart-series-test.json".into()).await.unwrap();
-        let first = chrono::NaiveDate::from_ymd_opt(2026, 1, 5).unwrap().and_hms_opt(9, 0, 0).unwrap();
+        let services = Services::new(db.clone(), config, "chart-series-test.json".into())
+            .await
+            .unwrap();
+        let first = chrono::NaiveDate::from_ymd_opt(2026, 1, 5)
+            .unwrap()
+            .and_hms_opt(9, 0, 0)
+            .unwrap();
         let bar = |minutes, price| {
             let ts = first + chrono::Duration::minutes(minutes);
             source_test_bar(&ts.format("%Y-%m-%d %H:%M:%S").to_string(), price)
@@ -6593,19 +6642,42 @@ mod tests {
         repo::upsert_klines(&db, initial).await.unwrap();
         let derived_before = services.shared_bars_for("RB0", "15m").await.unwrap();
         let raw_before = services.shared_raw_for("RB0").await.unwrap();
-        repo::upsert_klines(&db, vec![fetch_to_model("RB0", "5m", "raw", &bar(380, 126.))]).await.unwrap();
+        repo::upsert_klines(
+            &db,
+            vec![
+                fetch_to_model("RB0", "5m", "raw", &bar(380, 126.)),
+                fetch_to_model("RB0", "5m", "raw", &bar(385, 127.)),
+            ],
+        )
+        .await
+        .unwrap();
         let derived_after = services.shared_bars_for("RB0", "15m").await.unwrap();
         assert!(Arc::ptr_eq(&derived_before, &derived_after));
         let raw_after = services.shared_raw_for("RB0").await.unwrap();
-        assert_eq!(raw_after.len(), raw_before.len() + 1);
-        assert_eq!(raw_after.last().unwrap().close, 126.);
-        repo::upsert_klines(&db, vec![fetch_to_model("RB0", "15m", "derived", &bar(45, 105.5))]).await.unwrap();
+        assert_eq!(raw_after.len(), raw_before.len() + 2);
+        assert_eq!(raw_after[raw_after.len() - 2].close, 126.);
+        assert_eq!(raw_after.last().unwrap().close, 127.);
+        repo::upsert_klines(
+            &db,
+            vec![fetch_to_model("RB0", "15m", "derived", &bar(45, 105.5))],
+        )
+        .await
+        .unwrap();
         let corrected = services.shared_bars_for("RB0", "15m").await.unwrap();
-        let baseline = services.bars_for_tail(&db, "RB0", "15m", None).await.unwrap();
+        let baseline = services
+            .bars_for_tail(&db, "RB0", "15m", None)
+            .await
+            .unwrap();
         assert_eq!(corrected[3].close, 105.5);
         assert_eq!(
-            corrected.iter().map(|bar| (bar.dt, bar.close)).collect::<Vec<_>>(),
-            baseline.iter().map(|bar| (bar.dt, bar.close)).collect::<Vec<_>>(),
+            corrected
+                .iter()
+                .map(|bar| (bar.dt, bar.close))
+                .collect::<Vec<_>>(),
+            baseline
+                .iter()
+                .map(|bar| (bar.dt, bar.close))
+                .collect::<Vec<_>>(),
         );
         assert_eq!(derived_before[3].close, 103.);
     }
@@ -6813,7 +6885,8 @@ mod tests {
             emitted_at: String::new(),
             event_lag_ms: 0,
         };
-        let first = push(&services, &event("2026-01-05 09:25:00", 104.0)).await
+        let first = push(&services, &event("2026-01-05 09:25:00", 104.0))
+            .await
             .unwrap();
         assert_eq!(initial.series_revision, Some(first.previous_revision));
         assert!(!first.full_reload_required);
@@ -6840,7 +6913,8 @@ mod tests {
         );
         assert!(push(&services, &closed).await.is_none());
 
-        let corrected = push(&services, &event("2026-01-05 09:10:00", 108.0)).await
+        let corrected = push(&services, &event("2026-01-05 09:10:00", 108.0))
+            .await
             .unwrap();
         assert!(corrected.full_reload_required);
         assert!(corrected.bars.is_empty());
@@ -6851,7 +6925,8 @@ mod tests {
         assert_eq!(baseline.series_revision, Some(corrected.series_revision));
         assert!(baseline.rows[0].high > initial.rows[0].high);
 
-        let missed = push(&services, &event("2026-01-05 09:40:00", 106.0)).await
+        let missed = push(&services, &event("2026-01-05 09:40:00", 106.0))
+            .await
             .unwrap();
         assert!(missed.full_reload_required);
         let pending = services

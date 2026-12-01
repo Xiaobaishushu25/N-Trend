@@ -8,6 +8,13 @@ export const chaseRejectionFallback = {
 
 const chasePriceFormat = new Intl.NumberFormat('zh-CN', { useGrouping: false, maximumFractionDigits: 6 })
 
+function formatDecisionTimestamp(ts?: number): string | undefined {
+  if (typeof ts !== 'number' || !Number.isFinite(ts) || ts <= 0) return undefined
+  const shifted = new Date((ts + 8 * 3600) * 1000)
+  const pad = (value: number) => String(value).padStart(2, '0')
+  return `${pad(shifted.getUTCMonth() + 1)}-${pad(shifted.getUTCDate())} ${pad(shifted.getUTCHours())}:${pad(shifted.getUTCMinutes())}:${pad(shifted.getUTCSeconds())}`
+}
+
 export function chaseRejectionNote(decision?: StrategyEntryDecision): ConditionPoolRow['chase_rejection_note'] {
   const detail = decision?.reason === 'unfilled' ? decision.chase_limit : undefined
   if (!detail) return undefined
@@ -25,9 +32,17 @@ export function chaseRejectionNote(decision?: StrategyEntryDecision): ConditionP
 
   const format = (price: number) => chasePriceFormat.format(price)
   const comparison = detail.side === 'buy' ? '高于追价上限' : '低于追价下限'
+  const checkedAt = formatDecisionTimestamp(decision?.at)
+  const quoteAt = formatDecisionTimestamp(detail.quote?.timestamp)
+  const textSuffix = checkedAt ? `（检查于 ${checkedAt}）` : ''
+  const tooltipTimes = [
+    checkedAt ? `检查时间 ${checkedAt}` : '',
+    quoteAt ? `盘口行情 ${quoteAt}` : '',
+  ].filter(Boolean)
+  const tooltipSuffix = tooltipTimes.length ? ` ${tooltipTimes.join('，')}。` : ''
   return {
-    text: `${priceSource} ${format(checked_price)} ${comparison} ${format(limit_price)}，信号终止`,
-    tooltip: `${phase}。计划入场价 ${format(reference_price)}，允许偏离 ${format(max_deviation)} 点，本次超出 ${format(excess)} 点。`,
+    text: `${priceSource} ${format(checked_price)} ${comparison} ${format(limit_price)}，信号终止${textSuffix}`,
+    tooltip: `${phase}。计划入场价 ${format(reference_price)}，允许偏离 ${format(max_deviation)} 点，本次超出 ${format(excess)} 点。${tooltipSuffix}`,
   }
 }
 

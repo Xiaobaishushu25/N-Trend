@@ -92,6 +92,44 @@ mod tests {
         assert!(quote.valid_at(1763015405));
         // Stale after 16s age
         assert!(!quote.valid_at(1763015420));
+
+        // Zero price_tick falls back cleanly via precision::effective_tick
+        let mut zero_tick_ev = event.clone();
+        if let CtpMarketEvent::Tick { ref mut price_tick, ref mut instrument_id, .. } = zero_tick_ev {
+            *instrument_id = "bu2701".into();
+            *price_tick = 0.0;
+        }
+        assert_eq!(zero_tick_ev.to_execution_quote().unwrap().tick, 2.0);
+    }
+
+    #[tokio::test]
+    async fn test_ctp_market_stream_buffered_parsing_skips_keepalives() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = std::io::Read::read(&mut stream, &mut buf);
+            let payload = concat!(
+                ": keepalive\n\n",
+                "data: {\"type\":\"md_status\",\"seq_id\":1,\"stream_id\":\"s1\",\"status\":\"logged_in\"}\n\n",
+                "data: {\"type\":\"gap\",\"stream_id\":\"s1\",\"reason\":\"ring_buffer_overflow\",\"oldest_seq\":5}\n\n"
+            );
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{}",
+                payload.len(),
+                payload
+            );
+            std::io::Write::write_all(&mut stream, resp.as_bytes()).unwrap();
+        });
+
+        let client = CtpTraderClient::new(format!("http://{addr}"));
+        let mut sse = client.market_event_stream("", None).await.unwrap();
+        let first = sse.next_event().await.unwrap();
+        assert!(matches!(first, CtpMarketEvent::Status { ref status, .. } if status == "logged_in"));
+        let second = sse.next_event().await.unwrap();
+        assert!(matches!(second, CtpMarketEvent::Gap { ref reason, .. } if reason == "ring_buffer_overflow"));
+        server.join().unwrap();
     }
 }
 
@@ -197,7 +235,7 @@ impl CtpMarketEvent {
                 last: *last_price,
                 bid: *bid_price1,
                 ask: *ask_price1,
-                tick: *price_tick,
+                tick: crate::precision::effective_tick(*price_tick, instrument_id, ""),
                 lower: *lower_limit_price,
                 upper: *upper_limit_price,
                 timestamp: *timestamp as i64,
@@ -233,19 +271,25 @@ pub struct CtpMarketEventStream {
 }
 
 impl CtpMarketEventStream {
+    pub fn try_next_buffered_event(&mut self) -> Option<Result<CtpMarketEvent>> {
+        while let Some(end) = self.buffer.iter().position(|&b| b == b'\n') {
+            let line: Vec<u8> = self.buffer.drain(..=end).collect();
+            let trimmed = trim_ascii_bytes(&line);
+            if trimmed.is_empty() || trimmed.starts_with(b":") {
+                continue;
+            }
+            if let Some(data) = trimmed.strip_prefix(b"data:") {
+                let data = trim_ascii_bytes(data);
+                return Some(serde_json::from_slice(data).context("CTP 行情事件格式错误"));
+            }
+        }
+        None
+    }
+
     pub async fn next_event(&mut self) -> Result<CtpMarketEvent> {
         loop {
-            if let Some(end) = self.buffer.iter().position(|&b| b == b'\n') {
-                let line: Vec<u8> = self.buffer.drain(..=end).collect();
-                let trimmed = trim_ascii_bytes(&line);
-                if trimmed.is_empty() || trimmed.starts_with(b":") {
-                    continue;
-                }
-                if let Some(data) = trimmed.strip_prefix(b"data:") {
-                    let data = trim_ascii_bytes(data);
-                    return serde_json::from_slice(data).context("CTP 行情事件格式错误");
-                }
-                continue;
+            if let Some(event) = self.try_next_buffered_event() {
+                return event;
             }
             let chunk =
                 tokio::time::timeout(Duration::from_secs(30), self.response.chunk()).await??;
@@ -492,9 +536,12 @@ impl CtpTraderClient {
     pub async fn market_event_stream(
         &self,
         stream_id: &str,
-        after_id: u64,
+        after_id: Option<u64>,
     ) -> Result<CtpMarketEventStream> {
-        let mut url = format!("{}/market/events?after_id={}", self.base_url, after_id);
+        let mut url = match after_id {
+            Some(seq) => format!("{}/market/events?after_id={}", self.base_url, seq),
+            None => format!("{}/market/events?tail=1", self.base_url),
+        };
         if !stream_id.is_empty() {
             url.push_str(&format!("&stream_id={}", stream_id));
         }

@@ -845,3 +845,27 @@ test('resolveEventId resolves candidate strategy trades with signal_evidence but
   }
   assert.equal(resolve(normalTrade), 8142)
 })
+
+test('chaseRejectionNote includes formatted rejection check and quote timestamps when available', () => {
+  const { pool } = setup()
+  // 2026-12-01 13:30:03 Asia/Shanghai = 2026-12-01T05:30:03Z -> 1796103003
+  // 2026-12-01 13:30:01 Asia/Shanghai = 2026-12-01T05:30:01Z -> 1796103001
+  const note = pool.chaseRejectionNote({
+    reason: 'unfilled',
+    at: 1796103003,
+    chase_limit: {
+      phase: 'trigger_quote',
+      side: 'buy',
+      price_source: 'ask',
+      checked_price: 4373,
+      reference_price: 4350,
+      limit_price: 4355.159,
+      max_deviation: 5.159,
+      excess: 17.841,
+      quote: { timestamp: 1796103001 },
+    },
+  })
+  assert.ok(note)
+  assert.match(note.text, /卖一价 4373 高于追价上限 4355\.159，信号终止（检查于 12-01 13:30:03）/)
+  assert.match(note.tooltip, /触价检查。计划入场价 4350，允许偏离 5\.159 点，本次超出 17\.841 点。 检查时间 12-01 13:30:03，盘口行情 12-01 13:30:01。/)
+})

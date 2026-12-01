@@ -411,11 +411,24 @@ impl ComparisonBook {
         quotes: &std::collections::HashMap<String, ExecutionQuote>,
         now: i64,
     ) -> bool {
+        self.advance_for(None, quotes, now)
+    }
+
+    pub fn advance_for(
+        &mut self,
+        observed: Option<&std::collections::HashSet<String>>,
+        quotes: &std::collections::HashMap<String, ExecutionQuote>,
+        now: i64,
+    ) -> bool {
         let mut changed = false;
+        let instrument_match = |instrument_id: &str| {
+            observed.is_none_or(|set| set.contains(&instrument_id.to_ascii_uppercase()))
+        };
         for run in &mut self.runs {
             let min_ticks = run.definition.execution_config.min_entry_risk_ticks;
             let factor_study = run.definition.entry_factor_version.as_deref()
                 == Some(entry_factors::VERSION);
+            let stale_version = run.definition.version != COMPARISON_VERSION;
             for record in run.signals.values_mut() {
                 if !record
                     .variants
@@ -424,22 +437,35 @@ impl ComparisonBook {
                 {
                     continue;
                 }
-                let before = record.variants.clone();
+                let matched = instrument_match(&record.condition.instrument_id);
+                let has_expired_flat = record
+                    .variants
+                    .iter()
+                    .any(|lane| lane.status == "open" && lane.flat_at.is_some_and(|at| now >= at + 120));
+                if !matched && !has_expired_flat && !stale_version {
+                    continue;
+                }
+                let before = matched.then(|| record.variants.clone());
                 // Missing a required close window is an invalid observation, never
                 // a fabricated fill at the next session's price.
-                for lane in &mut record.variants {
-                    if lane.status == "open" && lane.flat_at.is_some_and(|at| now >= at + 120) {
-                        lane.status = "missing_data".into();
-                        lane.reason = "错过收盘前清仓窗口，排除该组收益统计".into();
-                    }
-                    if run.definition.version != COMPARISON_VERSION
-                        && (lane.status == "open" || lane.status == "pending")
-                    {
-                        lane.status = "missing_data".into();
-                        lane.reason = "推演版本变化，保留旧批次且停止续算".into();
+                if has_expired_flat || stale_version {
+                    for lane in &mut record.variants {
+                        if lane.status == "open" && lane.flat_at.is_some_and(|at| now >= at + 120) {
+                            lane.status = "missing_data".into();
+                            lane.reason = "错过收盘前清仓窗口，排除该组收益统计".into();
+                            changed = true;
+                        }
+                        if stale_version && (lane.status == "open" || lane.status == "pending") {
+                            lane.status = "missing_data".into();
+                            lane.reason = "推演版本变化，保留旧批次且停止续算".into();
+                            changed = true;
+                        }
                     }
                 }
-                changed |= before != record.variants;
+                if !matched {
+                    continue;
+                }
+                let before = before.unwrap();
                 let Some(q) = quotes
                     .get(&record.condition.instrument_id.to_uppercase())
                     .filter(|q| {

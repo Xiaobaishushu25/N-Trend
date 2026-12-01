@@ -106,7 +106,10 @@ pub async fn enqueue_scheduled(
         return Ok(false);
     }
     let values = vec!["(?)"; symbols.len()].join(",");
-    let mut params = symbols.iter().map(|symbol| Value::from(*symbol)).collect::<Vec<_>>();
+    let mut params = symbols
+        .iter()
+        .map(|symbol| Value::from(*symbol))
+        .collect::<Vec<_>>();
     params.extend([bar_end.into(), EVENT_LOGIC_VERSION.into()]);
     // The scheduler probes every five seconds. Already settled rounds should
     // remain readers; the upsert below still rechecks the predicate after a race.

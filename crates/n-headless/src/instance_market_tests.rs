@@ -97,9 +97,17 @@ async fn stalled_instance_publication_does_not_block_its_quotes_or_another_accou
     for round in 0..8 {
         for r in &instances {
             r.quote_tx
-                .send(n_core::trader::instances::QuoteBatch { events: vec![n_core::trader::model::ReceivedExecutionQuote {
-                    symbol: "PB0".into(), quote: q.clone(), received_at: q.timestamp,
-                }; 16], checkpoint: None })
+                .send(n_core::trader::instances::QuoteBatch {
+                    events: vec![
+                        n_core::trader::model::ReceivedExecutionQuote {
+                            symbol: "PB0".into(),
+                            quote: q.clone(),
+                            received_at: q.timestamp,
+                        };
+                        16
+                    ],
+                    checkpoint: None,
+                })
                 .await
                 .unwrap();
         }

@@ -3,7 +3,10 @@ use super::{model::ExecutionQuote, ExecutionConfig, ManagedPosition, PositionTie
 use anyhow::{ensure, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::{BTreeMap, HashMap},
+    sync::{Arc, RwLock},
+};
 
 pub const N_STRATEGY: &str = "n_pattern";
 pub const N_VERSION: &str = "1";
@@ -349,11 +352,77 @@ pub trait ExitPolicy: Send + Sync {
 }
 
 type StrategyFactory = Arc<dyn Fn(&Value) -> Result<Box<dyn Strategy>> + Send + Sync>;
-#[derive(Clone)]
+type StrategyCacheKey = (String, String, String);
+type ValidatedCacheKey = (String, String, String, String, String);
+
+const MAX_REGISTRY_CACHE_ENTRIES: usize = 256;
+const MAX_VARIANTS_PER_REVISION: usize = 4;
+
+struct SharedStrategy(Arc<dyn Strategy>);
+
+impl Strategy for SharedStrategy {
+    fn uses_history(&self) -> bool {
+        self.0.uses_history()
+    }
+    fn check_portfolio(
+        &self,
+        plan: &EntryPlan,
+        portfolio: &EntryPortfolio<'_>,
+        now: i64,
+    ) -> EntryDecision {
+        self.0.check_portfolio(plan, portfolio, now)
+    }
+    fn entry_constraints(&self) -> EntryConstraints {
+        self.0.entry_constraints()
+    }
+    fn check_entry(
+        &self,
+        plan: &EntryPlan,
+        q: &ExecutionQuote,
+        proposed_fill: f64,
+        now: i64,
+    ) -> EntryDecision {
+        self.0.check_entry(plan, q, proposed_fill, now)
+    }
+    fn handles_event(&self, event: &StrategyEvent) -> bool {
+        self.0.handles_event(event)
+    }
+    fn event_state_scope(&self, event: &StrategyEvent) -> EventStateScope {
+        self.0.event_state_scope(event)
+    }
+    fn subscriptions(&self) -> Vec<MarketSubscription> {
+        self.0.subscriptions()
+    }
+    fn on_event(
+        &self,
+        event: &StrategyEvent,
+        context: &StrategyContext<'_>,
+        state: &mut Value,
+    ) -> Result<Vec<TradeIntent>> {
+        self.0.on_event(event, context, state)
+    }
+}
+
 pub struct StrategyRegistry {
     strategies: BTreeMap<(String, String), StrategyFactory>,
     exits: BTreeMap<String, Arc<dyn ExitPolicy>>,
     sizing: BTreeMap<String, Arc<dyn SizingPolicy>>,
+    strategy_cache: Arc<RwLock<HashMap<StrategyCacheKey, Vec<(Value, Arc<dyn Strategy>)>>>>,
+    validated_cache: Arc<RwLock<HashMap<ValidatedCacheKey, Vec<Value>>>>,
+}
+impl Clone for StrategyRegistry {
+    fn clone(&self) -> Self {
+        // Factory maps are mutable during registry construction. Sharing the
+        // cache across clones would allow a re-registration in one clone to
+        // serve the wrong strategy implementation from another clone.
+        Self {
+            strategies: self.strategies.clone(),
+            exits: self.exits.clone(),
+            sizing: self.sizing.clone(),
+            strategy_cache: Arc::new(RwLock::new(HashMap::new())),
+            validated_cache: Arc::new(RwLock::new(HashMap::new())),
+        }
+    }
 }
 impl Default for StrategyRegistry {
     fn default() -> Self {
@@ -361,6 +430,8 @@ impl Default for StrategyRegistry {
             strategies: BTreeMap::new(),
             exits: BTreeMap::new(),
             sizing: BTreeMap::new(),
+            strategy_cache: Arc::new(RwLock::new(HashMap::new())),
+            validated_cache: Arc::new(RwLock::new(HashMap::new())),
         };
         r.register_strategy(N_STRATEGY, N_VERSION, |_| Ok(Box::new(NPatternStrategy)));
         r.register_exit("n_exit_v1", Arc::new(NExitPolicy));
@@ -375,6 +446,14 @@ impl Default for StrategyRegistry {
     }
 }
 impl StrategyRegistry {
+    fn clear_caches(&self) {
+        if let Ok(mut cache) = self.strategy_cache.write() {
+            cache.clear();
+        }
+        if let Ok(mut cache) = self.validated_cache.write() {
+            cache.clear();
+        }
+    }
     pub fn register_strategy(
         &mut self,
         id: &str,
@@ -383,19 +462,54 @@ impl StrategyRegistry {
     ) {
         self.strategies
             .insert((id.into(), version.into()), Arc::new(factory));
+        self.clear_caches();
     }
     pub fn register_exit(&mut self, id: &str, policy: Arc<dyn ExitPolicy>) {
         self.exits.insert(id.into(), policy);
+        self.clear_caches();
     }
     pub fn register_sizing(&mut self, id: &str, policy: Arc<dyn SizingPolicy>) {
         self.sizing.insert(id.into(), policy);
+        self.clear_caches();
+    }
+    /// Return a cached shared strategy instance to avoid repeated parameter JSON parsing on hot quote paths.
+    pub fn shared_strategy(&self, d: &StrategyDefinition) -> Result<Arc<dyn Strategy>> {
+        let key = (
+            d.strategy_id.clone(),
+            d.code_version.clone(),
+            d.revision.clone(),
+        );
+        if let Ok(cache) = self.strategy_cache.read() {
+            if let Some(variants) = cache.get(&key) {
+                if let Some((_, found)) =
+                    variants.iter().find(|(params, _)| *params == d.parameters)
+                {
+                    return Ok(found.clone());
+                }
+            }
+        }
+        let built: Arc<dyn Strategy> = Arc::from(self
+            .strategies
+            .get(&(d.strategy_id.clone(), d.code_version.clone()))
+            .ok_or_else(|| {
+                anyhow::anyhow!("未注册策略版本 {}:{}", d.strategy_id, d.code_version)
+            })?(&d.parameters)?);
+        if let Ok(mut cache) = self.strategy_cache.write() {
+            if cache.len() >= MAX_REGISTRY_CACHE_ENTRIES {
+                cache.clear();
+            }
+            let variants = cache.entry(key).or_default();
+            if !variants.iter().any(|(params, _)| *params == d.parameters) {
+                if variants.len() >= MAX_VARIANTS_PER_REVISION {
+                    variants.remove(0);
+                }
+                variants.push((d.parameters.clone(), built.clone()));
+            }
+        }
+        Ok(built)
     }
     pub fn strategy(&self, d: &StrategyDefinition) -> Result<Box<dyn Strategy>> {
-        self.strategies
-            .get(&(d.strategy_id.clone(), d.code_version.clone()))
-            .ok_or_else(|| anyhow::anyhow!("未注册策略版本 {}:{}", d.strategy_id, d.code_version))?(
-            &d.parameters,
-        )
+        Ok(Box::new(SharedStrategy(self.shared_strategy(d)?)))
     }
     pub fn exit(&self, id: &str) -> Result<&dyn ExitPolicy> {
         self.exits
@@ -411,13 +525,39 @@ impl StrategyRegistry {
     }
     pub fn validate(&self, d: &StrategyDefinition) -> Result<()> {
         ensure!(!d.revision.is_empty(), "策略参数版本不能为空");
-        self.strategy(d)?;
+        let key = (
+            d.strategy_id.clone(),
+            d.code_version.clone(),
+            d.revision.clone(),
+            d.exit_policy.clone(),
+            d.sizing_policy.clone(),
+        );
+        if let Ok(cache) = self.validated_cache.read() {
+            if let Some(variants) = cache.get(&key) {
+                if variants.iter().any(|params| *params == d.parameters) {
+                    return Ok(());
+                }
+            }
+        }
+        self.shared_strategy(d)?;
         self.exit(&d.exit_policy)?;
         self.sizing(&d.sizing_policy)?;
         super::candidates::validate_definition(d)?;
         super::candidates::p3::validate_definition(d)?;
         super::candidates::p4::validate_definition(d)?;
         super::b5::validate_definition(d)?;
+        if let Ok(mut cache) = self.validated_cache.write() {
+            if cache.len() >= MAX_REGISTRY_CACHE_ENTRIES {
+                cache.clear();
+            }
+            let variants = cache.entry(key).or_default();
+            if !variants.iter().any(|params| *params == d.parameters) {
+                if variants.len() >= MAX_VARIANTS_PER_REVISION {
+                    variants.remove(0);
+                }
+                variants.push(d.parameters.clone());
+            }
+        }
         Ok(())
     }
     pub fn catalog(&self) -> Value {

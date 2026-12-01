@@ -66,17 +66,38 @@ async fn ensure_series_revisions(db: &DatabaseConnection) -> Result<()> {
         "CREATE TABLE IF NOT EXISTS market_series_revisions (
             symbol TEXT NOT NULL, timeframe TEXT NOT NULL, revision INTEGER NOT NULL,
             changed_at TEXT NOT NULL, PRIMARY KEY(symbol, timeframe)
-        ) WITHOUT ROWID;",
+        ) WITHOUT ROWID;
+        CREATE TABLE IF NOT EXISTS market_series_revision_changes (
+            symbol TEXT NOT NULL, timeframe TEXT NOT NULL, revision INTEGER NOT NULL,
+            changed_at TEXT NOT NULL, PRIMARY KEY(symbol,timeframe,revision)
+        ) WITHOUT ROWID;
+        INSERT OR IGNORE INTO market_series_revision_changes
+            SELECT symbol,timeframe,revision,changed_at FROM market_series_revisions;
+        DELETE FROM market_series_revision_changes
+         WHERE revision < COALESCE((
+            SELECT revision - 8192 FROM market_series_revisions current
+             WHERE current.symbol=market_series_revision_changes.symbol
+               AND current.timeframe=market_series_revision_changes.timeframe
+         ), 0);",
     )
     .await?;
     for (table, scope) in [("klines", None), ("rollovers", Some("'rollovers'"))] {
-        let update = |row: &str, timestamp: &str| {
+        let update = |row: &str, timestamp: &str, predicate: Option<&str>| {
             let timeframe = scope
                 .map(str::to_owned)
                 .unwrap_or_else(|| format!("{row}.timeframe"));
-            format!("INSERT INTO market_series_revisions VALUES ({row}.symbol, {timeframe}, 1, {timestamp})
+            let predicate = predicate.unwrap_or("1");
+            format!(
+                "INSERT INTO market_series_revisions
+                         SELECT {row}.symbol, {timeframe}, 1, {timestamp} WHERE ({predicate})
                      ON CONFLICT(symbol,timeframe) DO UPDATE SET revision = revision + 1,
-                         changed_at = excluded.changed_at;")
+                         changed_at = excluded.changed_at;
+                     INSERT OR REPLACE INTO market_series_revision_changes
+                         SELECT {row}.symbol, {timeframe}, revision, {timestamp}
+                           FROM market_series_revisions
+                          WHERE symbol={row}.symbol AND timeframe={timeframe}
+                            AND ({predicate});"
+            )
         };
         let moved = if scope.is_some() {
             "OLD.symbol IS NOT NEW.symbol"
@@ -91,24 +112,27 @@ async fn ensure_series_revisions(db: &DatabaseConnection) -> Result<()> {
              OLD.low IS NOT NEW.low OR OLD.close IS NOT NEW.close OR OLD.volume IS NOT NEW.volume OR
              OLD.hold IS NOT NEW.hold OR OLD.source IS NOT NEW.source"
         };
-        let old_scope = scope.unwrap_or("OLD.timeframe");
         db.execute_unprepared(&format!(
-            "CREATE TRIGGER IF NOT EXISTS series_{table}_insert AFTER INSERT ON {table}
+            "DROP TRIGGER IF EXISTS series_{table}_insert;
+             DROP TRIGGER IF EXISTS series_{table}_delete;
+             DROP TRIGGER IF EXISTS series_{table}_update;
+             CREATE TRIGGER series_{table}_insert AFTER INSERT ON {table}
              BEGIN {insert} END;
-             CREATE TRIGGER IF NOT EXISTS series_{table}_delete AFTER DELETE ON {table}
+             CREATE TRIGGER series_{table}_delete AFTER DELETE ON {table}
              BEGIN {delete} END;
-             CREATE TRIGGER IF NOT EXISTS series_{table}_update AFTER UPDATE ON {table}
+             CREATE TRIGGER series_{table}_update AFTER UPDATE ON {table}
              WHEN {moved} OR ({changed})
              BEGIN
-                 INSERT INTO market_series_revisions
-                     SELECT OLD.symbol, {old_scope}, 1, OLD.ts WHERE {moved}
-                     ON CONFLICT(symbol,timeframe) DO UPDATE SET revision=revision+1, changed_at=excluded.changed_at;
+                 {old}
                  {modify}
              END;",
-            insert = update("NEW", "NEW.ts"),
-            delete = update("OLD", "OLD.ts"),
-            modify = update("NEW", "MIN(OLD.ts, NEW.ts)"),
-        )).await.with_context(|| format!("初始化 {table} 周期修订失败"))?;
+            insert = update("NEW", "NEW.ts", None),
+            delete = update("OLD", "OLD.ts", None),
+            old = update("OLD", "OLD.ts", Some(moved)),
+            modify = update("NEW", "MIN(OLD.ts, NEW.ts)", None),
+        ))
+        .await
+        .with_context(|| format!("初始化 {table} 周期修订失败"))?;
     }
     Ok(())
 }
@@ -206,6 +230,50 @@ pub async fn market_series_revisions(
     Ok(versions)
 }
 
+/// Return the earliest changed timestamp only when the change journal contains
+/// every revision after the caller's cached version. Missing journal rows force
+/// a safe full reload instead of silently skipping an intermediate update.
+pub async fn market_series_change_start(
+    db: &impl ConnectionTrait,
+    symbol: &str,
+    timeframe: &str,
+    after_revision: i64,
+    current_revision: i64,
+) -> Result<Option<String>> {
+    use sea_orm::{DbBackend, Statement};
+    if current_revision <= after_revision {
+        return Ok(None);
+    }
+    let row = db
+        .query_one(Statement::from_sql_and_values(
+            DbBackend::Sqlite,
+            "SELECT COUNT(*) count, MIN(revision) first_revision,
+                    MAX(revision) last_revision, MIN(changed_at) changed_at
+               FROM market_series_revision_changes
+              WHERE symbol=?1 AND timeframe=?2 AND revision>?3 AND revision<=?4",
+            [
+                symbol.into(),
+                timeframe.into(),
+                after_revision.into(),
+                current_revision.into(),
+            ],
+        ))
+        .await?
+        .context("读取周期增量修订失败")?;
+    let count: i64 = row.try_get("", "count")?;
+    let first: Option<i64> = row.try_get("", "first_revision")?;
+    let last: Option<i64> = row.try_get("", "last_revision")?;
+    if count == current_revision - after_revision
+        && first == Some(after_revision + 1)
+        && last == Some(current_revision)
+    {
+        row.try_get("", "changed_at")
+            .context("读取周期增量起点失败")
+    } else {
+        Ok(None)
+    }
+}
+
 async fn ensure_history_revisions(db: &DatabaseConnection) -> Result<()> {
     db.execute_unprepared(
         r#"CREATE TABLE IF NOT EXISTS market_history_revisions (
@@ -290,8 +358,51 @@ pub async fn market_history_revisions(
 
 #[cfg(test)]
 mod tests {
+    use super::{market_series_change_start, market_series_revisions};
     use crate::storage::repo;
     use sea_orm::ConnectionTrait;
+
+    #[tokio::test]
+    async fn series_change_journal_is_contiguous_across_multiple_updates() {
+        let db = crate::storage::connect(std::path::Path::new(":memory:"))
+            .await
+            .unwrap();
+        db.execute_unprepared(
+            "INSERT INTO klines(symbol,timeframe,ts,open,high,low,close,volume,hold,source)
+             VALUES('RB0','5m','2026-11-13 09:00:00',1,2,0.5,1.5,10,100,'raw')",
+        )
+        .await
+        .unwrap();
+        let initial = market_series_revisions(&db, "RB0", "5m")
+            .await
+            .unwrap()
+            .series;
+
+        db.execute_unprepared("UPDATE klines SET close=1.6 WHERE symbol='RB0' AND timeframe='5m'")
+            .await
+            .unwrap();
+        let second = market_series_revisions(&db, "RB0", "5m")
+            .await
+            .unwrap()
+            .series;
+        assert_eq!(second.revision, initial.revision + 1);
+
+        db.execute_unprepared("UPDATE klines SET close=1.7 WHERE symbol='RB0' AND timeframe='5m'")
+            .await
+            .unwrap();
+        let third = market_series_revisions(&db, "RB0", "5m")
+            .await
+            .unwrap()
+            .series;
+        assert_eq!(third.revision, second.revision + 1);
+        assert_eq!(
+            market_series_change_start(&db, "RB0", "5m", initial.revision, third.revision,)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("2026-11-13 09:00:00")
+        );
+    }
 
     #[tokio::test]
     async fn r5a_pending_revision_tracks_insert_update_delete() {

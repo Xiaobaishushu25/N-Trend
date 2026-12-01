@@ -176,20 +176,15 @@ async fn clock_observations_batch_but_control_intents_commit_immediately_and_res
     e.dispatch_observation(StrategyEvent::Quote(book(1001.)), false)
         .await
         .unwrap();
-    assert_eq!(
-        export_execution_state(&path).unwrap(),
-        before
-    );
+    assert_eq!(export_execution_state(&path).unwrap(), before);
     let rev = e.definition().await.revision;
     assert_eq!(e.state.lock().await.strategy_states[&rev]["clock"], 1);
     // A cancellation is durable even before the surrounding batch completes.
     e.dispatch_observation(StrategyEvent::Quote(book(990.)), false)
         .await
         .unwrap();
-    let disk: ExecutionState = serde_json::from_value(
-        export_execution_state(&path).unwrap(),
-    )
-    .unwrap();
+    let disk: ExecutionState =
+        serde_json::from_value(export_execution_state(&path).unwrap()).unwrap();
     assert_eq!(disk.conditions[&id].state, ConditionState::Canceled);
     assert_eq!(disk.strategy_states[&rev]["clock"], 2);
     assert_eq!(disk.strategy_states[&rev]["decisions"]["old"], "immutable");

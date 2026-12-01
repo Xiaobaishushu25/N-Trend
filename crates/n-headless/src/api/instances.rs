@@ -201,8 +201,14 @@ pub async fn action(
                 }
                 Action::Delete => m.remove(&id).await?,
                 Action::Rename { name } => m.rename(&id, name).await?,
-                Action::ConfigureStrategy { config, strategy, note } => {
-                    r.engine.configure_strategy_with_note(strategy, config, note).await?
+                Action::ConfigureStrategy {
+                    config,
+                    strategy,
+                    note,
+                } => {
+                    r.engine
+                        .configure_strategy_with_note(strategy, config, note)
+                        .await?
                 }
                 Action::Configure { config } => r.engine.update_config(config).await?,
                 Action::Strategy { strategy } => r.engine.set_definition(strategy).await?,
@@ -233,7 +239,9 @@ pub async fn action(
                 Action::CloseAll => {
                     let position_ids = r.engine.flatten_positions().await?;
                     *r.published.write().await = Default::default();
-                    return Ok(json!({"instance_id":id,"accepted":true,"position_ids":position_ids}));
+                    return Ok(
+                        json!({"instance_id":id,"accepted":true,"position_ids":position_ids}),
+                    );
                 }
                 Action::ClosePosition {
                     position_id,

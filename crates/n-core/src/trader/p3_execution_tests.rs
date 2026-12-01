@@ -41,14 +41,22 @@ async fn timeout_keeps_confirmed_p3_fills_under_normal_position_management() {
             counter.requests.lock().unwrap().last().unwrap().0,
             "/order/cancel"
         );
-        assert!(matches!(e.state.lock().await.entry_stops.get(&id), Some(EntryStop::Timeout(_))));
+        assert!(matches!(
+            e.state.lock().await.entry_stops.get(&id),
+            Some(EntryStop::Timeout(_))
+        ));
         let order_status = vec![order(&open, terminal_status, filled)];
         // The terminal order report may arrive before its trade, even across a restart.
         ready(&e, order_status.clone(), vec![]).await;
-        assert!(matches!(e.state.lock().await.entry_stops.get(&id), Some(EntryStop::Timeout(_))));
+        assert!(matches!(
+            e.state.lock().await.entry_stops.get(&id),
+            Some(EntryStop::Timeout(_))
+        ));
         if market_gap {
             e.quote_gap().await.unwrap();
-            assert!(matches!(e.state.lock().await.entry_stops.get(&id), Some(EntryStop::Abort { reason }) if reason == "market_gap"));
+            assert!(
+                matches!(e.state.lock().await.entry_stops.get(&id), Some(EntryStop::Abort { reason }) if reason == "market_gap")
+            );
         }
         drop(e);
 
@@ -65,7 +73,10 @@ async fn timeout_keeps_confirmed_p3_fills_under_normal_position_management() {
                 s.closes.get(&id).map(|task| task.reason.as_str()),
                 expected_exit
             );
-            assert!(matches!(s.entry_stops.get(&id), Some(EntryStop::Abort { .. })));
+            assert!(matches!(
+                s.entry_stops.get(&id),
+                Some(EntryStop::Abort { .. })
+            ));
         }
         quote(&e, 999.).await;
         assert_eq!(
@@ -89,16 +100,22 @@ async fn ordinary_timeout_keeps_confirmed_p4_fill() {
     let mut registry = StrategyRegistry::default();
     p4::register(&mut registry);
     registry.register_strategy(p4::ID, p4::VERSION, |parameters| {
-        Ok(Box::new(P4Strategy::new(serde_json::from_value(parameters.clone())?)?
-            .with_test_calendar_time(candidates::parse_time("2026-10-21 10:00:00")?)))
+        Ok(Box::new(
+            P4Strategy::new(serde_json::from_value(parameters.clone())?)?
+                .with_test_calendar_time(candidates::parse_time("2026-10-21 10:00:00")?),
+        ))
     });
     e.registry = Arc::new(registry);
     let mut parameters = P4Parameters::reference_snapshot();
-    parameters.fees.products.insert("PB".into(),
-        serde_json::from_value(json!({"roundtrip_fixed_yuan_per_lot":6.})).unwrap());
+    parameters.fees.products.insert(
+        "PB".into(),
+        serde_json::from_value(json!({"roundtrip_fixed_yuan_per_lot":6.})).unwrap(),
+    );
     let mut cfg = e.get_config().await;
     cfg.slippage_ticks = 0;
-    e.configure_strategy(p4::definition(parameters), cfg).await.unwrap();
+    e.configure_strategy(p4::definition(parameters), cfg)
+        .await
+        .unwrap();
     ready(&e, vec![], vec![]).await;
 
     let mut payload = signal("p4-timeout", false, 20., 40.);
@@ -115,7 +132,10 @@ async fn ordinary_timeout_keeps_confirmed_p4_fill() {
             candidates::parse_time("2026-10-16 10:00:00").unwrap();
     }
     e.drive().await.unwrap();
-    assert!(matches!(e.state.lock().await.entry_stops.get(&id), Some(EntryStop::Timeout(_))));
+    assert!(matches!(
+        e.state.lock().await.entry_stops.get(&id),
+        Some(EntryStop::Timeout(_))
+    ));
     let mut fill = trade(&open, "p4-delayed-open", 1, 1001.);
     fill["trade_time"] = json!("09:59:59");
     ready(&e, vec![order(&open, "all_traded", 1)], vec![fill]).await;
@@ -677,7 +697,10 @@ async fn p3_runner_comparison_continues_both_lanes_after_external_close() {
         .unwrap();
     assert_eq!(e.comparison_summary().await["p3_runner"]["active"], 1);
     let mut disconnected = e.state.lock().await.p3_runner.clone();
-    disconnected.invalidate_gap("quote_gap", &super::super::super::shadow_market::QuoteGap::Unknown);
+    disconnected.invalidate_gap(
+        "quote_gap",
+        &super::super::super::shadow_market::QuoteGap::Unknown,
+    );
     assert_eq!(disconnected.summary(true)["unavailable"], 1);
     assert_eq!(disconnected.summary(true)["paired"], 0);
 
@@ -779,14 +802,18 @@ async fn p3_v4_executes_one_lot_and_compares_two_lot_and_far_s1_without_shadow_o
         params.min_net_rr = 0.1;
         let mut cfg = e.get_config().await;
         cfg.slippage_ticks = 0;
-        e.configure_strategy(p3::definition_v4(params), cfg).await.unwrap();
+        e.configure_strategy(p3::definition_v4(params), cfg)
+            .await
+            .unwrap();
         let snapshot = |orders, fills| {
             json!({"bridge_online":true,
                 "health":{"ready":true,"logged_in":true,"sync_pending":false,"trading_day":"20261016","broker_id":"fake","user_id":"offline-test"},
                 "account":{"available":50000.,"curr_margin":0.,"updated_at":at},
                 "orders":orders,"trades":fills,"broker_positions":[]})
         };
-        e.reconcile(&snapshot(Vec::<Value>::new(), Vec::<Value>::new())).await.unwrap();
+        e.reconcile(&snapshot(Vec::<Value>::new(), Vec::<Value>::new()))
+            .await
+            .unwrap();
         let mut payload = signal("v4-shadow", short, risk, target_space);
         let warning = candidates::label(at - 900);
         payload["created_at_epoch"] = json!(at);
@@ -804,7 +831,9 @@ async fn p3_v4_executes_one_lot_and_compares_two_lot_and_far_s1_without_shadow_o
         let cost = 1000. + sign * 2.;
         let entry = trade(&open, "v4-entry", 1, cost);
         let open_order = order(&open, "all_traded", 1);
-        e.reconcile(&snapshot(vec![open_order.clone()], vec![entry.clone()])).await.unwrap();
+        e.reconcile(&snapshot(vec![open_order.clone()], vec![entry.clone()]))
+            .await
+            .unwrap();
         let position = e.list_positions().await.remove(0);
         let target = cost + sign * (risk + 2.).max(target_space - 2.);
         assert_eq!(position.target_price, target);
@@ -813,21 +842,36 @@ async fn p3_v4_executes_one_lot_and_compares_two_lot_and_far_s1_without_shadow_o
         assert_eq!(shadow["observed"], 1);
         assert_eq!(shadow["far_s1"]["kept"], usize::from(far_s1));
         assert_eq!(shadow["far_s1"]["skipped"], usize::from(!far_s1));
-        assert_eq!(shadow["v3_two_lot"]["pending"], usize::from(two_lot_eligible));
-        assert_eq!(shadow["v3_two_lot"]["over_budget"], usize::from(!two_lot_eligible));
-        assert!(comparison["p3_runner"]["recent"].as_array().unwrap().is_empty());
+        assert_eq!(
+            shadow["v3_two_lot"]["pending"],
+            usize::from(two_lot_eligible)
+        );
+        assert_eq!(
+            shadow["v3_two_lot"]["over_budget"],
+            usize::from(!two_lot_eligible)
+        );
+        assert!(comparison["p3_runner"]["recent"]
+            .as_array()
+            .unwrap()
+            .is_empty());
 
         clock.advance(at + 2).unwrap();
         age(&e).await;
         quote(&e, target).await;
         let close = counter.inserts()[1].clone();
         assert_eq!(close["volume"], 1);
-        assert_eq!(e.state.lock().await.closes[&position.id].reason,
-            if far_s1 { "target_s1" } else { "target_1r" });
+        assert_eq!(
+            e.state.lock().await.closes[&position.id].reason,
+            if far_s1 { "target_s1" } else { "target_1r" }
+        );
         let mut exit = trade(&close, "v4-exit", 1, target);
         exit["trade_time"] = json!("10:00:02");
-        e.reconcile(&snapshot(vec![open_order, order(&close, "all_traded", 1)],
-            vec![entry, exit])).await.unwrap();
+        e.reconcile(&snapshot(
+            vec![open_order, order(&close, "all_traded", 1)],
+            vec![entry, exit],
+        ))
+        .await
+        .unwrap();
         assert!(e.list_positions().await[0].is_closed);
         assert!(e.p3_shadow_history_symbols().await.contains("SHFE.pb2611"));
         clock.advance(at + 3).unwrap();
@@ -838,13 +882,25 @@ async fn p3_v4_executes_one_lot_and_compares_two_lot_and_far_s1_without_shadow_o
         assert_eq!(comparison["far_s1"]["comparable"], 1);
         assert_eq!(comparison["far_s1"]["settled"], usize::from(far_s1));
         let actual = ((target - cost) * sign * 5.) - 6.;
-        assert_eq!(comparison["far_s1"]["delta_yuan"], if far_s1 { 0. } else { -actual });
-        assert_eq!(comparison["v3_two_lot"]["paired"], usize::from(two_lot_eligible));
+        assert_eq!(
+            comparison["far_s1"]["delta_yuan"],
+            if far_s1 { 0. } else { -actual }
+        );
+        assert_eq!(
+            comparison["v3_two_lot"]["paired"],
+            usize::from(two_lot_eligible)
+        );
         let exits = &comparison["single_exits"];
         assert_eq!(exits["s1_lock"]["paired"], 1);
         assert_eq!(exits["soft_no_follow"]["unchanged"], 1);
-        assert_eq!(exits["recent"][0]["s1_lock"]["fill"]["reason"], "s1_lock_stop");
-        assert_eq!(exits["recent"][0]["s1_lock"]["fill"]["price"], cost + sign * (2. * position.risk - 1.));
+        assert_eq!(
+            exits["recent"][0]["s1_lock"]["fill"]["reason"],
+            "s1_lock_stop"
+        );
+        assert_eq!(
+            exits["recent"][0]["s1_lock"]["fill"]["price"],
+            cost + sign * (2. * position.risk - 1.)
+        );
         assert!(e.p3_shadow_history_symbols().await.is_empty());
         if two_lot_eligible {
             let row = &comparison["recent"][0];
@@ -875,7 +931,9 @@ async fn p3_v4_soft_no_follow_follows_live_five_bucket_decision_and_uses_next_qu
         e.clock = clock.clone();
         let mut cfg = e.get_config().await;
         cfg.slippage_ticks = 0;
-        e.configure_strategy(p3::definition_v4(parameters(ExitMode::FixedS1)), cfg).await.unwrap();
+        e.configure_strategy(p3::definition_v4(parameters(ExitMode::FixedS1)), cfg)
+            .await
+            .unwrap();
         let snapshot = |orders, fills| {
             json!({"bridge_online":true,
                 "health":{"ready":true,"logged_in":true,"sync_pending":false,"trading_day":"20261016","broker_id":"fake","user_id":"offline-test"},
@@ -896,27 +954,51 @@ async fn p3_v4_soft_no_follow_follows_live_five_bucket_decision_and_uses_next_qu
         let open = counter.inserts()[0].clone();
         let entry = trade(&open, "v4-soft-entry", 1, 1002.);
         let open_order = order(&open, "all_traded", 1);
-        e.reconcile(&snapshot(vec![open_order.clone()], vec![entry.clone()])).await.unwrap();
+        e.reconcile(&snapshot(vec![open_order.clone()], vec![entry.clone()]))
+            .await
+            .unwrap();
         let position = e.list_positions().await.remove(0);
         // The 10:15–10:30 break has no completed holding bucket.
         for (index, offset) in [900, 2700, 3600, 4500, 5400].into_iter().enumerate() {
             let bar_at = at + offset;
             clock.advance(bar_at).unwrap();
             e.dispatch(StrategyEvent::BarClosed {
-                symbol: position.symbol.clone(), timeframe: "candidate15m".into(),
-                timestamp: candidates::label(bar_at), high: 1002., low: 986., close: 987.,
-            }).await.unwrap();
+                symbol: position.symbol.clone(),
+                timeframe: "candidate15m".into(),
+                timestamp: candidates::label(bar_at),
+                high: 1002.,
+                low: 986.,
+                close: 987.,
+            })
+            .await
+            .unwrap();
             let exits = &e.comparison_summary().await["p3_v4"]["single_exits"];
-            assert_eq!(exits["soft_no_follow"]["triggered"], usize::from(index == 4));
+            assert_eq!(
+                exits["soft_no_follow"]["triggered"],
+                usize::from(index == 4)
+            );
             assert!(exits["recent"][0]["soft_no_follow"]["fill"].is_null());
         }
         age(&e).await;
         quote(&e, if crossed { 987. } else { 998. }).await;
         let close = counter.inserts()[1].clone();
-        assert_eq!(e.state.lock().await.closes[&position.id].reason, "no_follow");
-        let mut exit = trade(&close, "v4-soft-actual", 1, if crossed { 986. } else { 997. });
+        assert_eq!(
+            e.state.lock().await.closes[&position.id].reason,
+            "no_follow"
+        );
+        let mut exit = trade(
+            &close,
+            "v4-soft-actual",
+            1,
+            if crossed { 986. } else { 997. },
+        );
         exit["trade_time"] = json!("11:30:00");
-        e.reconcile(&snapshot(vec![open_order, order(&close, "all_traded", 1)], vec![entry, exit])).await.unwrap();
+        e.reconcile(&snapshot(
+            vec![open_order, order(&close, "all_traded", 1)],
+            vec![entry, exit],
+        ))
+        .await
+        .unwrap();
         if !crossed {
             assert!(e.p3_shadow_history_symbols().await.contains("SHFE.pb2611"));
             let reopen = candidates::parse_time("2026-10-16 13:30:01").unwrap();
@@ -941,14 +1023,32 @@ async fn p3_v4_soft_no_follow_follows_live_five_bucket_decision_and_uses_next_qu
         let comparison = e.comparison_summary().await;
         let exits = &comparison["p3_v4"]["single_exits"];
         assert_eq!(exits["s1_lock"]["unchanged"], 1);
-        assert_eq!(exits["soft_no_follow"]["paired"], usize::from(can_pair), "{gap}");
+        assert_eq!(
+            exits["soft_no_follow"]["paired"],
+            usize::from(can_pair),
+            "{gap}"
+        );
         let shadow = &exits["recent"][0]["soft_no_follow"];
         if !can_pair {
             assert_eq!(shadow["unavailable"], "quote_gap");
             assert!(shadow["fill"].is_null());
         } else {
-            assert_eq!(shadow["fill"]["reason"], if crossed { "soft_no_follow_stop" } else { "fixed_target" });
-            assert_eq!(shadow["fill"]["price"], if crossed { 986. } else { position.target_price - 1. });
+            assert_eq!(
+                shadow["fill"]["reason"],
+                if crossed {
+                    "soft_no_follow_stop"
+                } else {
+                    "fixed_target"
+                }
+            );
+            assert_eq!(
+                shadow["fill"]["price"],
+                if crossed {
+                    986.
+                } else {
+                    position.target_price - 1.
+                }
+            );
         }
         assert_eq!(counter.inserts().len(), 2);
     }
@@ -964,8 +1064,15 @@ async fn p3_strategy_revisions_recover_old_fills_and_persist_the_new_configurati
     let (id, open, entry) = opened(&counter, &e, false).await;
     let cfg = e.get_config().await;
     let mut cache = ExecutionSnapshotCache::default();
-    let old_snapshot = e.snapshot_fields(&mut cache, true).await.unwrap().to_value();
-    assert_eq!(old_snapshot["strategy_revisions"][0]["definition"]["code_version"], "3");
+    let old_snapshot = e
+        .snapshot_fields(&mut cache, true)
+        .await
+        .unwrap()
+        .to_value();
+    assert_eq!(
+        old_snapshot["strategy_revisions"][0]["definition"]["code_version"],
+        "3"
+    );
     assert!(old_snapshot["strategy_revisions"][0]["effective_at"].is_null());
     assert!(old_snapshot["strategy_revisions"][0]["first_condition_at"].is_i64());
 
@@ -973,20 +1080,36 @@ async fn p3_strategy_revisions_recover_old_fills_and_persist_the_new_configurati
         p3::definition_v4(parameters(ExitMode::FixedS1)),
         cfg.clone(),
         Some("  单手全平  ".into()),
-    ).await.unwrap();
+    )
+    .await
+    .unwrap();
     let current = e.definition().await;
     assert_ne!(historical.revision, current.revision);
     e.configure_strategy(current.clone(), cfg).await.unwrap();
     assert_eq!(e.definition().await.revision, current.revision);
-    assert_eq!(e.list_positions().await[0].origin.strategy_version, historical.revision);
+    assert_eq!(
+        e.list_positions().await[0].origin.strategy_version,
+        historical.revision
+    );
     age(&e).await;
     quote(&e, 979.).await;
     let exit = counter.inserts()[1].clone();
     assert_eq!(exit["volume"], 2);
-    ready(&e, vec![order(&open, "all_traded", 2), order(&exit, "all_traded", 2)],
-        vec![entry, trade(&exit, "old-revision-close", 2, 979.)]).await;
-    let snapshot = e.snapshot_fields(&mut cache, true).await.unwrap().to_value();
-    assert_eq!(snapshot["history"][0]["strategy_version"], historical.revision);
+    ready(
+        &e,
+        vec![order(&open, "all_traded", 2), order(&exit, "all_traded", 2)],
+        vec![entry, trade(&exit, "old-revision-close", 2, 979.)],
+    )
+    .await;
+    let snapshot = e
+        .snapshot_fields(&mut cache, true)
+        .await
+        .unwrap()
+        .to_value();
+    assert_eq!(
+        snapshot["history"][0]["strategy_version"],
+        historical.revision
+    );
     assert_eq!(snapshot["history"][0]["condition_order_id"], id);
     let versions = snapshot["strategy_revisions"].as_array().unwrap();
     assert_eq!(versions.len(), 2);
@@ -998,9 +1121,15 @@ async fn p3_strategy_revisions_recover_old_fills_and_persist_the_new_configurati
     assert!(versions[1]["effective_at"].is_i64());
     drop(e);
     let restored = counter.engine(ExecutionMode::FullAuto, 2);
-    let restored = restored.snapshot_fields(&mut ExecutionSnapshotCache::default(), true)
-        .await.unwrap().to_value();
-    assert_eq!(restored["strategy_revisions"], snapshot["strategy_revisions"]);
+    let restored = restored
+        .snapshot_fields(&mut ExecutionSnapshotCache::default(), true)
+        .await
+        .unwrap()
+        .to_value();
+    assert_eq!(
+        restored["strategy_revisions"],
+        snapshot["strategy_revisions"]
+    );
 }
 
 #[tokio::test]
@@ -1023,7 +1152,8 @@ async fn p3_single_stall_pairs_the_next_book_with_real_exit_without_submitting()
         params.max_lots = 1;
         params.min_net_rr = 0.1;
         e.configure_strategy(p3::definition(params), e.get_config().await)
-            .await.unwrap();
+            .await
+            .unwrap();
         e.state.lock().await.entry_funds = None;
         let snapshot = |orders, fills| {
             json!({"bridge_online":true,
@@ -1031,7 +1161,9 @@ async fn p3_single_stall_pairs_the_next_book_with_real_exit_without_submitting()
                 "account":{"available":50000.,"curr_margin":0.,"updated_at":at},
                 "orders":orders,"trades":fills,"broker_positions":[]})
         };
-        e.reconcile(&snapshot(Vec::<Value>::new(), Vec::<Value>::new())).await.unwrap();
+        e.reconcile(&snapshot(Vec::<Value>::new(), Vec::<Value>::new()))
+            .await
+            .unwrap();
         let sign = if short { -1. } else { 1. };
         let mut payload = signal("stall", short, 20., 12.);
         let warning = candidates::label(at - 900);
@@ -1047,17 +1179,29 @@ async fn p3_single_stall_pairs_the_next_book_with_real_exit_without_submitting()
         assert_eq!(open["volume"], 1);
         let entry = trade(&open, "stall-entry", 1, 1000.);
         let orders = vec![order(&open, "all_traded", 1)];
-        e.reconcile(&snapshot(orders.clone(), vec![entry.clone()])).await.unwrap();
+        e.reconcile(&snapshot(orders.clone(), vec![entry.clone()]))
+            .await
+            .unwrap();
         assert_eq!(e.comparison_summary().await["p3_stall"]["observed"], 1);
-        assert_eq!(e.p3_shadow_history_symbols().await, ["SHFE.pb2611".into()].into());
+        assert_eq!(
+            e.p3_shadow_history_symbols().await,
+            ["SHFE.pb2611".into()].into()
+        );
 
         // The first partial 15m bucket cannot count as one of the stalled bars.
         // The scheduled 10:15–10:30 recess does not consume a bar.
         let bars = [5, 10, 15, 35, 40, 45, 50, 55, 60].map(|minutes| {
             let peak = 1000. + sign * if minutes == 10 { 18. } else { 8. };
             let close = 1000. + sign * 4.;
-            Kline { datetime: candidates::label(at + minutes * 60), open: close,
-                high: peak.max(close), low: peak.min(close), close, volume: 1., hold: 1. }
+            Kline {
+                datetime: candidates::label(at + minutes * 60),
+                open: close,
+                high: peak.max(close),
+                low: peak.min(close),
+                close,
+                volume: 1.,
+                hold: 1.,
+            }
         });
         clock.advance(at + 55 * 60).unwrap();
         e.on_p3_shadow_history("SHFE.pb2611", &bars).await.unwrap();
@@ -1071,26 +1215,45 @@ async fn p3_single_stall_pairs_the_next_book_with_real_exit_without_submitting()
         assert!(triggered["recent"][0]["reference"].is_null());
 
         let book = |timestamp| ExecutionQuote {
-            instrument_id: "pb2611".into(), exchange_id: "SHFE".into(), underlying_symbol: "PB0".into(),
-            last: 1000. + sign * 4., bid: 999. + sign * 4., ask: 1001. + sign * 4.,
-            tick: 1., lower: 500., upper: 2000., timestamp,
+            instrument_id: "pb2611".into(),
+            exchange_id: "SHFE".into(),
+            underlying_symbol: "PB0".into(),
+            last: 1000. + sign * 4.,
+            bid: 999. + sign * 4.,
+            ask: 1001. + sign * 4.,
+            tick: 1.,
+            lower: 500.,
+            upper: 2000.,
+            timestamp,
         };
         clock.advance(at + 3603).unwrap();
-        e.on_quote_batch(vec![("PB0".into(), book(at + 3601))]).await.unwrap();
+        e.on_quote_batch(vec![("PB0".into(), book(at + 3601))])
+            .await
+            .unwrap();
         assert!(e.comparison_summary().await["p3_stall"]["recent"][0]["reference"].is_null());
-        e.on_quote_batch(vec![("PB0".into(), book(at + 3603))]).await.unwrap();
+        e.on_quote_batch(vec![("PB0".into(), book(at + 3603))])
+            .await
+            .unwrap();
         assert_eq!(counter.inserts().len(), 1);
         assert!(e.state.lock().await.closes.is_empty());
         let captured = e.comparison_summary().await["p3_stall"].clone();
-        assert_eq!(captured["recent"][0]["reference"]["one_tick_price"], 1000. + sign * 2.);
-        assert_eq!(captured["recent"][0]["reference"]["two_tick_price"], 1000. + sign);
+        assert_eq!(
+            captured["recent"][0]["reference"]["one_tick_price"],
+            1000. + sign * 2.
+        );
+        assert_eq!(
+            captured["recent"][0]["reference"]["two_tick_price"],
+            1000. + sign
+        );
         assert!(e.p3_shadow_history_symbols().await.is_empty());
 
         drop(e);
         let mut e = counter.engine(ExecutionMode::FullAuto, 2);
         e.registry = registry();
         e.clock = clock.clone();
-        e.reconcile(&snapshot(orders.clone(), vec![entry.clone()])).await.unwrap();
+        e.reconcile(&snapshot(orders.clone(), vec![entry.clone()]))
+            .await
+            .unwrap();
         assert_eq!(e.comparison_summary().await["p3_stall"], captured);
         assert!(e.list_positions().await.iter().any(|p| !p.is_closed));
         clock.advance(at + 3604).unwrap();
@@ -1100,14 +1263,21 @@ async fn p3_single_stall_pairs_the_next_book_with_real_exit_without_submitting()
         let close = counter.inserts()[1].clone();
         let mut result = trade(&close, "stall-original-exit", 1, real_price);
         result["trade_time"] = json!("11:00:04");
-        e.reconcile(&snapshot(vec![orders[0].clone(), order(&close, "all_traded", 1)], vec![entry, result]))
-            .await.unwrap();
+        e.reconcile(&snapshot(
+            vec![orders[0].clone(), order(&close, "all_traded", 1)],
+            vec![entry, result],
+        ))
+        .await
+        .unwrap();
         let report = e.comparison_summary().await["p3_stall"].clone();
         assert_eq!(report["paired"], 1);
         assert_eq!(report["recent"][0]["actual"]["reason"], exit_reason);
         assert_eq!(report["target_later"], usize::from(exit_r > 0.));
         assert!((report["delta_net_r"].as_f64().unwrap() - (0.1 - exit_r)).abs() < 1e-8);
-        assert_eq!(report["recent"][0]["reference"], captured["recent"][0]["reference"]);
+        assert_eq!(
+            report["recent"][0]["reference"],
+            captured["recent"][0]["reference"]
+        );
         drop(e);
         let restarted = counter.engine(ExecutionMode::FullAuto, 2);
         assert_eq!(restarted.comparison_summary().await["p3_stall"], report);

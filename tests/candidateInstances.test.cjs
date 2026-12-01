@@ -24,7 +24,7 @@ function setup({ p3V4 = false } = {}) {
       throw Error(name)
     } }
   const source = fs.readFileSync('src/components/TraderInstancesPanel.vue', 'utf8').match(/<script setup lang="ts">([\s\S]*?)<\/script>/)[1]
-  const compiled = ts.transpileModule(source + '\nexport { applyPreset, strategy, parameters, config, createPreset, contracts, create, kind, error, dialogError, formatErrorMessage, p3ExitMode, p3Budget, p3MaxLots, p3MinNetRr, lockP3V4Parameters, isP4, p4MinV3Clean, p4MaxTargetAtr, p4NoFollowStopR, p4S1LockRatio, p4TrailActivateR, p4TrailDistanceR };', { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } })
+  const compiled = ts.transpileModule(source + '\nexport { applyPreset, strategy, parameters, config, createPreset, contracts, create, kind, error, dialog, dialogError, formatErrorMessage, p3ExitMode, p3Budget, p3MaxLots, p3MinNetRr, lockP3V4Parameters, isP4, p4MinV3Clean, p4MaxTargetAtr, p4NoFollowStopR, p4S1LockRatio, p4TrailActivateR, p4TrailDistanceR, openDelete, deleteInstance, deleteConfirmation };', { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } })
   vm.runInNewContext(compiled.outputText, context)
   return { ui: context.exports, trader, preset, p3Preset, calls }
 }
@@ -137,6 +137,32 @@ test('creation failure scopes error to dialogError and provides friendly 422 exp
   const formatted422 = ui.formatErrorMessage('服务端返回错误状态码: 422 Unprocessable Entity')
   assert.match(formatted422, /422 Unprocessable Entity/)
   assert.match(formatted422, /BrokerID/)
+})
+
+test('deletion requires a paused instance and exact name, then returns to default', async () => {
+  const { ui, trader, calls } = setup()
+  trader.instanceCatalog.default_instance_id = 'default'
+  trader.instanceCatalog.instances = [{
+    instance: { id: 'b5', name: '六品种', account_id: 'account-b5' },
+    account: { id: 'account-b5', name: '六品种', kind: 'ctp' },
+    paused: false,
+  }]
+  trader.selectedInstanceId = 'b5'
+  ui.openDelete()
+  assert.equal(ui.dialog.value, null)
+  trader.instanceCatalog.instances[0].paused = true
+  ui.openDelete()
+  assert.equal(ui.dialog.value, 'delete')
+  ui.deleteConfirmation.value = '错误名称'
+  await ui.deleteInstance()
+  assert.equal(calls.length, 0)
+  ui.deleteConfirmation.value = '六品种'
+  await ui.deleteInstance()
+  assert.equal(calls[0][0], 'action')
+  assert.equal(calls[0][1], 'b5')
+  assert.equal(calls[0][2].action, 'delete')
+  assert.equal(trader.selectedInstanceId, 'default')
+  assert.equal(ui.dialog.value, null)
 })
 
 test('P4 V1 creation and parameter controls preserve paired V3-Clean and S1-lock defaults', async () => {

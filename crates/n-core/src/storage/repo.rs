@@ -356,8 +356,13 @@ pub async fn klines(
 }
 
 pub async fn profiled_chart_klines(
-    db: &impl ConnectionTrait, symbol: &str, timeframe: &str, limit: Option<usize>,
-    end_ts: Option<&str>, raw_only: bool, trace_id: &str,
+    db: &impl ConnectionTrait,
+    symbol: &str,
+    timeframe: &str,
+    limit: Option<usize>,
+    end_ts: Option<&str>,
+    raw_only: bool,
+    trace_id: &str,
 ) -> Result<Vec<klines::Model>> {
     use sea_orm::{FromQueryResult, QueryTrait};
     let mut select = klines::Entity::find()
@@ -376,13 +381,20 @@ pub async fn profiled_chart_klines(
     let started = std::time::Instant::now();
     let queried = db.query_all(select.build(DbBackend::Sqlite)).await?;
     let decode = std::time::Instant::now();
-    let mut rows = queried.iter().map(|row| klines::Model::from_query_result(row, ""))
+    let mut rows = queried
+        .iter()
+        .map(|row| klines::Model::from_query_result(row, ""))
         .collect::<std::result::Result<Vec<_>, _>>()?;
     if limit.is_some() {
         rows.reverse();
     }
-    tracing::info!(trace_id, rows=rows.len(), sqlite_fetch_ms=decode.duration_since(started).as_millis(),
-        model_decode_ms=decode.elapsed().as_millis(), "K线 SQL 取行及模型解码完成");
+    tracing::info!(
+        trace_id,
+        rows = rows.len(),
+        sqlite_fetch_ms = decode.duration_since(started).as_millis(),
+        model_decode_ms = decode.elapsed().as_millis(),
+        "K线 SQL 取行及模型解码完成"
+    );
     Ok(rows)
 }
 
@@ -460,16 +472,21 @@ pub async fn raw_klines_window(
 }
 
 pub async fn series_window(
-    db: &impl ConnectionTrait, symbol: &str, timeframe: &str, start: &str, end: &str,
+    db: &impl ConnectionTrait,
+    symbol: &str,
+    timeframe: &str,
+    start: &str,
+    end: &str,
 ) -> Result<Vec<klines::Model>> {
     klines::Entity::find()
         .filter(klines::Column::Symbol.eq(symbol))
         .filter(klines::Column::Timeframe.eq(timeframe))
         .filter(klines::Column::Ts.between(start, end))
         .order_by_asc(klines::Column::Ts)
-        .all(db).await.context("读取周期变更区间失败")
+        .all(db)
+        .await
+        .context("读取周期变更区间失败")
 }
-
 
 /// 只查询正式 5m 历史的截止时间，避免图表为了一个时间戳加载整个品种历史。
 pub async fn latest_raw_ts(db: &impl ConnectionTrait, symbol: &str) -> Result<Option<String>> {

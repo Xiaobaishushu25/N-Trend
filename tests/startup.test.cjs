@@ -63,7 +63,7 @@ test('all live listeners register even if notification history never responds; l
     getNotificationHistory: () => history.promise,
   }
   const services = { api }
-  for (const name of ['onDataUpdated', 'onScanCompleted', 'onEntryTrigger', 'onManualLevelAlert',
+  for (const name of ['onDataUpdated', 'onScanCompleted', 'onScanSymbolCompleted', 'onEntryTrigger', 'onManualLevelAlert',
     'onConnectionStatusChanged', 'onServerStatus', 'onServerDelay']) services[name] = register(name)
   const { useAppStore } = loadStore('src/stores/app.ts', {
     '../services/api': services,
@@ -72,6 +72,10 @@ test('all live listeners register even if notification history never responds; l
     './settings': { useSettingsStore: () => settings },
     './symbols': { useSymbolsStore: () => ({ load: async () => {} }) },
     './groups': { useGroupsStore: () => ({ load: async () => {} }) },
+    './scans': { useScansStore: () => ({
+      syncActiveSignals: async () => {},
+      ingestSymbolDelta: () => {},
+    }) },
     './actions': { useActionsStore: () => ({ reloadTick: 0 }) },
     '../utils/notify': { isMainWindow: () => true, notify: {} },
     '../utils/manualLevel': { isManualLevelEventAllowed: () => false },

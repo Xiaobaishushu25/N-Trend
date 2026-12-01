@@ -78,8 +78,13 @@ async fn cancelled_order_in_archive_accepts_a_late_fill_after_restart() {
     let marker = counter.directory.join("trader_execution.json");
     let connection = rusqlite::Connection::open(marker.with_extension("sqlite3")).unwrap();
     let archived = || {
-        connection.query_row("SELECT settled FROM execution_orders WHERE reference=?1",
-            [reference], |row| row.get::<_, bool>(0)).unwrap()
+        connection
+            .query_row(
+                "SELECT settled FROM execution_orders WHERE reference=?1",
+                [reference],
+                |row| row.get::<_, bool>(0),
+            )
+            .unwrap()
     };
     assert!(archived());
     drop(engine);
@@ -109,11 +114,20 @@ async fn ordinary_timeout_keeps_n_pattern_fill_with_earlier_broker_second() {
             candidates::parse_time("2026-10-16 10:00:00").unwrap();
     }
     engine.drive().await.unwrap();
-    assert_eq!(counter.requests.lock().unwrap().last().unwrap().0, "/order/cancel");
-    assert!(matches!(engine.state.lock().await.entry_stops.get(&id), Some(EntryStop::Timeout(_))));
+    assert_eq!(
+        counter.requests.lock().unwrap().last().unwrap().0,
+        "/order/cancel"
+    );
+    assert!(matches!(
+        engine.state.lock().await.entry_stops.get(&id),
+        Some(EntryStop::Timeout(_))
+    ));
     let broker_order = order(&open, "all_traded", 1);
     ready(&engine, vec![broker_order.clone()], vec![]).await;
-    assert!(matches!(engine.state.lock().await.entry_stops.get(&id), Some(EntryStop::Timeout(_))));
+    assert!(matches!(
+        engine.state.lock().await.entry_stops.get(&id),
+        Some(EntryStop::Timeout(_))
+    ));
     drop(engine);
 
     let engine = counter.engine(ExecutionMode::FullAuto, 1);
@@ -124,7 +138,9 @@ async fn ordinary_timeout_keeps_n_pattern_fill_with_earlier_broker_second() {
         let state = engine.state.lock().await;
         assert_eq!(state.positions[&id].volume, 1);
         assert!(!state.closes.contains_key(&id));
-        assert!(matches!(state.entry_stops.get(&id), Some(EntryStop::Abort { reason }) if reason == "timeout_settled"));
+        assert!(
+            matches!(state.entry_stops.get(&id), Some(EntryStop::Abort { reason }) if reason == "timeout_settled")
+        );
     }
     quote(&engine, 1001.0).await;
     assert_eq!(counter.inserts().len(), 1);
@@ -136,10 +152,16 @@ async fn legacy_entry_stops_migrate_without_weakening_explicit_aborts() {
     let engine = counter.engine(ExecutionMode::MonitorOnly, 1);
     {
         let mut state = engine.state.lock().await;
-        state.aborted_entries.extend(["timed-out".into(), "risk-aborted".into()]);
-        state.entry_timeouts.insert("timed-out".into(), EntryTimeout {
-            order_ref: "entry-order".into(), deadline: 123,
-        });
+        state
+            .aborted_entries
+            .extend(["timed-out".into(), "risk-aborted".into()]);
+        state.entry_timeouts.insert(
+            "timed-out".into(),
+            EntryTimeout {
+                order_ref: "entry-order".into(),
+                deadline: 123,
+            },
+        );
         engine.save(&mut state).unwrap();
     }
     drop(engine);
@@ -154,9 +176,22 @@ async fn legacy_entry_stops_migrate_without_weakening_explicit_aborts() {
     assert!(state.aborted_entries.contains("risk-aborted"));
     assert!(state.entry_timeouts.is_empty());
     drop(state);
-    let db = rusqlite::Connection::open(counter.directory.join("trader_execution.sqlite3")).unwrap();
-    let legacy_timeouts: i64 = db.query_row("SELECT count(*) FROM execution_fields WHERE field='entry_timeouts'", [], |r| r.get(0)).unwrap();
-    let rollback_stops: i64 = db.query_row("SELECT count(*) FROM execution_fields WHERE field='aborted_entries'", [], |r| r.get(0)).unwrap();
+    let db =
+        rusqlite::Connection::open(counter.directory.join("trader_execution.sqlite3")).unwrap();
+    let legacy_timeouts: i64 = db
+        .query_row(
+            "SELECT count(*) FROM execution_fields WHERE field='entry_timeouts'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let rollback_stops: i64 = db
+        .query_row(
+            "SELECT count(*) FROM execution_fields WHERE field='aborted_entries'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
     assert_eq!(legacy_timeouts, 0);
     assert_eq!(rollback_stops, 2);
 }
@@ -165,16 +200,28 @@ async fn legacy_entry_stops_migrate_without_weakening_explicit_aborts() {
 async fn legacy_json_import_preserves_timeout_and_abort_reasons() {
     let counter = Counter::new();
     let mut legacy = ExecutionState::default();
-    legacy.aborted_entries.extend(["timed-out".into(), "risk-aborted".into()]);
-    legacy.entry_timeouts.insert("timed-out".into(), EntryTimeout {
-        order_ref: "entry-order".into(), deadline: 123,
-    });
-    std::fs::write(counter.directory.join("trader_execution.json"),
-        serde_json::to_vec(&legacy).unwrap()).unwrap();
+    legacy
+        .aborted_entries
+        .extend(["timed-out".into(), "risk-aborted".into()]);
+    legacy.entry_timeouts.insert(
+        "timed-out".into(),
+        EntryTimeout {
+            order_ref: "entry-order".into(),
+            deadline: 123,
+        },
+    );
+    std::fs::write(
+        counter.directory.join("trader_execution.json"),
+        serde_json::to_vec(&legacy).unwrap(),
+    )
+    .unwrap();
 
     let engine = counter.engine(ExecutionMode::MonitorOnly, 1);
     let state = engine.state.lock().await;
-    assert!(matches!(state.entry_stops.get("timed-out"), Some(EntryStop::Timeout(_))));
+    assert!(matches!(
+        state.entry_stops.get("timed-out"),
+        Some(EntryStop::Timeout(_))
+    ));
     assert!(matches!(state.entry_stops.get("risk-aborted"),
         Some(EntryStop::Abort { reason }) if reason == "legacy_abort"));
     assert!(state.entry_timeouts.is_empty());
@@ -374,7 +421,8 @@ async fn retracement_shadow_links_real_fills_and_keeps_partial_exit_in_one_row()
     let engine = counter.engine(ExecutionMode::FullAuto, 2);
     ready(&engine, vec![], vec![]).await;
     let warning = "2026-10-16 10:00:00";
-    let key = "PB0|up|2026-10-16 09:15:00|2026-10-16 09:30:00|2026-10-16 09:45:00|2026-10-16 10:00:00";
+    let key =
+        "PB0|up|2026-10-16 09:15:00|2026-10-16 09:30:00|2026-10-16 09:45:00|2026-10-16 10:00:00";
     let keys = [key].into_iter().collect();
     let id = engine
         .register_condition_with_evidence(
@@ -396,7 +444,10 @@ async fn retracement_shadow_links_real_fills_and_keeps_partial_exit_in_one_row()
         .await
         .unwrap();
     let exclusions = HashSet::new();
-    assert!(engine.retracement_shadow_executions(&keys, &exclusions).await.is_empty());
+    assert!(engine
+        .retracement_shadow_executions(&keys, &exclusions)
+        .await
+        .is_empty());
     quote(&engine, 1010.0).await;
     let open = counter.inserts()[0].clone();
     let opened = trade(&open, "open-shadow", 2, 1010.0);
@@ -410,16 +461,22 @@ async fn retracement_shadow_links_real_fills_and_keeps_partial_exit_in_one_row()
     let fills = vec![opened, closed];
     ready(&engine, orders.clone(), fills.clone()).await;
     ready(&engine, orders, fills).await;
-    let rows = engine.retracement_shadow_executions(&keys, &exclusions).await;
+    let rows = engine
+        .retracement_shadow_executions(&keys, &exclusions)
+        .await;
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].condition_id, id);
     assert_eq!((rows[0].closed_lots, rows[0].remaining_lots), (1, 1));
     assert!(rows[0].gross_yuan > 0.);
     assert_eq!(rows[0].commission_cents, None);
-    assert!(engine.retracement_shadow_executions(
-        &keys, &[id.as_str()].into_iter().collect()).await.is_empty());
-    assert!(engine.retracement_shadow_executions(
-        &["123"].into_iter().collect(), &exclusions).await.is_empty());
+    assert!(engine
+        .retracement_shadow_executions(&keys, &[id.as_str()].into_iter().collect())
+        .await
+        .is_empty());
+    assert!(engine
+        .retracement_shadow_executions(&["123"].into_iter().collect(), &exclusions)
+        .await
+        .is_empty());
 }
 
 #[tokio::test]
@@ -1315,7 +1372,9 @@ async fn queued_expired_stop_is_persisted_and_waits_for_the_rebounded_book() {
     let counter = Counter::new();
     let now = chrono::Utc::now().timestamp();
     let clock = Arc::new(ReplayClock::new(now));
-    let engine = counter.engine(ExecutionMode::FullAuto, 2).with_clock(clock.clone());
+    let engine = counter
+        .engine(ExecutionMode::FullAuto, 2)
+        .with_clock(clock.clone());
     ready(&engine, vec![], vec![]).await;
     let id = register(&engine, 1000.0, 990.0).await;
     quote(&engine, 1000.0).await;
@@ -1330,7 +1389,12 @@ async fn queued_expired_stop_is_persisted_and_waits_for_the_rebounded_book() {
         }
         inserts[0].clone()
     };
-    ready(&engine, vec![order(&open, "all_traded", 2)], vec![trade(&open, "open", 2, 1000.0)]).await;
+    ready(
+        &engine,
+        vec![order(&open, "all_traded", 2)],
+        vec![trade(&open, "open", 2, 1000.0)],
+    )
+    .await;
     let mut book = {
         let mut state = engine.state.lock().await;
         state.positions.get_mut(&id).unwrap().open_ts = super::super::candidates::label(now - 3);
@@ -1342,13 +1406,20 @@ async fn queued_expired_stop_is_persisted_and_waits_for_the_rebounded_book() {
     book.ask = 990.0;
     let (tx, mut rx) = tokio::sync::mpsc::channel(64);
     tx.try_send(ReceivedExecutionQuote {
-        symbol: "PB2611".into(), quote: book.clone(), received_at: now + 1,
-    }).unwrap();
+        symbol: "PB2611".into(),
+        quote: book.clone(),
+        received_at: now + 1,
+    })
+    .unwrap();
     assert_eq!(tx.capacity(), 63);
 
     clock.advance(now + 20).unwrap();
-    engine.on_received_quote_batch(vec![rx.recv().await.unwrap()]).await.unwrap();
-    let persisted = export_execution_state(&counter.directory.join("trader_execution.json")).unwrap();
+    engine
+        .on_received_quote_batch(vec![rx.recv().await.unwrap()])
+        .await
+        .unwrap();
+    let persisted =
+        export_execution_state(&counter.directory.join("trader_execution.json")).unwrap();
     assert_eq!(persisted["closes"][&id]["reason"], "stop");
     assert_eq!(counter.inserts().len(), 1);
     assert_eq!(engine.state.lock().await.quotes["PB2611"].last, 1000.0);
@@ -1357,9 +1428,14 @@ async fn queued_expired_stop_is_persisted_and_waits_for_the_rebounded_book() {
     book.last = 1001.0;
     book.bid = 1000.0;
     book.ask = 1002.0;
-    engine.on_received_quote_batch(vec![ReceivedExecutionQuote {
-        symbol: "PB2611".into(), quote: book, received_at: now + 20,
-    }]).await.unwrap();
+    engine
+        .on_received_quote_batch(vec![ReceivedExecutionQuote {
+            symbol: "PB2611".into(),
+            quote: book,
+            received_at: now + 20,
+        }])
+        .await
+        .unwrap();
     let orders = counter.inserts();
     assert_eq!(orders.len(), 2);
     assert_eq!(orders[1]["offset"], "auto");
@@ -1371,7 +1447,9 @@ async fn late_protection_requires_a_valid_receipt_and_prior_position_exposure() 
     let counter = Counter::new();
     let now = chrono::Utc::now().timestamp();
     let clock = Arc::new(ReplayClock::new(now));
-    let engine = counter.engine(ExecutionMode::FullAuto, 2).with_clock(clock.clone());
+    let engine = counter
+        .engine(ExecutionMode::FullAuto, 2)
+        .with_clock(clock.clone());
     ready(&engine, vec![], vec![]).await;
     let id = register(&engine, 1000.0, 990.0).await;
     quote(&engine, 1000.0).await;
@@ -1386,7 +1464,12 @@ async fn late_protection_requires_a_valid_receipt_and_prior_position_exposure() 
         }
         inserts[0].clone()
     };
-    ready(&engine, vec![order(&open, "all_traded", 2)], vec![trade(&open, "open", 2, 1000.0)]).await;
+    ready(
+        &engine,
+        vec![order(&open, "all_traded", 2)],
+        vec![trade(&open, "open", 2, 1000.0)],
+    )
+    .await;
     let mut book = {
         let mut state = engine.state.lock().await;
         state.positions.get_mut(&id).unwrap().open_ts = super::super::candidates::label(now + 2);
@@ -1396,13 +1479,20 @@ async fn late_protection_requires_a_valid_receipt_and_prior_position_exposure() 
     book.timestamp = now + 1;
     clock.advance(now + 25).unwrap();
     let before_fill = ReceivedExecutionQuote {
-        symbol: "PB2611".into(), quote: book.clone(), received_at: now + 1,
+        symbol: "PB2611".into(),
+        quote: book.clone(),
+        received_at: now + 1,
     };
     book.timestamp = now + 3;
     let stale_on_arrival = ReceivedExecutionQuote {
-        symbol: "PB2611".into(), quote: book, received_at: now + 24,
+        symbol: "PB2611".into(),
+        quote: book,
+        received_at: now + 24,
     };
-    engine.on_received_quote_batch(vec![before_fill, stale_on_arrival]).await.unwrap();
+    engine
+        .on_received_quote_batch(vec![before_fill, stale_on_arrival])
+        .await
+        .unwrap();
     assert!(!engine.state.lock().await.closes.contains_key(&id));
     assert_eq!(counter.inserts().len(), 1);
 }
@@ -1463,7 +1553,8 @@ async fn batched_observation_persists_a_stop_immediately_before_the_batch_finish
         .unwrap();
     let persisted: ExecutionState = serde_json::from_value(
         export_execution_state(&counter.directory.join("trader_execution.json")).unwrap(),
-    ).unwrap();
+    )
+    .unwrap();
     assert_eq!(persisted.closes[&id].reason, "stop");
     assert!(persisted.entry_stopped(&id));
     assert_eq!(counter.inserts().len(), 1);
@@ -1517,14 +1608,27 @@ async fn repeated_stop_and_unchanged_quotes_do_not_rewrite_large_state() {
          CREATE TRIGGER keep_archived_inserts BEFORE INSERT ON execution_orders
          WHEN new.reference LIKE 'historical-%'
          BEGIN SELECT RAISE(ABORT, 'archive written'); END;",
-    ).unwrap();
+    )
+    .unwrap();
     {
         let mut state = engine.state.lock().await;
-        state.orders.get_mut(open["order_ref"].as_str().unwrap()).unwrap().note = "updated".into();
-        state.last_bars.insert("PB0".into(), "2026-10-20 10:00:00".into());
+        state
+            .orders
+            .get_mut(open["order_ref"].as_str().unwrap())
+            .unwrap()
+            .note = "updated".into();
+        state
+            .last_bars
+            .insert("PB0".into(), "2026-10-20 10:00:00".into());
         engine.save(&mut state).unwrap();
     }
-    engine.store.lock().unwrap().as_ref().unwrap().set_read_only();
+    engine
+        .store
+        .lock()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .set_read_only();
     engine
         .on_quote_batch(vec![("PB2611".into(), q); 40])
         .await
@@ -1664,20 +1768,29 @@ async fn flatten_progress_explains_quantity_reserved_by_unconfirmed_cancel() {
     let opened = trade(&open, "open", 2, 1010.0);
     let filled_entry = order(&open, "all_traded", 2);
     ready(&engine, vec![filled_entry.clone()], vec![opened.clone()]).await;
-    engine.state.lock().await.broker_positions.push(TraderPosition {
-        instrument_id: "pb2611".into(),
-        direction: "buy".into(),
-        position: 2,
-        yd_position: 0,
-        today_position: 2,
-        open_cost: 1010.0,
-        position_profit: 0.0,
-        margin: 1000.0,
-    });
+    engine
+        .state
+        .lock()
+        .await
+        .broker_positions
+        .push(TraderPosition {
+            instrument_id: "pb2611".into(),
+            direction: "buy".into(),
+            position: 2,
+            yd_position: 0,
+            today_position: 2,
+            open_cost: 1010.0,
+            position_profit: 0.0,
+            margin: 1000.0,
+        });
 
     assert_eq!(engine.flatten_positions().await.unwrap(), vec![id.clone()]);
     let mut cache = ExecutionSnapshotCache::default();
-    let snapshot = engine.snapshot_fields(&mut cache, true).await.unwrap().to_value();
+    let snapshot = engine
+        .snapshot_fields(&mut cache, true)
+        .await
+        .unwrap()
+        .to_value();
     assert_eq!(snapshot["close_progress"][0]["status"], "waiting_submit");
     engine.drive().await.unwrap();
     let close = counter.inserts()[1].clone();
@@ -1688,7 +1801,11 @@ async fn flatten_progress_explains_quantity_reserved_by_unconfirmed_cancel() {
         vec![opened.clone()],
     )
     .await;
-    let snapshot = engine.snapshot_fields(&mut cache, true).await.unwrap().to_value();
+    let snapshot = engine
+        .snapshot_fields(&mut cache, true)
+        .await
+        .unwrap()
+        .to_value();
     assert_eq!(snapshot["close_progress"][0]["status"], "working");
     {
         let mut state = engine.state.lock().await;
@@ -1700,12 +1817,19 @@ async fn flatten_progress_explains_quantity_reserved_by_unconfirmed_cancel() {
     }
     engine.drive().await.unwrap();
     assert_eq!(counter.inserts().len(), 2);
-    let snapshot = engine.snapshot_fields(&mut cache, true).await.unwrap().to_value();
-    assert_eq!(snapshot["close_progress"], json!([{
-        "position_id": id, "instrument_id": "pb2611", "direction": "up",
-        "remaining": 2, "reserved": 2, "unreserved": 0,
-        "status": "cancel_unconfirmed", "order_ref": reference, "detail": "撤单未确认"
-    }]));
+    let snapshot = engine
+        .snapshot_fields(&mut cache, true)
+        .await
+        .unwrap()
+        .to_value();
+    assert_eq!(
+        snapshot["close_progress"],
+        json!([{
+            "position_id": id, "instrument_id": "pb2611", "direction": "up",
+            "remaining": 2, "reserved": 2, "unreserved": 0,
+            "status": "cancel_unconfirmed", "order_ref": reference, "detail": "撤单未确认"
+        }])
+    );
 
     ready(
         &engine,
@@ -1713,7 +1837,11 @@ async fn flatten_progress_explains_quantity_reserved_by_unconfirmed_cancel() {
         vec![opened, trade(&close, "close", 2, 1009.0)],
     )
     .await;
-    let snapshot = engine.snapshot_fields(&mut cache, true).await.unwrap().to_value();
+    let snapshot = engine
+        .snapshot_fields(&mut cache, true)
+        .await
+        .unwrap()
+        .to_value();
     assert_eq!(snapshot["close_progress"], json!([]));
     assert_eq!(snapshot["managed_positions"][0]["is_closed"], true);
 }
@@ -1726,7 +1854,12 @@ async fn snapshot_reuses_history_and_refreshes_only_changed_fields() {
     let mut cache = ExecutionSnapshotCache::default();
     let first = engine.snapshot_fields(&mut cache, true).await.unwrap();
     let second = engine.snapshot_fields(&mut cache, true).await.unwrap();
-    for key in ["history", "statistics", "managed_positions", "strategy_revisions"] {
+    for key in [
+        "history",
+        "statistics",
+        "managed_positions",
+        "strategy_revisions",
+    ] {
         assert!(
             std::ptr::eq(first.get(key).unwrap(), second.get(key).unwrap()),
             "{key}"
@@ -3132,7 +3265,13 @@ async fn persistence_failure_protects_memory_and_blocks_new_orders_while_preserv
     assert!(state_file.exists());
 
     let initial_disk_content = export_execution_state(&state_file).unwrap();
-    engine.store.lock().unwrap().as_ref().unwrap().set_read_only();
+    engine
+        .store
+        .lock()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .set_read_only();
 
     // Attempt to register a new plan that attempts to persist state
 

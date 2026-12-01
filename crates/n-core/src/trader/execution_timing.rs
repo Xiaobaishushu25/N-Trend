@@ -6,6 +6,7 @@ use std::{cell::RefCell, future::Future, time::Duration};
 pub struct ExecutionTimings {
     pub drive_lock_wait: Duration,
     pub state_lock_wait: Duration,
+    pub state_lock_hold: Duration,
     pub observe_quotes: Duration,
     pub strategy_handler: Duration,
     pub flush_quotes: Duration,
@@ -15,6 +16,20 @@ pub struct ExecutionTimings {
     pub save_total: Duration,
     pub sqlite_write: Duration,
     pub sqlite_commit: Duration,
+}
+
+pub(super) struct StateLockHold(std::time::Instant);
+
+impl StateLockHold {
+    pub(super) fn start() -> Self {
+        Self(std::time::Instant::now())
+    }
+}
+
+impl Drop for StateLockHold {
+    fn drop(&mut self) {
+        record(|timings| timings.state_lock_hold += self.0.elapsed());
+    }
 }
 
 tokio::task_local! {

@@ -55,12 +55,9 @@ impl<T, V> AnalysisHistory<T, V> {
         slots.entry(key).or_default().clone()
     }
 
-    pub(super) async fn lock(
-        &self, key: (String, String),
-    ) -> OwnedMutexGuard<HistoryState<T, V>> {
+    pub(super) async fn lock(&self, key: (String, String)) -> OwnedMutexGuard<HistoryState<T, V>> {
         self.slot(key).await.lock_owned().await
     }
-
 }
 
 struct Snapshot<T> {

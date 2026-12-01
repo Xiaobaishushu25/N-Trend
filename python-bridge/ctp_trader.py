@@ -80,8 +80,11 @@ def parse_ctp_timestamp(action_day: str, trading_day: str, update_time: str, upd
     """
     now = datetime.datetime.now(BEIJING_TZ)
     day_str = action_day.strip() if action_day else ""
-    if not day_str or len(day_str) != 8 or not day_str.isdigit():
+    has_action_day = len(day_str) == 8 and day_str.isdigit()
+    if not has_action_day:
         day_str = now.strftime("%Y%m%d")
+    trading_day_str = trading_day.strip() if trading_day else ""
+    has_trading_day = len(trading_day_str) == 8 and trading_day_str.isdigit()
 
     time_str = update_time.strip() if update_time else "00:00:00"
     parts = time_str.split(":")
@@ -108,6 +111,31 @@ def parse_ctp_timestamp(action_day: str, trading_day: str, update_time: str, upd
             microsecond=msec * 1000,
             tzinfo=BEIJING_TZ,
         )
+        # DCE/CZCE night ticks can copy TradingDay (the next business day) into
+        # ActionDay. Only repair that known ambiguous shape. A distinct valid
+        # ActionDay is authoritative, including delayed/replayed ticks.
+        copied_trading_day = (
+            has_action_day and has_trading_day and day_str == trading_day_str
+        )
+        clock_distance = abs(dt.timestamp() - now.timestamp())
+        if copied_trading_day and 3600 < clock_distance <= 4 * 86400:
+            base_date = now.date()
+            candidates = []
+            for offset in (-1, 0, 1):
+                d = base_date + datetime.timedelta(days=offset)
+                candidates.append(
+                    datetime.datetime(
+                        year=d.year,
+                        month=d.month,
+                        day=d.day,
+                        hour=hour,
+                        minute=minute,
+                        second=second,
+                        microsecond=msec * 1000,
+                        tzinfo=BEIJING_TZ,
+                    )
+                )
+            dt = min(candidates, key=lambda c: abs(c.timestamp() - now.timestamp()))
         return dt.timestamp(), dt.isoformat()
     except Exception:
         return now.timestamp(), now.isoformat()
@@ -1091,6 +1119,20 @@ class CtpMdManager(mdapi.CThostFtdcMdSpi if mdapi else object):
         inst = getattr(pSpecificInstrument, "InstrumentID", "") if pSpecificInstrument else ""
         logger.info(f"[行情退订] 退订合约 {inst} 成功")
 
+    def _meta_for(self, inst_id: str) -> Dict[str, Any]:
+        meta = self.instruments_meta.get(inst_id)
+        if meta:
+            return meta
+        lower = inst_id.lower()
+        upper = inst_id.upper()
+        meta = self.instruments_meta.get(lower) or self.instruments_meta.get(upper)
+        if meta:
+            return meta
+        for k, v in list(self.instruments_meta.items()):
+            if k.lower() == lower:
+                return v
+        return {}
+
     def OnRtnDepthMarketData(self, pDepthMarketData):
         if not pDepthMarketData:
             return
@@ -1130,7 +1172,7 @@ class CtpMdManager(mdapi.CThostFtdcMdSpi if mdapi else object):
 
         ts, dt_str = parse_ctp_timestamp(action_day, trading_day, update_time, update_millisec)
 
-        meta = self.instruments_meta.get(inst_id, {})
+        meta = self._meta_for(inst_id)
         exchange_id = meta.get("exchange_id") or str(getattr(pDepthMarketData, "ExchangeID", "") or guess_exchange_id(inst_id)).strip()
         price_tick = float(meta.get("price_tick", 0.0) or 0.0)
 
@@ -1175,7 +1217,7 @@ class CtpMdManager(mdapi.CThostFtdcMdSpi if mdapi else object):
         with self.lock:
             for s in symbols_to_sub:
                 self.subscribed_symbols.add(s)
-                if s not in self.instruments_meta and g_trader_mgr:
+                if not self._meta_for(s) and g_trader_mgr:
                     g_trader_mgr.request_instrument_query(s)
             if self.is_logged_in and self.api:
                 encoded = [s.encode("utf-8") for s in symbols_to_sub]
@@ -1242,6 +1284,14 @@ g_trader_mgr: Optional[CtpTraderManager] = None
 g_md_mgr: Optional[CtpMdManager] = None
 
 class CtpHttpHandler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, fmt, *args):
+        # Health probes run every few seconds and previously dominated the CTP
+        # sidecar log. Failures are logged by the handler itself.
+        path = urllib.parse.urlparse(getattr(self, "path", "")).path
+        if path in ("/health", "/market/health"):
+            return
+        logger.info("HTTP %s - %s", path or "-", fmt % args)
+
     def _send_json(self, status_code: int, data: Any):
         body = json.dumps(data, ensure_ascii=False).encode("utf-8")
         self.send_response(status_code)
@@ -1347,6 +1397,7 @@ class CtpHttpHandler(http.server.BaseHTTPRequestHandler):
         global g_md_mgr
         params = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
         stream_id = params.get("stream_id", [""])[0]
+        tail = params.get("tail", ["0"])[0] in ("1", "true", "True")
         after_id = int(params.get("after_id", [0])[0]) if params.get("after_id") else 0
 
         self.send_response(200)
@@ -1368,7 +1419,9 @@ class CtpHttpHandler(http.server.BaseHTTPRequestHandler):
                     })
                     self.wfile.write(("data: " + gap_evt + "\n\n").encode("utf-8"))
                     self.wfile.flush()
-                    last_seq = 0
+                    return
+                if tail:
+                    last_seq = g_md_mgr.seq_id
                 elif last_seq > 0 and len(g_md_mgr.ring_buffer) > 0:
                     oldest_seq = g_md_mgr.ring_buffer[0]["seq_id"]
                     if last_seq < oldest_seq - 1:
@@ -1380,6 +1433,7 @@ class CtpHttpHandler(http.server.BaseHTTPRequestHandler):
                         })
                         self.wfile.write(("data: " + gap_evt + "\n\n").encode("utf-8"))
                         self.wfile.flush()
+                        return
 
             while not g_md_mgr._stop_requested:
                 events_to_send = []

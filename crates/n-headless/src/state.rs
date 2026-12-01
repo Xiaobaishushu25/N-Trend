@@ -46,6 +46,16 @@ impl ServerContext {
         data_dir: PathBuf,
         secrets: ServerSecrets,
     ) -> Arc<Self> {
+        Self::new_with_review(db.clone(), db, services, data_dir, secrets)
+    }
+
+    pub fn new_with_review(
+        db: DatabaseConnection,
+        review_db: DatabaseConnection,
+        services: Arc<Services>,
+        data_dir: PathBuf,
+        secrets: ServerSecrets,
+    ) -> Arc<Self> {
         let realtime_hub = Arc::new(RealtimeHub::new());
         let trader_client = n_core::trader::CtpTraderClient::for_port(8766);
         let instance_dir =
@@ -91,7 +101,7 @@ impl ServerContext {
         }
         let execution_engine = Arc::new(engine);
         Arc::new(Self {
-            review: Arc::new(n_core::review::ReviewEngine::new(db.clone())),
+            review: Arc::new(n_core::review::ReviewEngine::new(review_db)),
             db,
             device_activity: Default::default(),
             services,

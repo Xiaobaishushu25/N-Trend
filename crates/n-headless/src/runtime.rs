@@ -53,7 +53,11 @@ async fn handle_quote_gap(quote_ctx: &ServerContext, reason: &str, since: Option
                 tracing::error!("实例 {} 行情缺口保存失败: {e}", r.definition.id);
             }
         }
-    } else if let Err(e) = quote_ctx.execution_engine.quote_gap_since(reason, since).await {
+    } else if let Err(e) = quote_ctx
+        .execution_engine
+        .quote_gap_since(reason, since)
+        .await
+    {
         tracing::error!("行情缺口保存失败: {e}");
     }
 }
@@ -79,7 +83,10 @@ async fn handle_market_unavailable(quote_ctx: &ServerContext, since: Option<i64>
             r.engine.market_unavailable_since(since).await;
         }
     } else {
-        quote_ctx.execution_engine.market_unavailable_since(since).await;
+        quote_ctx
+            .execution_engine
+            .market_unavailable_since(since)
+            .await;
     }
 }
 
@@ -114,9 +121,14 @@ async fn dispatch_quote_events(
     if events.is_empty() && checkpoint.is_none() {
         return;
     }
-    let events: Vec<_> = events.into_iter().map(|(symbol, quote)| ReceivedExecutionQuote {
-        symbol, quote, received_at,
-    }).collect();
+    let events: Vec<_> = events
+        .into_iter()
+        .map(|(symbol, quote)| ReceivedExecutionQuote {
+            symbol,
+            quote,
+            received_at,
+        })
+        .collect();
     if let Some(manager) = quote_ctx.instances.get() {
         for r in manager.all().await {
             let mut subscriptions = r.engine.requested_contracts().await;
@@ -137,7 +149,9 @@ async fn dispatch_quote_events(
             }
             match r.quote_tx.try_send(QuoteBatch { events, checkpoint }) {
                 Ok(()) => {}
-                Err(tokio::sync::mpsc::error::TrySendError::Full(batch)) if !batch.events.is_empty() => {
+                Err(tokio::sync::mpsc::error::TrySendError::Full(batch))
+                    if !batch.events.is_empty() =>
+                {
                     let mut dropped = r.quote_gap.lock().await;
                     if dropped.is_empty() {
                         tracing::warn!(
@@ -148,7 +162,9 @@ async fn dispatch_quote_events(
                     }
                     for event in batch.events {
                         let quote = event.quote;
-                        let at = dropped.entry(quote.instrument_id.to_ascii_uppercase()).or_insert(quote.timestamp);
+                        let at = dropped
+                            .entry(quote.instrument_id.to_ascii_uppercase())
+                            .or_insert(quote.timestamp);
                         *at = (*at).max(quote.timestamp);
                     }
                 }
@@ -160,7 +176,12 @@ async fn dispatch_quote_events(
         }
     }
     if quote_ctx.instances.get().is_none() {
-        if let Err(e) = apply_execution_quote_batch(&quote_ctx.execution_engine, QuoteBatch { events, checkpoint }).await {
+        if let Err(e) = apply_execution_quote_batch(
+            &quote_ctx.execution_engine,
+            QuoteBatch { events, checkpoint },
+        )
+        .await
+        {
             tracing::warn!("执行行情推进失败: {e}");
         }
     }
@@ -249,12 +270,18 @@ fn spawn_scheduler_lag_monitor(ctx: Arc<ServerContext>) {
         timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             let scheduled = timer.tick().await;
-            if ctx.is_shutting_down.load(std::sync::atomic::Ordering::Relaxed) {
+            if ctx
+                .is_shutting_down
+                .load(std::sync::atomic::Ordering::Relaxed)
+            {
                 break;
             }
             let lag = scheduled.elapsed();
             if lag >= Duration::from_millis(500) {
-                tracing::warn!(scheduler_lag_ms = lag.as_millis(), "服务端 Tokio 定时任务唤醒延迟");
+                tracing::warn!(
+                    scheduler_lag_ms = lag.as_millis(),
+                    "服务端 Tokio 定时任务唤醒延迟"
+                );
             }
         }
     });
@@ -270,9 +297,13 @@ fn spawn_chart_recovery_publisher(ctx: Arc<ServerContext>) {
             match update {
                 Ok(update) => {
                     let symbol = update.symbol.clone();
-                    ctx.realtime_hub.broadcast_chart_history(
-                        ctx.next_event_seq(), &symbol, serde_json::json!(update),
-                    ).await;
+                    ctx.realtime_hub
+                        .broadcast_chart_history(
+                            ctx.next_event_seq(),
+                            &symbol,
+                            serde_json::json!(update),
+                        )
+                        .await;
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                     broadcast_data_updated(&ctx, 0, 0).await;
@@ -295,7 +326,10 @@ fn spawn_entry_factor_history(ctx: Arc<ServerContext>) {
         timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             timer.tick().await;
-            if ctx.is_shutting_down.load(std::sync::atomic::Ordering::Relaxed) {
+            if ctx
+                .is_shutting_down
+                .load(std::sync::atomic::Ordering::Relaxed)
+            {
                 break;
             }
             let Some(manager) = ctx.instances.get() else {
@@ -316,11 +350,18 @@ fn spawn_entry_factor_history(ctx: Arc<ServerContext>) {
                 let Ok(Ok(bars)) = tokio::time::timeout(
                     Duration::from_secs(2),
                     ctx.services.shared_bars_for(&symbol.code, "60m"),
-                ).await else {
+                )
+                .await
+                else {
                     continue;
                 };
-                if !applied.get(&symbol.code).is_some_and(|old| Arc::ptr_eq(old, &bars)) {
-                    engine.update_entry_factor_history(&symbol.code, &bars).await;
+                if !applied
+                    .get(&symbol.code)
+                    .is_some_and(|old| Arc::ptr_eq(old, &bars))
+                {
+                    engine
+                        .update_entry_factor_history(&symbol.code, &bars)
+                        .await;
                     applied.insert(symbol.code, bars);
                 }
             }
@@ -343,11 +384,19 @@ fn spawn_p3_shadow_history(ctx: Arc<ServerContext>) {
         let shanghai = chrono::FixedOffset::east_opt(8 * 3600).unwrap();
         loop {
             interval.tick().await;
-            if ctx.is_shutting_down.load(std::sync::atomic::Ordering::Relaxed) {
+            if ctx
+                .is_shutting_down
+                .load(std::sync::atomic::Ordering::Relaxed)
+            {
                 break;
             }
             let engines = if let Some(manager) = ctx.instances.get() {
-                manager.all().await.into_iter().map(|r| r.engine.clone()).collect::<Vec<_>>()
+                manager
+                    .all()
+                    .await
+                    .into_iter()
+                    .map(|r| r.engine.clone())
+                    .collect::<Vec<_>>()
             } else {
                 vec![ctx.execution_engine.clone()]
             };
@@ -357,31 +406,49 @@ fn spawn_p3_shadow_history(ctx: Arc<ServerContext>) {
             for engine in engines {
                 history_due.extend(engine.p3_shadow_history_due(now).await);
                 for symbol in engine.p3_shadow_history_symbols().await {
-                    subscriptions.entry(symbol).or_default().push(engine.clone());
+                    subscriptions
+                        .entry(symbol)
+                        .or_default()
+                        .push(engine.clone());
                 }
             }
             history.retain(|symbol, _| subscriptions.contains_key(symbol));
             retry_at.retain(|symbol, _| subscriptions.contains_key(symbol));
 
             let bucket = now - now.rem_euclid(900);
-            let before_close = chrono::DateTime::from_timestamp(bucket - 1, 0).unwrap()
-                .with_timezone(&shanghai).naive_local();
+            let before_close = chrono::DateTime::from_timestamp(bucket - 1, 0)
+                .unwrap()
+                .with_timezone(&shanghai)
+                .naive_local();
             for (symbol, watchers) in subscriptions {
-                let instrument = symbol.split_once('.').map_or(symbol.as_str(), |(_, code)| code);
-                let due = history_due.contains(&symbol) || history.get(&symbol).is_none_or(|(loaded, _)| {
-                    *loaded < bucket && SessionCalendar::get(instrument).is_in_trading_time_naive(&before_close)
-                });
-                if due && retry_at.get(&symbol).is_none_or(|time| Instant::now() >= *time) {
+                let instrument = symbol
+                    .split_once('.')
+                    .map_or(symbol.as_str(), |(_, code)| code);
+                let due = history_due.contains(&symbol)
+                    || history.get(&symbol).is_none_or(|(loaded, _)| {
+                        *loaded < bucket
+                            && SessionCalendar::get(instrument)
+                                .is_in_trading_time_naive(&before_close)
+                    });
+                if due
+                    && retry_at
+                        .get(&symbol)
+                        .is_none_or(|time| Instant::now() >= *time)
+                {
                     retry_at.insert(symbol.clone(), Instant::now() + Duration::from_secs(10));
                     let fetch = ctx.services.data_source.fetch_tq_minute(&symbol, "5m", 240);
                     if let Ok(Ok(raw)) = tokio::time::timeout(Duration::from_secs(5), fetch).await {
-                        let latest = raw.last().and_then(|bar| n_core::trader::candidates::parse_time(&bar.datetime).ok());
+                        let latest = raw.last().and_then(|bar| {
+                            n_core::trader::candidates::parse_time(&bar.datetime).ok()
+                        });
                         if let Some(latest) = latest {
                             history.insert(symbol.clone(), (latest, raw));
                         }
                     }
                 }
-                let bars = history.get(&symbol).map_or(&[][..], |(_, bars)| bars.as_slice());
+                let bars = history
+                    .get(&symbol)
+                    .map_or(&[][..], |(_, bars)| bars.as_slice());
                 for engine in watchers {
                     if let Err(error) = engine.on_p3_shadow_history(&symbol, bars).await {
                         tracing::warn!(%symbol, %error, "P3影子收盘行情保存失败");
@@ -484,8 +551,7 @@ pub async fn register_execution_signals(
     let signals = signals
         .iter()
         .filter(|s| {
-            n_core::trader::candidates::parse_time(&s.warning_ts)
-                .is_ok_and(|ts| ts >= not_before)
+            n_core::trader::candidates::parse_time(&s.warning_ts).is_ok_and(|ts| ts >= not_before)
                 && matches!(s.direction.as_str(), "up" | "down")
                 && enabled.iter().any(|e| e.code == s.symbol)
                 && targets.iter().any(|t| {
@@ -601,6 +667,233 @@ pub async fn register_execution_signals(
     }
 }
 
+#[derive(Clone, Debug, Default)]
+struct CtpSubscriptionPlan {
+    subscribe_contracts: Vec<String>,
+    raw_codes: Vec<String>,
+    contract_to_symbol: std::collections::HashMap<String, String>,
+}
+
+fn select_ctp_port_candidates(candidates: &[(u16, String, bool, bool)]) -> Vec<u16> {
+    let mut ranked: Vec<_> = candidates
+        .iter()
+        .map(|(port, broker_id, uses_ctp, is_full_auto)| {
+            let is_real = !broker_id.is_empty() && broker_id != "9999";
+            (
+                std::cmp::Reverse((is_real, *uses_ctp, *is_full_auto)),
+                *port,
+            )
+        })
+        .collect();
+    ranked.sort();
+    let mut ports = Vec::new();
+    for (_, port) in ranked {
+        if !ports.contains(&port) {
+            ports.push(port);
+        }
+    }
+    if !ports.contains(&8766) {
+        ports.push(8766);
+    }
+    ports
+}
+
+async fn resolve_quote_source(quote_ctx: &ServerContext) -> n_core::trader::QuoteSource {
+    if let Ok(val) = std::env::var("NTREND_QUOTE_SOURCE") {
+        if val.eq_ignore_ascii_case("ctp") {
+            return n_core::trader::QuoteSource::Ctp;
+        }
+        if val.eq_ignore_ascii_case("tianqin") {
+            return n_core::trader::QuoteSource::Tianqin;
+        }
+    }
+    if let Some(manager) = quote_ctx.instances.get() {
+        let runtimes = manager.all().await;
+        if runtimes.is_empty() {
+            return quote_ctx.execution_engine.get_config().await.quote_source;
+        }
+        let has_ctp_account = runtimes.iter().any(|r| {
+            matches!(
+                r.account.kind,
+                n_core::trader::instances::AccountKind::Ctp { .. }
+            ) && !matches!(r.broker, n_core::trader::broker::BrokerClient::Disabled(_))
+        });
+        if !has_ctp_account {
+            return n_core::trader::QuoteSource::Tianqin;
+        }
+        for r in runtimes {
+            if r.engine.get_config().await.quote_source == n_core::trader::QuoteSource::Ctp {
+                return n_core::trader::QuoteSource::Ctp;
+            }
+        }
+        n_core::trader::QuoteSource::Tianqin
+    } else {
+        quote_ctx.execution_engine.get_config().await.quote_source
+    }
+}
+
+async fn prioritized_ctp_ports(quote_ctx: &ServerContext) -> Vec<u16> {
+    let mut candidates = Vec::new();
+    if let Some(manager) = quote_ctx.instances.get() {
+        for r in manager.all().await {
+            if matches!(r.broker, n_core::trader::broker::BrokerClient::Disabled(_)) {
+                continue;
+            }
+            if let n_core::trader::instances::AccountKind::Ctp {
+                port, broker_id, ..
+            } = &r.account.kind
+            {
+                let snap_broker = r
+                    .snapshot
+                    .read()
+                    .await
+                    .get("health")
+                    .and_then(|h| h["broker_id"].as_str())
+                    .map(str::to_owned)
+                    .unwrap_or_default();
+                let effective_broker = if !snap_broker.is_empty() {
+                    snap_broker
+                } else {
+                    broker_id.clone()
+                };
+                let cfg = r.engine.get_config().await;
+                let uses_ctp = cfg.quote_source == n_core::trader::QuoteSource::Ctp;
+                let is_full_auto = cfg.mode == n_core::trader::ExecutionMode::FullAuto;
+                candidates.push((*port, effective_broker, uses_ctp, is_full_auto));
+            }
+        }
+    }
+    select_ctp_port_candidates(&candidates)
+}
+
+async fn collect_ctp_subscriptions(
+    quote_ctx: &ServerContext,
+    continuous_cache: &mut std::collections::HashMap<String, (String, Instant)>,
+) -> CtpSubscriptionPlan {
+    use n_core::trader::model::is_actual_futures_contract;
+    use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+    let mut raw_set = BTreeSet::<String>::new();
+    let mut contracts_by_upper = BTreeMap::<String, String>::new();
+    let mut contract_to_symbol = HashMap::<String, String>::new();
+    let mut market_symbols = BTreeSet::<String>::new();
+
+    let mut record_engine =
+        |contracts: Vec<String>,
+         mapping: HashMap<String, String>,
+         subs: Vec<n_core::trader::strategy::MarketSubscription>| {
+            for c in contracts {
+                raw_set.insert(c.clone());
+                if is_actual_futures_contract(&c) {
+                    contracts_by_upper.entry(c.to_uppercase()).or_insert(c);
+                } else {
+                    market_symbols.insert(c.to_uppercase());
+                }
+            }
+            for (inst_upper, sym_upper) in mapping {
+                contract_to_symbol.entry(inst_upper).or_insert(sym_upper);
+            }
+            for sub in subs {
+                raw_set.insert(sub.symbol.clone());
+                if is_actual_futures_contract(&sub.symbol) {
+                    contracts_by_upper
+                        .entry(sub.symbol.to_uppercase())
+                        .or_insert(sub.symbol);
+                } else {
+                    market_symbols.insert(sub.symbol.to_uppercase());
+                }
+            }
+        };
+
+    record_engine(
+        quote_ctx.execution_engine.requested_contracts().await,
+        quote_ctx.execution_engine.contract_symbol_map().await,
+        quote_ctx.execution_engine.market_subscriptions().await,
+    );
+    if let Some(manager) = quote_ctx.instances.get() {
+        for r in manager.all().await {
+            record_engine(
+                r.engine.requested_contracts().await,
+                r.engine.contract_symbol_map().await,
+                r.engine.market_subscriptions().await,
+            );
+        }
+    }
+
+    // Resolve continuous symbols (e.g. BU0 -> bu2701) via active conditions/cache/rollovers/TQ.
+    let mut unresolved = Vec::new();
+    for sym in &market_symbols {
+        if let Some((contract_upper, _)) = contract_to_symbol.iter().find(|(_, v)| *v == sym) {
+            contracts_by_upper
+                .entry(contract_upper.clone())
+                .or_insert_with(|| contract_upper.clone());
+            continue;
+        }
+        if let Some((contract, cached_at)) = continuous_cache.get(sym) {
+            if cached_at.elapsed() < Duration::from_secs(300) {
+                contracts_by_upper
+                    .entry(contract.to_uppercase())
+                    .or_insert_with(|| contract.clone());
+                contract_to_symbol.insert(contract.to_uppercase(), sym.clone());
+                continue;
+            }
+        }
+        unresolved.push(sym.clone());
+    }
+
+    if !unresolved.is_empty() {
+        if let Ok(rollovers) = n_core::storage::repo::all_rollovers(&quote_ctx.db).await {
+            let mut latest_by_sym = HashMap::<String, (String, String)>::new();
+            for row in rollovers {
+                let sym = row.symbol.to_uppercase();
+                let replace = latest_by_sym.get(&sym).is_none_or(|(ts, _)| row.ts > *ts);
+                if replace && is_actual_futures_contract(&row.to_contract) {
+                    latest_by_sym.insert(sym, (row.ts, row.to_contract));
+                }
+            }
+            let now_inst = Instant::now();
+            unresolved.retain(|sym| {
+                if let Some((_, contract)) = latest_by_sym.get(sym) {
+                    continuous_cache.insert(sym.clone(), (contract.clone(), now_inst));
+                    contracts_by_upper
+                        .entry(contract.to_uppercase())
+                        .or_insert_with(|| contract.clone());
+                    contract_to_symbol.insert(contract.to_uppercase(), sym.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+    }
+
+    if !unresolved.is_empty() {
+        let tq = quote_ctx.services.data_source.tq_client().await;
+        if let Ok(Ok(quotes)) =
+            tokio::time::timeout(Duration::from_secs(3), tq.execution_quotes(&unresolved)).await
+        {
+            let now_inst = Instant::now();
+            for sym in unresolved {
+                if let Some(q) = quotes.get(&sym) {
+                    if is_actual_futures_contract(&q.instrument_id) {
+                        continuous_cache.insert(sym.clone(), (q.instrument_id.clone(), now_inst));
+                        contracts_by_upper
+                            .entry(q.instrument_id.to_uppercase())
+                            .or_insert_with(|| q.instrument_id.clone());
+                        contract_to_symbol.insert(q.instrument_id.to_uppercase(), sym);
+                    }
+                }
+            }
+        }
+    }
+
+    CtpSubscriptionPlan {
+        subscribe_contracts: contracts_by_upper.into_values().collect(),
+        raw_codes: raw_set.into_iter().collect(),
+        contract_to_symbol,
+    }
+}
+
 fn spawn_execution(ctx: Arc<ServerContext>) {
     let worker = ctx.clone();
     tokio::spawn(async move {
@@ -643,12 +936,21 @@ fn spawn_execution(ctx: Arc<ServerContext>) {
     });
     let quote_ctx = ctx.clone();
     tokio::spawn(async move {
-        let mut cursor = 0;
+        let mut cursor = 0u64;
         let mut stream_id = String::new();
         let mut active_source = None;
+        let mut active_port: Option<u16> = None;
         let mut last_complete_poll = None;
-        let mut last_checkpoint = 0;
+        let mut last_checkpoint = 0i64;
         let mut ctp_disconnected = false;
+        let mut continuous_cache = std::collections::HashMap::<String, (String, Instant)>::new();
+        let mut ctp_stream: Option<(
+            u16,
+            n_core::trader::CtpTraderClient,
+            n_core::trader::CtpMarketEventStream,
+        )> = None;
+        let mut ctp_subscribed = std::collections::HashSet::<String>::new();
+
         loop {
             if quote_ctx
                 .is_shutting_down
@@ -656,52 +958,15 @@ fn spawn_execution(ctx: Arc<ServerContext>) {
             {
                 break;
             }
-            let mut codes = quote_ctx.execution_engine.requested_contracts().await;
-            if let Some(manager) = quote_ctx.instances.get() {
-                for r in manager.all().await {
-                    codes.extend(r.engine.requested_contracts().await);
-                    codes.extend(
-                        r.engine
-                            .market_subscriptions()
-                            .await
-                            .into_iter()
-                            .map(|s| s.symbol),
-                    );
-                }
-            }
-            codes.sort();
-            codes.dedup();
-            if codes.is_empty() {
+            let plan = collect_ctp_subscriptions(&quote_ctx, &mut continuous_cache).await;
+            if plan.raw_codes.is_empty() {
+                ctp_stream = None;
+                ctp_subscribed.clear();
                 tokio::time::sleep(Duration::from_secs(1)).await;
                 continue;
             }
 
-            let quote_source = if std::env::var("NTREND_QUOTE_SOURCE")
-                .map(|v| v.eq_ignore_ascii_case("ctp"))
-                .unwrap_or(false)
-            {
-                n_core::trader::QuoteSource::Ctp
-            } else if let Some(manager) = quote_ctx.instances.get() {
-                let runtimes = manager.all().await;
-                if runtimes.is_empty() {
-                    quote_ctx.execution_engine.get_config().await.quote_source
-                } else {
-                    let mut any_ctp = false;
-                    for r in runtimes {
-                        if r.engine.get_config().await.quote_source == n_core::trader::QuoteSource::Ctp {
-                            any_ctp = true;
-                            break;
-                        }
-                    }
-                    if any_ctp {
-                        n_core::trader::QuoteSource::Ctp
-                    } else {
-                        n_core::trader::QuoteSource::Tianqin
-                    }
-                }
-            } else {
-                quote_ctx.execution_engine.get_config().await.quote_source
-            };
+            let quote_source = resolve_quote_source(&quote_ctx).await;
 
             if active_source != Some(quote_source) {
                 tracing::info!(?quote_source, "执行行情源已切换，重置事件流游标");
@@ -709,6 +974,9 @@ fn spawn_execution(ctx: Arc<ServerContext>) {
                     handle_shadow_quote_gap(&quote_ctx, last_complete_poll).await;
                 }
                 active_source = Some(quote_source);
+                active_port = None;
+                ctp_stream = None;
+                ctp_subscribed.clear();
                 stream_id.clear();
                 cursor = 0;
                 ctp_disconnected = false;
@@ -718,7 +986,10 @@ fn spawn_execution(ctx: Arc<ServerContext>) {
                 n_core::trader::QuoteSource::Tianqin => {
                     let tq = quote_ctx.services.data_source.tq_client().await;
                     let poll_started = chrono::Utc::now().timestamp();
-                    match tq.execution_events(&codes, cursor, &stream_id).await {
+                    match tq
+                        .execution_events(&plan.raw_codes, cursor, &stream_id)
+                        .await
+                    {
                         Ok(batch) => {
                             let received_at = chrono::Utc::now().timestamp();
                             let (Some(id), Some(gap), Some(next), Some(events)) = (
@@ -741,7 +1012,12 @@ fn spawn_execution(ctx: Arc<ServerContext>) {
                                 } else {
                                     "天勤行情源事件缓存已覆盖未消费数据"
                                 };
-                                tracing::warn!(cursor, stream_id, reason, "天勤执行行情源需要重新同步");
+                                tracing::warn!(
+                                    cursor,
+                                    stream_id,
+                                    reason,
+                                    "天勤执行行情源需要重新同步"
+                                );
                                 handle_quote_gap(&quote_ctx, reason, last_complete_poll).await;
                                 stream_id.clear();
                                 cursor = 0;
@@ -765,7 +1041,8 @@ fn spawn_execution(ctx: Arc<ServerContext>) {
                                 })
                                 .collect();
                             let checkpoint = market_checkpoint(&mut last_checkpoint, poll_started);
-                            dispatch_quote_events(&quote_ctx, events, received_at, checkpoint).await;
+                            dispatch_quote_events(&quote_ctx, events, received_at, checkpoint)
+                                .await;
                             last_complete_poll = Some(poll_started);
                         }
                         Err(e) => {
@@ -776,116 +1053,265 @@ fn spawn_execution(ctx: Arc<ServerContext>) {
                     }
                 }
                 n_core::trader::QuoteSource::Ctp => {
-                    let mut port = 8766;
-                    if let Some(manager) = quote_ctx.instances.get() {
-                        for r in manager.all().await {
-                            if let n_core::trader::instances::AccountKind::Ctp { port: p, .. } = r.account.kind {
-                                port = p;
-                                break;
+                    let mut contract_to_symbol = plan.contract_to_symbol;
+                    if ctp_stream.is_none() {
+                        let ports = prioritized_ctp_ports(&quote_ctx).await;
+                        let mut chosen = None;
+                        for port in ports {
+                            let client = n_core::trader::CtpTraderClient::for_port(port);
+                            if let Ok(Ok(health)) =
+                                tokio::time::timeout(Duration::from_secs(2), client.market_health())
+                                    .await
+                            {
+                                if health.logged_in {
+                                    chosen = Some((port, client, health));
+                                    break;
+                                }
+                            }
+                        }
+                        let Some((port, ctp, health)) = chosen else {
+                            if n_core::scheduler::is_trading_time(&Local::now()) {
+                                if !ctp_disconnected {
+                                    tracing::warn!("未找到已登录的 CTP 行情前置，标记行情暂不可用");
+                                    ctp_disconnected = true;
+                                    handle_market_unavailable(&quote_ctx, last_complete_poll).await;
+                                }
+                                tokio::time::sleep(Duration::from_secs(2)).await;
+                            } else {
+                                tokio::time::sleep(Duration::from_secs(3)).await;
+                            }
+                            continue;
+                        };
+                        if active_port != Some(port) {
+                            stream_id.clear();
+                            cursor = 0;
+                            ctp_subscribed.clear();
+                        }
+                        if !plan.subscribe_contracts.is_empty() {
+                            if ctp
+                                .subscribe_market(&plan.subscribe_contracts)
+                                .await
+                                .is_ok()
+                            {
+                                for c in &plan.subscribe_contracts {
+                                    ctp_subscribed.insert(c.to_uppercase());
+                                }
+                            }
+                        }
+                        let restarted = !stream_id.is_empty() && health.stream_id != stream_id;
+                        if restarted && n_core::scheduler::is_trading_time(&Local::now()) {
+                            tracing::warn!(
+                                port,
+                                cursor,
+                                old_stream = %stream_id,
+                                new_stream = %health.stream_id,
+                                "CTP行情桥事件流已重启，启动缺口保护"
+                            );
+                            handle_quote_gap(
+                                &quote_ctx,
+                                "CTP行情桥事件流已重启",
+                                last_complete_poll,
+                            )
+                            .await;
+                        }
+                        let after_id =
+                            (!restarted && !stream_id.is_empty() && cursor > 0).then_some(cursor);
+                        match ctp.market_event_stream(&health.stream_id, after_id).await {
+                            Ok(stream) => {
+                                tracing::info!(
+                                    port,
+                                    stream_id = %health.stream_id,
+                                    after_id = ?after_id,
+                                    subscribed = plan.subscribe_contracts.len(),
+                                    "已连接 CTP 直连 SSE 行情流"
+                                );
+                                stream_id = health.stream_id;
+                                if after_id.is_none() {
+                                    cursor = health.latest_seq_id;
+                                }
+                                active_port = Some(port);
+                                ctp_disconnected = false;
+                                handle_market_recovered(&quote_ctx).await;
+                                ctp_stream = Some((port, ctp, stream));
+                            }
+                            Err(e) => {
+                                if n_core::scheduler::is_trading_time(&Local::now()) {
+                                    handle_market_poll_failed(&quote_ctx).await;
+                                }
+                                tracing::warn!(port, "CTP 直连 SSE 行情连接失败: {e}");
+                                tokio::time::sleep(Duration::from_secs(2)).await;
+                                continue;
                             }
                         }
                     }
-                    let ctp = n_core::trader::CtpTraderClient::for_port(port);
-                    let _ = ctp.subscribe_market(&codes).await;
-                    let poll_started = chrono::Utc::now().timestamp();
-                    match ctp.fetch_market_ticks(&stream_id, cursor, 500).await {
-                        Ok(batch) => {
-                            let received_at = chrono::Utc::now().timestamp();
-                            let restarted = !stream_id.is_empty() && batch.stream_id != stream_id;
-                            let gap_event = batch.events.iter().any(|event| {
-                                matches!(event, n_core::trader::CtpMarketEvent::Gap { .. })
-                            });
-                            if batch.gap || restarted || gap_event {
-                                let reason = if restarted {
-                                    "CTP行情桥事件流已重启"
-                                } else {
-                                    "CTP行情源环形缓存已覆盖未消费数据"
-                                };
-                                tracing::warn!(cursor, stream_id = %batch.stream_id, reason, "CTP执行行情源需要重新同步");
-                                handle_quote_gap(&quote_ctx, reason, last_complete_poll).await;
-                                stream_id.clear();
-                                cursor = 0;
-                                continue;
-                            }
-                            stream_id = batch.stream_id;
-                            // The server's high-water mark can exceed this page.
-                            cursor = batch
-                                .events
-                                .last()
-                                .map_or(batch.latest_seq_id, |event| event.seq_id());
-                            let mut events = Vec::new();
-                            for ev in batch.events {
-                                match ev {
-                                    n_core::trader::CtpMarketEvent::Status { ref status, .. } => {
-                                        if status == "disconnected" {
-                                            tracing::warn!("收到 CTP 行情前置断开事件，标记行情不可用");
-                                            ctp_disconnected = true;
-                                            handle_market_unavailable(&quote_ctx, last_complete_poll).await;
-                                        } else if status == "logged_in" {
-                                            tracing::info!("收到 CTP 行情前置登录成功事件");
-                                            ctp_disconnected = false;
-                                        }
-                                    }
-                                    n_core::trader::CtpMarketEvent::Tick {
-                                        ref instrument_id,
-                                        last_price,
-                                        volume,
-                                        open_interest,
-                                        ref trading_day,
-                                        ..
-                                    } => {
-                                        let now_dt = chrono::Local::now().naive_local();
-                                        let updated_bars = quote_ctx.services.live_chart.update_ctp_tick(
-                                            instrument_id,
-                                            last_price,
-                                            volume,
-                                            open_interest,
-                                            trading_day,
-                                            now_dt,
-                                        );
-                                        for bar in updated_bars {
-                                            let sym = bar.symbol.clone();
-                                            let tf = bar.timeframe.clone();
-                                            quote_ctx
-                                                .realtime_hub
-                                                .broadcast_kline(
-                                                    quote_ctx.next_event_seq(),
-                                                    "kline.partial",
-                                                    &sym,
-                                                    &tf,
-                                                    serde_json::json!({ "symbol": sym, "timeframe": tf, "bar": bar }),
-                                                )
-                                                .await;
-                                        }
 
-                                        if let Some(quote) = ev.to_execution_quote() {
-                                            if quote.valid_at(quote.timestamp) {
-                                                events.push((quote.instrument_id.to_uppercase(), quote));
+                    let mut sync_tick = tokio::time::interval_at(
+                        tokio::time::Instant::now() + Duration::from_secs(1),
+                        Duration::from_secs(1),
+                    );
+                    sync_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                    while !quote_ctx
+                        .is_shutting_down
+                        .load(std::sync::atomic::Ordering::Relaxed)
+                    {
+                        let Some((port, ctp, stream)) = ctp_stream.as_mut() else {
+                            break;
+                        };
+                        let port = *port;
+                        tokio::select! {
+                            event_res = stream.next_event() => {
+                                match event_res {
+                                    Ok(first) => {
+                                        let received_at = chrono::Utc::now().timestamp();
+                                        let mut raw_events = vec![first];
+                                        while raw_events.len() < 256 {
+                                            match stream.try_next_buffered_event() {
+                                                Some(Ok(next)) => raw_events.push(next),
+                                                Some(Err(err)) => {
+                                                    tracing::warn!(port, "CTP 行情事件解析失败: {err}");
+                                                    break;
+                                                }
+                                                None => break,
                                             }
                                         }
+                                        let mut events = Vec::new();
+                                        let mut reset_stream = false;
+                                        let mut reset_cursor = false;
+                                        for ev in raw_events {
+                                            match ev {
+                                                n_core::trader::CtpMarketEvent::Gap { ref reason, .. } => {
+                                                    tracing::warn!(port, cursor, %reason, "CTP执行行情源需要重新同步");
+                                                    if n_core::scheduler::is_trading_time(&Local::now()) {
+                                                        handle_quote_gap(&quote_ctx, reason, last_complete_poll).await;
+                                                    }
+                                                    reset_stream = true;
+                                                    reset_cursor = true;
+                                                    break;
+                                                }
+                                                n_core::trader::CtpMarketEvent::Status { ref status, .. } => {
+                                                    if status == "disconnected" {
+                                                        tracing::warn!(port, "收到 CTP 行情前置断开事件，标记行情不可用");
+                                                        if n_core::scheduler::is_trading_time(&Local::now()) && !ctp_disconnected {
+                                                            ctp_disconnected = true;
+                                                            handle_market_unavailable(&quote_ctx, last_complete_poll).await;
+                                                        }
+                                                        reset_stream = true;
+                                                        break;
+                                                    } else if status == "logged_in" {
+                                                        tracing::info!(port, "收到 CTP 行情前置登录成功事件");
+                                                        ctp_disconnected = false;
+                                                        handle_market_recovered(&quote_ctx).await;
+                                                    }
+                                                }
+                                                n_core::trader::CtpMarketEvent::Tick {
+                                                    seq_id,
+                                                    ref instrument_id,
+                                                    last_price,
+                                                    volume,
+                                                    open_interest,
+                                                    ref trading_day,
+                                                    ..
+                                                } => {
+                                                    cursor = cursor.max(seq_id);
+                                                    let inst_upper = instrument_id.to_uppercase();
+                                                    let mapped_symbol = contract_to_symbol
+                                                        .get(&inst_upper)
+                                                        .cloned()
+                                                        .unwrap_or_else(|| {
+                                                            let prefix = n_core::session::SessionCalendar::contract_prefix(instrument_id);
+                                                            if prefix.is_empty() {
+                                                                inst_upper.clone()
+                                                            } else {
+                                                                format!("{}0", prefix.to_uppercase())
+                                                            }
+                                                        });
+                                                    let now_dt = chrono::Local::now().naive_local();
+                                                    let updated_bars = quote_ctx.services.live_chart.update_ctp_tick(
+                                                        &mapped_symbol,
+                                                        last_price,
+                                                        volume,
+                                                        open_interest,
+                                                        trading_day,
+                                                        now_dt,
+                                                    );
+                                                    for bar in updated_bars {
+                                                        let sym = bar.symbol.clone();
+                                                        let tf = bar.timeframe.clone();
+                                                        quote_ctx
+                                                            .realtime_hub
+                                                            .broadcast_kline(
+                                                                quote_ctx.next_event_seq(),
+                                                                "kline.partial",
+                                                                &sym,
+                                                                &tf,
+                                                                serde_json::json!({ "symbol": sym, "timeframe": tf, "bar": bar }),
+                                                            )
+                                                            .await;
+                                                    }
+
+                                                    if let Some(mut quote) = ev.to_execution_quote() {
+                                                        quote.underlying_symbol = mapped_symbol.clone();
+                                                        if quote.valid_at(quote.timestamp) {
+                                                            events.push((mapped_symbol, quote));
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        if reset_stream {
+                                            ctp_stream = None;
+                                            ctp_subscribed.clear();
+                                            if reset_cursor {
+                                                stream_id.clear();
+                                                cursor = 0;
+                                            }
+                                            break;
+                                        }
+                                        if !events.is_empty() {
+                                            if ctp_disconnected {
+                                                ctp_disconnected = false;
+                                                handle_market_recovered(&quote_ctx).await;
+                                            }
+                                            last_complete_poll = Some(received_at);
+                                            let checkpoint = market_checkpoint(&mut last_checkpoint, received_at);
+                                            dispatch_quote_events(&quote_ctx, events, received_at, checkpoint).await;
+                                        }
                                     }
-                                    _ => {}
+                                    Err(e) => {
+                                        tracing::warn!(port, "CTP 直连 SSE 行情流中断，准备重连: {e}");
+                                        ctp_stream = None;
+                                        ctp_subscribed.clear();
+                                        tokio::time::sleep(Duration::from_millis(500)).await;
+                                        break;
+                                    }
                                 }
                             }
-                            if !ctp_disconnected {
-                                handle_market_recovered(&quote_ctx).await;
+                            _ = sync_tick.tick() => {
+                                if quote_ctx
+                                    .is_shutting_down
+                                    .load(std::sync::atomic::Ordering::Relaxed)
+                                {
+                                    ctp_stream = None;
+                                    break;
+                                }
+                                if resolve_quote_source(&quote_ctx).await != n_core::trader::QuoteSource::Ctp {
+                                    ctp_stream = None;
+                                    ctp_subscribed.clear();
+                                    break;
+                                }
+                                let next_plan = collect_ctp_subscriptions(&quote_ctx, &mut continuous_cache).await;
+                                contract_to_symbol = next_plan.contract_to_symbol;
+                                let missing: Vec<String> = next_plan
+                                    .subscribe_contracts
+                                    .into_iter()
+                                    .filter(|c| !ctp_subscribed.contains(&c.to_uppercase()))
+                                    .collect();
+                                if !missing.is_empty() && ctp.subscribe_market(&missing).await.is_ok() {
+                                    for c in missing {
+                                        ctp_subscribed.insert(c.to_uppercase());
+                                    }
+                                }
                             }
-                            let caught_up = !ctp_disconnected && cursor >= batch.latest_seq_id;
-                            let checkpoint = if caught_up {
-                                last_complete_poll = Some(poll_started);
-                                market_checkpoint(&mut last_checkpoint, poll_started)
-                            } else {
-                                None
-                            };
-                            dispatch_quote_events(&quote_ctx, events, received_at, checkpoint).await;
-                            if cursor == 0 {
-                                tokio::time::sleep(Duration::from_millis(50)).await;
-                            }
-                        }
-                        Err(e) => {
-                            handle_market_poll_failed(&quote_ctx).await;
-                            tracing::warn!("CTP执行行情连接失败: {e}");
-                            tokio::time::sleep(Duration::from_secs(2)).await;
                         }
                     }
                 }
@@ -988,23 +1414,21 @@ fn spawn_trader_stream(ctx: Arc<ServerContext>) {
                     } else {
                         "默认实盘".to_string()
                     };
-                    match bridge_ctx.execution_engine.reconcile(&snapshot).await {
+                    match bridge_ctx
+                        .execution_engine
+                        .reconcile_and_dispatch(&snapshot)
+                        .await
+                    {
                         Ok(evs) => {
-                            crate::instance_runtime::dispatch_live_trade_emails(&bridge_ctx, &default_name, evs);
+                            crate::instance_runtime::dispatch_live_trade_emails(
+                                &bridge_ctx,
+                                &default_name,
+                                evs,
+                            );
                         }
                         Err(e) => {
                             tracing::error!("柜台状态恢复失败，执行任务未完成: {e}");
                         }
-                    }
-                    if let Err(e) = bridge_ctx
-                        .execution_engine
-                        .dispatch(n_core::trader::strategy::StrategyEvent::ExecutionUpdate(
-                            snapshot.clone(),
-                        ))
-                        .await
-                    {
-                        let _ = bridge_ctx.execution_engine.pause(true).await;
-                        tracing::error!("策略成交事件处理失败: {e}");
                     }
                     tx.send_replace(snapshot);
                     backoff = 1;
@@ -1064,9 +1488,14 @@ fn spawn_trader_stream(ctx: Arc<ServerContext>) {
             snapshot["instance_id"] = serde_json::json!("default");
             snapshot["account_id"] = serde_json::json!("default");
             snapshot["account_kind"] = serde_json::json!("ctp");
-            snapshot["trading_environment"] = serde_json::json!(
-                if snapshot["health"]["broker_id"].as_str() == Some("9999") { "simnow" } else { "real" }
-            );
+            snapshot["trading_environment"] = serde_json::json!(if snapshot["health"]["broker_id"]
+                .as_str()
+                == Some("9999")
+            {
+                "simnow"
+            } else {
+                "real"
+            });
             if let Some(manager) = ctx.instances.get() {
                 if let Ok(r) = manager.get("default").await {
                     *r.snapshot.write().await = snapshot.clone();
@@ -1184,7 +1613,6 @@ fn spawn_scheduler(ctx: Arc<ServerContext>) {
                     broadcast_data_updated(&ctx, stats.succeeded, stats.failures).await;
                 }
             }
-
         }
     });
 }
@@ -1196,10 +1624,16 @@ fn spawn_scan_maintenance(ctx: Arc<ServerContext>, mode: CloseScanMode) {
         let mut last_maintenance = None;
         loop {
             ticker.tick().await;
-            if ctx.is_shutting_down.load(std::sync::atomic::Ordering::Relaxed) {
+            if ctx
+                .is_shutting_down
+                .load(std::sync::atomic::Ordering::Relaxed)
+            {
                 break;
             }
-            if !ctx.scheduler_running.load(std::sync::atomic::Ordering::Relaxed) {
+            if !ctx
+                .scheduler_running
+                .load(std::sync::atomic::Ordering::Relaxed)
+            {
                 continue;
             }
             // Keep full-history maintenance away from the 15m close.
@@ -1423,7 +1857,6 @@ async fn publish_scan_signals(ctx: &Arc<ServerContext>, res: &ScanResult) {
             }
         }
     }
-
 }
 
 async fn reconcile_preclose(ctx: &Arc<ServerContext>) {
@@ -1466,7 +1899,11 @@ async fn record_preclose_notifications(
         if s.state != "precheck" {
             continue;
         }
-        let dir_cn = if s.direction == "up" { "做多" } else { "做空" };
+        let dir_cn = if s.direction == "up" {
+            "做多"
+        } else {
+            "做空"
+        };
         let item = NewNotificationHistoryItem {
             kind: "warning".to_string(),
             title: Some(format!("{} 收盘前预检测【{}】", s.symbol, dir_cn)),
@@ -1490,8 +1927,7 @@ async fn record_preclose_notifications(
                 parent_event_id: Some(s.parent_event_id),
             }),
         };
-        if let Ok(saved) =
-            n_core::storage::repo::insert_notification_history(&ctx.db, &item).await
+        if let Ok(saved) = n_core::storage::repo::insert_notification_history(&ctx.db, &item).await
         {
             let seq = ctx.next_event_seq();
             ctx.realtime_hub
@@ -1513,7 +1949,11 @@ async fn record_preclose_candidate_notifications(
         if c.state != "provisional" || c.emitted_at != c.last_seen_at {
             continue;
         }
-        let dir_cn = if c.direction == "up" { "预做多" } else { "预做空" };
+        let dir_cn = if c.direction == "up" {
+            "预做多"
+        } else {
+            "预做空"
+        };
         let item = NewNotificationHistoryItem {
             kind: "warning".to_string(),
             title: Some(format!("{} 未收盘临时推演【{}】", c.symbol, dir_cn)),
@@ -1537,8 +1977,7 @@ async fn record_preclose_candidate_notifications(
                 parent_event_id: c.parent_event_id,
             }),
         };
-        if let Ok(saved) =
-            n_core::storage::repo::insert_notification_history(&ctx.db, &item).await
+        if let Ok(saved) = n_core::storage::repo::insert_notification_history(&ctx.db, &item).await
         {
             let seq = ctx.next_event_seq();
             ctx.realtime_hub
@@ -1986,10 +2425,7 @@ mod closed_scan_boundary_tests {
     }
 }
 
-fn spawn_tq_bar_event_consumer(
-    ctx: Arc<ServerContext>,
-    scan_wake: Arc<tokio::sync::Notify>,
-) {
+fn spawn_tq_bar_event_consumer(ctx: Arc<ServerContext>, scan_wake: Arc<tokio::sync::Notify>) {
     tokio::spawn(async move {
         let mut is_first = true;
         let mut after_id = 0u64;
@@ -2069,8 +2505,14 @@ fn spawn_tq_bar_event_consumer(
                     };
                     if ends_fifteen_minute_bar(&ev.bar_end) {
                         match n_core::storage::scan_jobs::enqueue(
-                            &ctx.db, &ev.symbol, &ev.bar_end, Local::now().timestamp(), true,
-                        ).await {
+                            &ctx.db,
+                            &ev.symbol,
+                            &ev.bar_end,
+                            Local::now().timestamp(),
+                            true,
+                        )
+                        .await
+                        {
                             Ok(true) => scan_wake.notify_waiters(),
                             Ok(false) => {}
                             Err(error) => {
@@ -2269,11 +2711,18 @@ mod quote_delivery_tests {
     #[tokio::test]
     async fn drains_full_queue_without_discarding_intermediate_ticks() {
         let (tx, mut rx) = tokio::sync::mpsc::channel(64);
-        let first = QuoteBatch { events: vec![quote("pb2611", 1000.0)], checkpoint: None };
+        let first = QuoteBatch {
+            events: vec![quote("pb2611", 1000.0)],
+            checkpoint: None,
+        };
         for price in 0..64 {
             let mut event = quote("pb2611", 990.0 + price as f64);
             event.received_at = price;
-            tx.try_send(QuoteBatch { events: vec![event], checkpoint: (price == 63).then_some(64) }).unwrap();
+            tx.try_send(QuoteBatch {
+                events: vec![event],
+                checkpoint: (price == 63).then_some(64),
+            })
+            .unwrap();
         }
         let batch = drain_quote_batches(&mut rx, first);
         assert_eq!(batch.checkpoint, Some(64));
@@ -2284,7 +2733,11 @@ mod quote_delivery_tests {
         assert_eq!(events[64].quote.last, 1053.0);
         assert_eq!(events[64].received_at, 63);
         assert!(rx.is_empty());
-        tx.try_send(QuoteBatch { events: vec![quote("pb2611", 1054.0)], checkpoint: None }).unwrap();
+        tx.try_send(QuoteBatch {
+            events: vec![quote("pb2611", 1054.0)],
+            checkpoint: None,
+        })
+        .unwrap();
     }
 
     #[test]
@@ -2297,7 +2750,10 @@ mod quote_delivery_tests {
         let selected =
             filter_quote_events(&events, &std::collections::HashSet::from(["PB2611".into()]));
         assert_eq!(
-            selected.iter().map(|event| event.quote.last).collect::<Vec<_>>(),
+            selected
+                .iter()
+                .map(|event| event.quote.last)
+                .collect::<Vec<_>>(),
             vec![1000.0, 990.0]
         );
         assert!(filter_quote_events(&events, &Default::default()).is_empty());
@@ -2310,6 +2766,24 @@ mod quote_delivery_tests {
             )
             .len(),
             1
+        );
+    }
+
+    #[test]
+    fn ctp_port_candidates_prefer_real_broker_over_simnow_and_include_fallback() {
+        let candidates = vec![
+            (8767, "9999".to_string(), true, true),
+            (8768, "9999".to_string(), false, false),
+            (8769, "2071".to_string(), false, true),
+            (8770, "7090".to_string(), true, true),
+        ];
+        assert_eq!(
+            super::select_ctp_port_candidates(&candidates),
+            vec![8770, 8769, 8767, 8768, 8766]
+        );
+        assert_eq!(
+            n_core::trader::QuoteSource::default(),
+            n_core::trader::QuoteSource::Ctp
         );
     }
 }

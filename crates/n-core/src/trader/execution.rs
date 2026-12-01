@@ -16,13 +16,13 @@ mod execution_store;
 use execution_store::ExecutionStore;
 #[path = "execution_timing.rs"]
 mod execution_timing;
-pub use execution_timing::ExecutionTimings;
 use super::client::CtpTraderClient;
 use super::model::*;
 use super::overnight::{append_snapshot_jsonl, check_pre_close_checkpoint, OvernightSnapshot};
 use super::strategy::*;
 use crate::analyze::model::Dir;
 use crate::analyze::outcome::PENDING_BARS;
+pub use execution_timing::ExecutionTimings;
 use std::sync::Arc;
 
 #[path = "execution_safety.rs"]
@@ -30,10 +30,10 @@ mod execution_safety;
 #[path = "execution_snapshot.rs"]
 mod execution_snapshot;
 pub use execution_snapshot::ExecutionSnapshotCache;
-#[path = "execution_versions.rs"]
-mod execution_versions;
 #[path = "execution_settlement.rs"]
 mod execution_settlement;
+#[path = "execution_versions.rs"]
+mod execution_versions;
 pub use execution_settlement::SettlementReply;
 #[path = "execution_retracement_shadow.rs"]
 mod execution_retracement_shadow;
@@ -283,8 +283,8 @@ pub struct ReconcileEvents {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum QuoteSource {
-    #[default]
     Tianqin,
+    #[default]
     Ctp,
 }
 
@@ -468,9 +468,12 @@ struct BrokerTradeReplay {
 }
 
 fn trade_report_day(trade: &TraderTradeRecord) -> &str {
-    if trade.trading_day.is_empty() { &trade.trade_date } else { &trade.trading_day }
+    if trade.trading_day.is_empty() {
+        &trade.trade_date
+    } else {
+        &trade.trading_day
+    }
 }
-
 
 #[derive(Clone, Copy, Default)]
 struct OrderProgress {
@@ -534,6 +537,58 @@ where
     }
 }
 
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+#[serde(transparent)]
+struct Versioned<T> {
+    inner: T,
+    #[serde(skip)]
+    version: u64,
+}
+
+impl<T: PartialEq> PartialEq for Versioned<T> {
+    fn eq(&self, other: &Self) -> bool {
+        self.inner == other.inner
+    }
+}
+
+impl<T> std::ops::Deref for Versioned<T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        &self.inner
+    }
+}
+
+impl<T> std::ops::DerefMut for Versioned<T> {
+    fn deref_mut(&mut self) -> &mut T {
+        self.version = self.version.wrapping_add(1);
+        &mut self.inner
+    }
+}
+
+impl<T> Versioned<T> {
+    fn version(&self) -> u64 {
+        self.version
+    }
+
+    fn modify(&mut self, update: impl FnOnce(&mut T) -> bool) -> bool {
+        if update(&mut self.inner) {
+            self.version = self.version.wrapping_add(1);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+fn p3_runner_is_empty(book: &Versioned<super::p3_comparison::P3RunnerBook>) -> bool {
+    book.is_empty()
+}
+
+fn p3_stall_is_empty(book: &Versioned<p3_stall::P3StallBook>) -> bool {
+    book.is_empty()
+}
+
 #[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 struct ExecutionState {
@@ -582,14 +637,14 @@ struct ExecutionState {
     entry_funding_waits: HashMap<String, EntryFundingWait>,
     quote_sequences: HashMap<String, u64>,
     entry_trigger_sequences: HashMap<String, u64>,
-    symbol_slots: HashMap<String, String>,
+    symbol_slots: SharedState<HashMap<String, String>>,
     symbol_release_after: HashMap<String, u64>,
     entry_decisions: SharedState<HashMap<String, serde_json::Value>>,
-    comparison: super::comparison::ComparisonBook,
-    #[serde(skip_serializing_if = "super::p3_comparison::P3RunnerBook::is_empty")]
-    p3_runner: super::p3_comparison::P3RunnerBook,
-    #[serde(skip_serializing_if = "p3_stall::P3StallBook::is_empty")]
-    p3_stall: p3_stall::P3StallBook,
+    comparison: Versioned<super::comparison::ComparisonBook>,
+    #[serde(skip_serializing_if = "p3_runner_is_empty")]
+    p3_runner: Versioned<super::p3_comparison::P3RunnerBook>,
+    #[serde(skip_serializing_if = "p3_stall_is_empty")]
+    p3_stall: Versioned<p3_stall::P3StallBook>,
     #[serde(skip)]
     entry_funds: Option<EntryFunds>,
     #[serde(skip)]
@@ -631,13 +686,46 @@ struct ExecutionState {
 }
 
 impl ExecutionState {
+    fn compact_quote_gaps(&mut self) -> bool {
+        if self.quote_gaps.len() < 2 {
+            return false;
+        }
+        let before = self.quote_gaps.len();
+        self.quote_gaps.sort_unstable();
+        let mut previous = None;
+        self.quote_gaps.retain(|timestamp| {
+            let keep = previous.is_none_or(|last| *timestamp - last >= 60);
+            if keep {
+                previous = Some(*timestamp);
+            }
+            keep
+        });
+        self.quote_gaps.len() != before
+    }
+
+    fn record_quote_gap(&mut self, timestamp: i64) -> bool {
+        if self
+            .quote_gaps
+            .last()
+            .is_some_and(|last| timestamp.saturating_sub(*last) < 60)
+        {
+            return false;
+        }
+        self.quote_gaps.push(timestamp);
+        true
+    }
+
     fn has_quote_shadows(&self) -> bool {
         !self.p3_runner.contracts().is_empty()
             || !self.comparison.contracts().is_empty()
             || !self.p3_stall_history_symbols().is_empty()
     }
 
-    fn interrupt_quote_shadows(&mut self, reason: &'static str, gap: &super::shadow_market::QuoteGap<'_>) {
+    fn interrupt_quote_shadows(
+        &mut self,
+        reason: &'static str,
+        gap: &super::shadow_market::QuoteGap<'_>,
+    ) {
         self.comparison.mark_gap(gap);
         self.p3_runner.invalidate_gap(reason, gap);
         self.p3_stall.interrupt_gap(&self.positions, reason, gap);
@@ -656,10 +744,16 @@ impl ExecutionState {
         let gap = self.shadow_gap_since.take();
         let restart = self.shadow_restart_at.take();
         if let Some(since) = gap {
-            self.interrupt_quote_shadows("quote_gap", &super::shadow_market::QuoteGap::Interval { since, through });
+            self.interrupt_quote_shadows(
+                "quote_gap",
+                &super::shadow_market::QuoteGap::Interval { since, through },
+            );
         }
         if let Some(since) = restart {
-            self.interrupt_quote_shadows("execution_restarted", &super::shadow_market::QuoteGap::Interval { since, through });
+            self.interrupt_quote_shadows(
+                "execution_restarted",
+                &super::shadow_market::QuoteGap::Interval { since, through },
+            );
         }
         gap.is_some() || restart.is_some()
     }
@@ -688,8 +782,12 @@ impl ExecutionState {
             }
         }
         for id in &self.aborted_entries {
-            if let std::collections::hash_map::Entry::Vacant(entry) = self.entry_stops.entry(id.clone()) {
-                entry.insert(EntryStop::Abort { reason: "legacy_abort".into() });
+            if let std::collections::hash_map::Entry::Vacant(entry) =
+                self.entry_stops.entry(id.clone())
+            {
+                entry.insert(EntryStop::Abort {
+                    reason: "legacy_abort".into(),
+                });
                 changed = true;
             }
         }
@@ -705,7 +803,8 @@ impl ExecutionState {
             return false;
         }
         self.aborted_entries.insert(id.into());
-        self.entry_stops.insert(id.into(), EntryStop::Timeout(timeout));
+        self.entry_stops
+            .insert(id.into(), EntryStop::Timeout(timeout));
         true
     }
 
@@ -714,7 +813,12 @@ impl ExecutionState {
         if matches!(self.entry_stops.get(id), Some(EntryStop::Abort { .. })) {
             return shadow_changed;
         }
-        self.entry_stops.insert(id.into(), EntryStop::Abort { reason: reason.into() });
+        self.entry_stops.insert(
+            id.into(),
+            EntryStop::Abort {
+                reason: reason.into(),
+            },
+        );
         true
     }
 
@@ -985,28 +1089,43 @@ impl ExecutionEngine {
         let (store, mut state) = match state_path.as_deref().filter(|_| lock_error.is_none()) {
             Some(path) => match ExecutionStore::open(path) {
                 Ok((store, state)) => (Some(store), state),
-                Err(e) => (None, ExecutionState {
-                    persistence_error: Some(format!("执行状态加载失败，禁止报单: {e:#}")),
-                    ..Default::default()
-                }),
+                Err(e) => (
+                    None,
+                    ExecutionState {
+                        persistence_error: Some(format!("执行状态加载失败，禁止报单: {e:#}")),
+                        ..Default::default()
+                    },
+                ),
             },
             None => (None, ExecutionState::default()),
         };
         state.rebuild_indices();
+        state.compact_quote_gaps();
         state.symbol_release_after.retain(|k, _| k.contains(':'));
         state.normalize_legacy_trade_times();
         state.started_at = chrono::Utc::now().timestamp();
         if store.is_some() && state.has_quote_shadows() {
             let through = state.started_at;
             let checkpoint = state.shadow_market_checkpoint;
-            state.interrupt_quote_shadows("execution_restarted", &super::shadow_market::QuoteGap::Restart { through, checkpoint });
+            state.interrupt_quote_shadows(
+                "execution_restarted",
+                &super::shadow_market::QuoteGap::Restart {
+                    through,
+                    checkpoint,
+                },
+            );
             if state.has_quote_shadows() {
                 state.shadow_restart_at = Some(through);
             }
         }
-        state.unresolved_open_observed_at = state.positions.values()
-            .filter(|pos| !pos.is_closed && pos.volume > 0
-                && super::candidates::parse_time(&pos.open_ts).is_err())
+        state.unresolved_open_observed_at = state
+            .positions
+            .values()
+            .filter(|pos| {
+                !pos.is_closed
+                    && pos.volume > 0
+                    && super::candidates::parse_time(&pos.open_ts).is_err()
+            })
             .map(|pos| (pos.id.clone(), state.started_at))
             .collect();
         if lock_error.is_some() {
@@ -1043,10 +1162,14 @@ impl ExecutionEngine {
                     tracing::warn!("{message}");
                 }
                 state.comparison.archive_error = Some(message);
-            } else {
+            } else if state.comparison.archive_error.is_some() {
                 state.comparison.archive_error = None;
             }
-            let result = self.store.lock().unwrap().as_mut()
+            let result = self
+                .store
+                .lock()
+                .unwrap()
+                .as_mut()
                 .ok_or_else(|| anyhow::anyhow!("执行状态数据库未打开"))
                 .and_then(|store| store.save(state));
             execution_timing::record(|timings| {
@@ -1135,17 +1258,31 @@ impl ExecutionEngine {
         let state = self.state.lock().await;
         let mut grouped = HashMap::new();
         for trade in &state.history {
-            if !state.positions.get(&trade.condition_order_id).is_some_and(|position| position.is_closed) {
+            if !state
+                .positions
+                .get(&trade.condition_order_id)
+                .is_some_and(|position| position.is_closed)
+            {
                 continue;
             }
             let ts = chrono::NaiveDateTime::parse_from_str(&trade.exit_ts, "%Y%m%d %H:%M:%S")
-                .or_else(|_| chrono::NaiveDateTime::parse_from_str(&trade.exit_ts, "%Y-%m-%d %H:%M:%S"))
-                .ok().and_then(|date| date.and_local_timezone(chrono::Local).single())
+                .or_else(|_| {
+                    chrono::NaiveDateTime::parse_from_str(&trade.exit_ts, "%Y-%m-%d %H:%M:%S")
+                })
+                .ok()
+                .and_then(|date| date.and_local_timezone(chrono::Local).single())
                 .map(|date| date.timestamp());
             if let Some(ts) = ts {
-                let entry = grouped.entry(trade.condition_order_id.clone()).or_insert_with(|| (
-                    0.0, ts, trade.origin.strategy_id.clone(), trade.origin.signal_id.clone(),
-                ));
+                let entry = grouped
+                    .entry(trade.condition_order_id.clone())
+                    .or_insert_with(|| {
+                        (
+                            0.0,
+                            ts,
+                            trade.origin.strategy_id.clone(),
+                            trade.origin.signal_id.clone(),
+                        )
+                    });
                 entry.0 += trade.realized_pnl_amount;
                 entry.1 = entry.1.max(ts);
             }
@@ -1210,7 +1347,8 @@ impl ExecutionEngine {
 
     fn comparison_summary_for_state(state: &ExecutionState) -> serde_json::Value {
         let mut summary = state.comparison.summary();
-        if state.definition.strategy_id == super::candidates::p3::ID || !state.p3_runner.is_empty() {
+        if state.definition.strategy_id == super::candidates::p3::ID || !state.p3_runner.is_empty()
+        {
             summary["p3_runner"] = state.p3_runner.summary(state.p3_runner_eligible());
         }
         if state.definition.strategy_id == super::candidates::p3::ID || !state.p3_stall.is_empty() {
@@ -1245,7 +1383,10 @@ impl ExecutionEngine {
 
     pub async fn set_p3_runner_comparison(&self, enabled: bool) -> Result<()> {
         let mut state = self.state.lock().await;
-        anyhow::ensure!(!enabled || state.p3_runner_eligible(), "余仓对比需要 P3 两手分批追踪模式");
+        anyhow::ensure!(
+            !enabled || state.p3_runner_eligible(),
+            "余仓对比需要 P3 两手分批追踪模式"
+        );
         if enabled != state.p3_runner.enabled {
             state.p3_runner.enabled = enabled;
             if enabled {
@@ -1267,10 +1408,19 @@ impl ExecutionEngine {
 
     pub async fn p3_shadow_history_due(&self, now: i64) -> std::collections::BTreeSet<String> {
         let state = self.state.lock().await;
-        state.p3_runner.history_due(now).into_iter().map(str::to_owned).collect()
+        state
+            .p3_runner
+            .history_due(now)
+            .into_iter()
+            .map(str::to_owned)
+            .collect()
     }
 
-    pub async fn on_p3_shadow_history(&self, symbol: &str, raw: &[crate::fetch::kline::Kline]) -> Result<()> {
+    pub async fn on_p3_shadow_history(
+        &self,
+        symbol: &str,
+        raw: &[crate::fetch::kline::Kline],
+    ) -> Result<()> {
         let mut state = self.state.lock().await;
         let now = self.now_utc().timestamp();
         let runner_changed = state.p3_runner.on_history(symbol, raw, now);
@@ -1632,31 +1782,122 @@ impl ExecutionEngine {
 
     /// Complete counter snapshots are replayable. Only trade records change holdings.
     pub async fn reconcile(&self, snapshot: &serde_json::Value) -> Result<ReconcileEvents> {
+        self.reconcile_inner(snapshot, false).await
+    }
+
+    /// Reconcile broker state and forward `ExecutionUpdate` to strategies that
+    /// handle it, under a single `state` lock acquisition.
+    pub async fn reconcile_and_dispatch(
+        &self,
+        snapshot: &serde_json::Value,
+    ) -> Result<ReconcileEvents> {
+        self.reconcile_inner(snapshot, true).await
+    }
+
+    async fn reconcile_inner(
+        &self,
+        snapshot: &serde_json::Value,
+        dispatch_execution_update: bool,
+    ) -> Result<ReconcileEvents> {
+        let fallback_config = self.get_config().await;
+        let identity = self.identity.read().await.clone();
         let lock_started = Instant::now();
         let mut guard = self.state.lock().await;
         execution_timing::record(|timings| timings.state_lock_wait += lock_started.elapsed());
-        let mut next = guard.clone();
-        match self.reconcile_snapshot(&mut next, snapshot) {
-            Ok(events) => {
-                *guard = next;
-                drop(guard);
-                // Recheck the last book, committing only changes made by this recheck.
-                self.observe_quotes(HashMap::new(), false).await?;
-                Ok(events)
+        let _state_lock_hold = execution_timing::StateLockHold::start();
+
+        let was_ready_connected = guard.broker_ready && guard.broker_connected;
+        let old_entry_funds = guard.entry_funds.clone();
+        let old_error = guard.error.clone();
+        let h = &snapshot["health"];
+        let user_id = h["user_id"].as_str().unwrap_or("");
+        let day = h["trading_day"].as_str().unwrap_or("");
+        let day_changing = !day.is_empty()
+            && h["logged_in"].as_bool().unwrap_or(false)
+            && guard.trading_day != day;
+        let needs_rollback_clone = guard.persistence_error.is_some()
+            || guard.comparison.archive_error.is_some()
+            || (!user_id.is_empty() && (guard.account.is_none() || day_changing))
+            || !guard.broker_trade_replay.as_ref().is_some_and(|cached| {
+                cached.snapshot == snapshot["trades"]
+                    && cached
+                        .trades
+                        .iter()
+                        .all(|(key, _)| guard.seen_trades.contains(key))
+            })
+            || !guard.broker_order_replay.as_ref().is_some_and(|cached| {
+                cached.local_revision == guard.orders.revision()
+                    && cached.snapshot == snapshot["orders"]
+            });
+
+        let result = if needs_rollback_clone {
+            let mut next = guard.clone();
+            match self.reconcile_snapshot(&mut next, snapshot) {
+                Ok(res) => {
+                    *guard = next;
+                    Ok(res)
+                }
+                Err(e) => Err(e),
             }
+        } else {
+            self.reconcile_snapshot(&mut *guard, snapshot)
+        };
+
+        let (events, durable_changed) = match result {
+            Ok(res) => res,
             Err(e) => {
                 guard.broker_ready = false;
                 guard.error = Some(format!("柜台成交恢复失败，暂停新报单: {e}"));
-                Err(e)
+                return Err(e);
             }
+        };
+
+        let now = self.now_utc().timestamp();
+        let now_ready_connected = guard.broker_ready && guard.broker_connected;
+        let funds_changed = match (&old_entry_funds, &guard.entry_funds) {
+            (None, None) => false,
+            (Some(a), Some(b)) => {
+                (a.available - b.available).abs() > 1e-6 || (a.margin - b.margin).abs() > 1e-6
+            }
+            _ => true,
+        };
+        let funds_became_fresh = !old_entry_funds.as_ref().is_some_and(|f| f.fresh(now))
+            && guard.entry_funds.as_ref().is_some_and(|f| f.fresh(now));
+        let recheck_quotes = durable_changed
+            || (!was_ready_connected && now_ready_connected)
+            || old_error != guard.error
+            || funds_changed
+            || funds_became_fresh
+            || (old_entry_funds != guard.entry_funds && !guard.entry_funding_waits.is_empty());
+        if recheck_quotes {
+            // Recheck the last book under the same lock, committing only changes made by this recheck.
+            self.observe_quotes_locked(
+                &mut *guard,
+                HashMap::new(),
+                false,
+                None,
+                &fallback_config,
+                &identity,
+            )?;
         }
+        if dispatch_execution_update && self.handles_execution_update(&*guard, &fallback_config) {
+            let event = StrategyEvent::ExecutionUpdate(snapshot.clone());
+            self.dispatch_observation_locked(
+                &mut *guard,
+                &event,
+                &fallback_config,
+                &identity,
+                true,
+            )?;
+        }
+        Ok(events)
     }
 
     fn reconcile_snapshot(
         &self,
         s: &mut ExecutionState,
         snapshot: &serde_json::Value,
-    ) -> Result<ReconcileEvents> {
+    ) -> Result<(ReconcileEvents, bool)> {
         let mut events = ReconcileEvents::default();
         s.account_snapshot = serde_json::from_value(snapshot["account"].clone()).ok();
         s.broker_positions =
@@ -1679,7 +1920,7 @@ impl ExecutionEngine {
             };
         if h["user_id"].as_str().unwrap_or("").is_empty() {
             events.account = s.account_snapshot.clone();
-            return Ok(events);
+            return Ok((events, false));
         }
         let account = format!(
             "{}:{}",
@@ -1691,7 +1932,7 @@ impl ExecutionEngine {
             s.broker_connected = false;
             s.error = Some("柜台账户与持久化执行状态不一致，禁止交易".into());
             events.account = s.account_snapshot.clone();
-            return Ok(events);
+            return Ok((events, false));
         }
         let mut durable_changed = s.account.as_deref() != Some(account.as_str());
         if durable_changed {
@@ -1725,9 +1966,9 @@ impl ExecutionEngine {
             durable_changed = true;
         }
         let broker_orders = &snapshot["orders"];
-        if !s.broker_order_replay.as_ref().is_some_and(|old|
-            old.local_revision == s.orders.revision() && old.snapshot == *broker_orders)
-        {
+        if !s.broker_order_replay.as_ref().is_some_and(|old| {
+            old.local_revision == s.orders.revision() && old.snapshot == *broker_orders
+        }) {
             for raw in snapshot["orders"].as_array().into_iter().flatten() {
                 let r = raw["order_ref"].as_str().unwrap_or("");
                 if let Some(order) = s.orders.get(r) {
@@ -1784,7 +2025,10 @@ impl ExecutionEngine {
         let replay = match &s.broker_trade_replay {
             Some(cached) if cached.snapshot == *raw_trades => cached.clone(),
             _ => {
-                let mut trades = raw_trades.as_array().into_iter().flatten()
+                let mut trades = raw_trades
+                    .as_array()
+                    .into_iter()
+                    .flatten()
                     .map(serde::Deserialize::deserialize)
                     .collect::<std::result::Result<Vec<TraderTradeRecord>, _>>()?;
                 trades.sort_by_cached_key(|trade| {
@@ -1799,11 +2043,20 @@ impl ExecutionEngine {
                 });
                 let replay = Arc::new(BrokerTradeReplay {
                     snapshot: raw_trades.clone(),
-                    trades: trades.into_iter().map(|trade| {
-                        let key = format!("{}:{}:{}:{}:{}", trade_report_day(&trade),
-                            trade.exchange_id, trade.instrument_id, trade.direction, trade.trade_id);
-                        (key, trade)
-                    }).collect(),
+                    trades: trades
+                        .into_iter()
+                        .map(|trade| {
+                            let key = format!(
+                                "{}:{}:{}:{}:{}",
+                                trade_report_day(&trade),
+                                trade.exchange_id,
+                                trade.instrument_id,
+                                trade.direction,
+                                trade.trade_id
+                            );
+                            (key, trade)
+                        })
+                        .collect(),
                 });
                 s.broker_trade_replay = Some(replay.clone());
                 replay
@@ -1927,29 +2180,31 @@ impl ExecutionEngine {
                             s.closes.remove(&pos_id);
                         }
                         s.p3_runner.record_intervention(&rec);
-                        events.closes.push(crate::notify::email::LiveTradeCloseNotice {
-                            instance_id: pos.origin.instance_id.clone(),
-                            instance_name: pos.origin.instance_id.clone(),
-                            symbol: pos.symbol.clone(),
-                            instrument_id: pos.instrument_id.clone(),
-                            signal_id: cond.as_ref().and_then(|c| c.event_id).or(pos.event_id),
-                            direction: pos.direction.clone(),
-                            volume: close_vol,
-                            fill_price: pos.fill_price,
-                            exit_price: trade.price,
-                            planned_exit_price: None,
-                            exit_reason: "external_manual".into(),
-                            slippage_pts: None,
-                            slippage_amount: None,
-                            realized_pnl_pts: points,
-                            realized_pnl_amount: pnl_amount,
-                            planned_pnl_amount: None,
-                            pnl_diff_amount: None,
-                            r_multiple: r,
-                            bars_held: pos.bars_held as i64,
-                            exit_ts: natural_ts.clone(),
-                            account: s.account_snapshot.clone(),
-                        });
+                        events
+                            .closes
+                            .push(crate::notify::email::LiveTradeCloseNotice {
+                                instance_id: pos.origin.instance_id.clone(),
+                                instance_name: pos.origin.instance_id.clone(),
+                                symbol: pos.symbol.clone(),
+                                instrument_id: pos.instrument_id.clone(),
+                                signal_id: cond.as_ref().and_then(|c| c.event_id).or(pos.event_id),
+                                direction: pos.direction.clone(),
+                                volume: close_vol,
+                                fill_price: pos.fill_price,
+                                exit_price: trade.price,
+                                planned_exit_price: None,
+                                exit_reason: "external_manual".into(),
+                                slippage_pts: None,
+                                slippage_amount: None,
+                                realized_pnl_pts: points,
+                                realized_pnl_amount: pnl_amount,
+                                planned_pnl_amount: None,
+                                pnl_diff_amount: None,
+                                r_multiple: r,
+                                bars_held: pos.bars_held as i64,
+                                exit_ts: natural_ts.clone(),
+                                account: s.account_snapshot.clone(),
+                            });
                         s.history.push(rec);
                     } else {
                         // Mark external close trade as seen if no matching open position exists,
@@ -2013,7 +2268,8 @@ impl ExecutionEngine {
                         let confirmed = t.order_ref == trade.order_ref
                             && !natural_ts.is_empty()
                             && !order.trading_day.is_empty()
-                            && normalize_date_key(fill_day) == normalize_date_key(&order.trading_day);
+                            && normalize_date_key(fill_day)
+                                == normalize_date_key(&order.trading_day);
                         if confirmed {
                             tracing::info!(condition_id = %cond.id, order_ref = %trade.order_ref,
                                 broker_trade_time = %trade.trade_time, submitted_at = order.submitted_at,
@@ -2026,7 +2282,8 @@ impl ExecutionEngine {
                     None => false,
                 };
                 if natural_ts.is_empty() && !s.positions.contains_key(&cond.id) {
-                    s.unresolved_open_observed_at.insert(cond.id.clone(), self.now_utc().timestamp());
+                    s.unresolved_open_observed_at
+                        .insert(cond.id.clone(), self.now_utc().timestamp());
                 }
                 let pos = s
                     .positions
@@ -2129,11 +2386,20 @@ impl ExecutionEngine {
                 if !s.closes.contains_key(&cond.id) {
                     let fill_at = super::candidates::parse_time(&natural_ts).ok();
                     let now = self.now_utc().timestamp();
-                    s.p3_stall.register(&cond, &s.positions[&cond.id], &trade.exchange_id, fill_at, now);
+                    s.p3_stall.register(
+                        &cond,
+                        &s.positions[&cond.id],
+                        &trade.exchange_id,
+                        fill_at,
+                        now,
+                    );
                     s.p3_runner.register(
-                        &cond, &s.positions[&cond.id], &trade.exchange_id,
+                        &cond,
+                        &s.positions[&cond.id],
+                        &trade.exchange_id,
                         order.request.price,
-                        fill_at, now,
+                        fill_at,
+                        now,
                     );
                 }
                 {
@@ -2160,28 +2426,30 @@ impl ExecutionEngine {
                     } else {
                         p.target_price / cond.risk.max(1e-9)
                     };
-                    events.fills.push(crate::notify::email::LiveTradeOpenNotice {
-                        instance_id: cond.origin.instance_id.clone(),
-                        instance_name: cond.origin.instance_id.clone(),
-                        symbol: cond.symbol.clone(),
-                        instrument_id: cond.instrument_id.clone(),
-                        signal_id: cond.event_id,
-                        direction: cond.direction.clone(),
-                        volume: trade.volume,
-                        fill_price: trade.price,
-                        planned_entry_price: cond.entry_price,
-                        slippage_pts,
-                        slippage_amount,
-                        target_price: p.target_price,
-                        target_pts,
-                        target_amount,
-                        stop_price: p.initial_stop_price,
-                        stop_pts,
-                        stop_amount,
-                        rr,
-                        trade_time: natural_ts.clone(),
-                        account: s.account_snapshot.clone(),
-                    });
+                    events
+                        .fills
+                        .push(crate::notify::email::LiveTradeOpenNotice {
+                            instance_id: cond.origin.instance_id.clone(),
+                            instance_name: cond.origin.instance_id.clone(),
+                            symbol: cond.symbol.clone(),
+                            instrument_id: cond.instrument_id.clone(),
+                            signal_id: cond.event_id,
+                            direction: cond.direction.clone(),
+                            volume: trade.volume,
+                            fill_price: trade.price,
+                            planned_entry_price: cond.entry_price,
+                            slippage_pts,
+                            slippage_amount,
+                            target_price: p.target_price,
+                            target_pts,
+                            target_amount,
+                            stop_price: p.initial_stop_price,
+                            stop_pts,
+                            stop_amount,
+                            rr,
+                            trade_time: natural_ts.clone(),
+                            account: s.account_snapshot.clone(),
+                        });
                 }
             } else if let Some(pos) = s.positions.get_mut(&cond.id) {
                 anyhow::ensure!(
@@ -2267,7 +2535,13 @@ impl ExecutionEngine {
                 }
                 s.p3_runner.record_intervention(&rec);
                 {
-                    let (planned_exit_price, planned_pnl_amount, slippage_pts, slippage_amount, pnl_diff_amount) = {
+                    let (
+                        planned_exit_price,
+                        planned_pnl_amount,
+                        slippage_pts,
+                        slippage_amount,
+                        pnl_diff_amount,
+                    ) = {
                         let planned_exit = match order.reason.as_deref() {
                             Some("target") | Some("target_1r") | Some("target_s1") => {
                                 if pos.target_price > 0.0 {
@@ -2311,34 +2585,42 @@ impl ExecutionEngine {
                             let slip_pts = (planned - trade.price) * sign;
                             let slip_amt = slip_pts.abs() * mult * trade.volume as f64;
                             let diff_amt = pnl_amount - planned_amt;
-                            (Some(planned), Some(planned_amt), Some(slip_pts), Some(slip_amt), Some(diff_amt))
+                            (
+                                Some(planned),
+                                Some(planned_amt),
+                                Some(slip_pts),
+                                Some(slip_amt),
+                                Some(diff_amt),
+                            )
                         } else {
                             (None, None, None, None, None)
                         }
                     };
-                    events.closes.push(crate::notify::email::LiveTradeCloseNotice {
-                        instance_id: cond.origin.instance_id.clone(),
-                        instance_name: cond.origin.instance_id.clone(),
-                        symbol: pos.symbol.clone(),
-                        instrument_id: pos.instrument_id.clone(),
-                        signal_id: cond.event_id.or(pos.event_id),
-                        direction: pos.direction.clone(),
-                        volume: trade.volume,
-                        fill_price: pos.fill_price,
-                        exit_price: trade.price,
-                        planned_exit_price,
-                        exit_reason: order.reason.clone().unwrap_or_else(|| "strategy".into()),
-                        slippage_pts,
-                        slippage_amount,
-                        realized_pnl_pts: points,
-                        realized_pnl_amount: pnl_amount,
-                        planned_pnl_amount,
-                        pnl_diff_amount,
-                        r_multiple: r,
-                        bars_held: pos.bars_held as i64,
-                        exit_ts: natural_ts.clone(),
-                        account: s.account_snapshot.clone(),
-                    });
+                    events
+                        .closes
+                        .push(crate::notify::email::LiveTradeCloseNotice {
+                            instance_id: cond.origin.instance_id.clone(),
+                            instance_name: cond.origin.instance_id.clone(),
+                            symbol: pos.symbol.clone(),
+                            instrument_id: pos.instrument_id.clone(),
+                            signal_id: cond.event_id.or(pos.event_id),
+                            direction: pos.direction.clone(),
+                            volume: trade.volume,
+                            fill_price: pos.fill_price,
+                            exit_price: trade.price,
+                            planned_exit_price,
+                            exit_reason: order.reason.clone().unwrap_or_else(|| "strategy".into()),
+                            slippage_pts,
+                            slippage_amount,
+                            realized_pnl_pts: points,
+                            realized_pnl_amount: pnl_amount,
+                            planned_pnl_amount,
+                            pnl_diff_amount,
+                            r_multiple: r,
+                            bars_held: pos.bars_held as i64,
+                            exit_ts: natural_ts.clone(),
+                            account: s.account_snapshot.clone(),
+                        });
                 }
                 s.history.push(rec);
             }
@@ -2346,23 +2628,27 @@ impl ExecutionEngine {
         durable_changed |= self.recheck_filled_sizing(s);
         durable_changed |= self.complete_partial_exits(s);
         // A terminal order may precede its trade callbacks: wait for every reported fill.
-        let progress = s.orders.progress.get_or_init(|| {
-            let mut progress = HashMap::<String, OrderProgress>::new();
-            for order in s.orders.values() {
-                let p = match progress.get_mut(&order.condition_id) {
-                    Some(known) => known,
-                    None => progress.entry(order.condition_id.clone()).or_default(),
-                };
-                let unsettled = !order.settled();
-                p.any_unsettled |= unsettled;
-                p.any_working |= order.phase == OrderPhase::Working;
-                if order.reason.is_none() {
-                    p.open_filled += order.filled;
-                    p.entry_unsettled |= unsettled;
+        let progress = s
+            .orders
+            .progress
+            .get_or_init(|| {
+                let mut progress = HashMap::<String, OrderProgress>::new();
+                for order in s.orders.values() {
+                    let p = match progress.get_mut(&order.condition_id) {
+                        Some(known) => known,
+                        None => progress.entry(order.condition_id.clone()).or_default(),
+                    };
+                    let unsettled = !order.settled();
+                    p.any_unsettled |= unsettled;
+                    p.any_working |= order.phase == OrderPhase::Working;
+                    if order.reason.is_none() {
+                        p.open_filled += order.filled;
+                        p.entry_unsettled |= unsettled;
+                    }
                 }
-            }
-            Arc::new(progress)
-        }).clone();
+                Arc::new(progress)
+            })
+            .clone();
         let mut condition_updates = Vec::new();
         for (id, condition) in &s.conditions {
             let p = progress.get(id.as_str()).copied().unwrap_or_default();
@@ -2371,17 +2657,21 @@ impl ExecutionEngine {
             if !p.entry_unsettled && matches!(s.entry_stops.get(id), Some(EntryStop::Timeout(_))) {
                 // A terminal order may precede its trade report. Once all
                 // reported fills are reconciled, a new fill is exceptional.
-                s.entry_stops.insert(id.clone(), EntryStop::Abort { reason: "timeout_settled".into() });
+                s.entry_stops.insert(
+                    id.clone(),
+                    EntryStop::Abort {
+                        reason: "timeout_settled".into(),
+                    },
+                );
                 durable_changed = true;
             }
-            let volume =
-                if p.open_filled > 0 && !p.entry_unsettled && s.entry_stopped(id) {
+            let volume = if p.open_filled > 0 && !p.entry_unsettled && s.entry_stopped(id) {
                 // Freeze the actual entry quantity after the remainder is cancelled.
                 // The original plan and sizing configuration remain frozen.
-                    condition.volume.min(p.open_filled)
-                } else {
-                    condition.volume
-                };
+                condition.volume.min(p.open_filled)
+            } else {
+                condition.volume
+            };
             let phase = if pos.is_some_and(|p| p.is_closed) && !p.any_unsettled {
                 Some(ConditionState::Closed)
             } else if closing && pos.is_none() && !p.any_unsettled {
@@ -2447,13 +2737,14 @@ impl ExecutionEngine {
         if durable_changed || s.persistence_error.is_some() || s.comparison.archive_error.is_some()
         {
             s.unresolved_open_observed_at.retain(|id, _| {
-                s.positions.get(id).is_some_and(|pos| !pos.is_closed
-                    && super::candidates::parse_time(&pos.open_ts).is_err())
+                s.positions.get(id).is_some_and(|pos| {
+                    !pos.is_closed && super::candidates::parse_time(&pos.open_ts).is_err()
+                })
             });
             self.save(s)?;
         }
         events.account = s.account_snapshot.clone();
-        Ok(events)
+        Ok((events, durable_changed))
     }
 
     pub async fn requested_contracts(&self) -> Vec<String> {
@@ -2483,6 +2774,30 @@ impl ExecutionEngine {
             .collect()
     }
 
+    pub async fn contract_symbol_map(&self) -> HashMap<String, String> {
+        let s = self.state.lock().await;
+        let mut map = HashMap::new();
+        for o in s.conditions.values().filter(|o| {
+            !matches!(
+                o.state,
+                ConditionState::Expired
+                    | ConditionState::Closed
+                    | ConditionState::Canceled
+                    | ConditionState::Invalidated
+            )
+        }) {
+            if !o.instrument_id.is_empty() && !o.symbol.is_empty() {
+                map.insert(o.instrument_id.to_uppercase(), o.symbol.to_uppercase());
+            }
+        }
+        for p in s.positions.values().filter(|p| !p.is_closed) {
+            if !p.instrument_id.is_empty() && !p.symbol.is_empty() {
+                map.insert(p.instrument_id.to_uppercase(), p.symbol.to_uppercase());
+            }
+        }
+        map
+    }
+
     pub async fn last_bar(&self, symbol: &str) -> Option<String> {
         self.state.lock().await.last_bars.get(symbol).cloned()
     }
@@ -2494,6 +2809,12 @@ impl ExecutionEngine {
             return Ok(());
         }
         let mut s = self.state.lock().await;
+        let stopped: HashSet<String> = s
+            .conditions
+            .keys()
+            .filter(|id| s.entry_stopped(id))
+            .cloned()
+            .collect();
         let mut expired = Vec::new();
         let mut durable_changed = false;
         for o in s.conditions.values_mut().filter(|o| o.symbol == symbol) {
@@ -2502,8 +2823,8 @@ impl ExecutionEngine {
                 ConditionState::Pending
                     | ConditionState::WaitingConfirm
                     | ConditionState::Triggered
-                    | ConditionState::Rejected
-            ) {
+            ) || (o.state == ConditionState::Rejected && !stopped.contains(&o.id))
+            {
                 let waited = o.bars_waited.max(
                     bars.iter()
                         .filter(|ts| ts.as_str() > o.warning_bar_ts.as_str())
@@ -2585,7 +2906,7 @@ impl ExecutionEngine {
     pub async fn market_unavailable_since(&self, since: Option<i64>) {
         let mut s = self.state.lock().await;
         // A provider disconnect can confirm loss after an earlier failed poll.
-        s.quote_gaps.push(self.now_utc().timestamp());
+        s.record_quote_gap(self.now_utc().timestamp());
         s.begin_shadow_gap(since);
         s.quotes.clear();
         s.market_error = Some(MARKET_CONNECTION_ERROR.into());
@@ -2604,7 +2925,8 @@ impl ExecutionEngine {
         let mut s = self.state.lock().await;
         if s.shadow_gap_since.is_none()
             && s.shadow_restart_at.is_none()
-            && s.shadow_market_checkpoint.is_none_or(|previous| at > previous)
+            && s.shadow_market_checkpoint
+                .is_none_or(|previous| at > previous)
             && s.has_quote_shadows()
         {
             s.shadow_market_checkpoint = Some(at);
@@ -2646,12 +2968,15 @@ impl ExecutionEngine {
 
     pub async fn quote_queue_gap(&self, dropped: &HashMap<String, i64>) -> Result<()> {
         let mut s = self.state.lock().await;
-        s.interrupt_quote_shadows("quote_gap", &super::shadow_market::QuoteGap::Dropped(dropped));
+        s.interrupt_quote_shadows(
+            "quote_gap",
+            &super::shadow_market::QuoteGap::Dropped(dropped),
+        );
         self.latch_market_gap(&mut s, "本实例行情消费队列已满")
     }
 
     fn latch_market_gap(&self, s: &mut ExecutionState, reason: &str) -> Result<()> {
-        s.quote_gaps.push(self.now_utc().timestamp());
+        s.record_quote_gap(self.now_utc().timestamp());
         let ids = s
             .orders
             .values()
@@ -2705,50 +3030,69 @@ impl ExecutionEngine {
         let guard = self.drive_lock.lock().await;
         execution_timing::record(|timings| timings.drive_lock_wait += lock_started.elapsed());
         let observe_started = Instant::now();
-        {
+        let fallback_config = self.get_config().await;
+        let identity = self.identity.read().await.clone();
+        let mut next = 0usize;
+        while next < events.len() {
+            let lock_wait = Instant::now();
             let mut state = self.state.lock().await;
-            execution_timing::record(|timings| timings.state_lock_wait += observe_started.elapsed());
-            state.rebuild_indices();
-        }
-        for ReceivedExecutionQuote {
-            symbol,
-            quote,
-            received_at,
-        } in events {
-            if let Err(error) = self
-                .observe_quotes_at(
-                    [(symbol, quote)].into_iter().collect(),
-                    false,
-                    Some(received_at),
-                )
-                .await
+            execution_timing::record(|timings| timings.state_lock_wait += lock_wait.elapsed());
+            let state_lock_hold = execution_timing::StateLockHold::start();
+            let slice_started = Instant::now();
+            let mut processed = 0usize;
+            while next < events.len()
+                && processed < 32
+                && (processed == 0 || slice_started.elapsed() < std::time::Duration::from_millis(5))
             {
-                execution_timing::record(|timings| timings.observe_quotes += observe_started.elapsed());
-                self.save_quote_observations().await?;
-                return Err(error);
+                let event = &events[next];
+                if let Err(error) = self.observe_quotes_locked(
+                    &mut state,
+                    [(event.symbol.clone(), event.quote.clone())]
+                        .into_iter()
+                        .collect(),
+                    false,
+                    Some(event.received_at),
+                    &fallback_config,
+                    &identity,
+                ) {
+                    execution_timing::record(|timings| {
+                        timings.observe_quotes += observe_started.elapsed()
+                    });
+                    if state.quote_observations_dirty || state.persistence_error.is_some() {
+                        let flush_started = Instant::now();
+                        let _ = self.save(&mut state);
+                        execution_timing::record(|timings| {
+                            timings.flush_quotes += flush_started.elapsed()
+                        });
+                    }
+                    drop(state_lock_hold);
+                    return Err(error);
+                }
+                next += 1;
+                processed += 1;
+            }
+            // No broker action can run before this commit. Critical transitions
+            // commit immediately; ordinary observations need only one batch commit.
+            if next == events.len()
+                && (state.quote_observations_dirty || state.persistence_error.is_some())
+            {
+                let flush_started = Instant::now();
+                self.save(&mut state)?;
+                execution_timing::record(|timings| timings.flush_quotes += flush_started.elapsed());
+            }
+            drop(state_lock_hold);
+            drop(state);
+            if next < events.len() {
+                // Let counter reports and the fixed-rate publisher observe the
+                // latest committed state without allowing broker drive to run.
+                tokio::task::yield_now().await;
             }
         }
         execution_timing::record(|timings| timings.observe_quotes += observe_started.elapsed());
-        // No broker action can run before this commit. Critical transitions
-        // commit immediately; ordinary observations need only one batch commit.
-        self.save_quote_observations().await?;
         drop(guard);
         let drive_started = Instant::now();
         let result = self.drive().await;
         execution_timing::record(|timings| timings.drive_after_quotes += drive_started.elapsed());
-        result
-    }
-
-    async fn save_quote_observations(&self) -> Result<()> {
-        let started = Instant::now();
-        let mut s = self.state.lock().await;
-        execution_timing::record(|timings| timings.state_lock_wait += started.elapsed());
-        let result = if s.quote_observations_dirty || s.persistence_error.is_some() {
-            self.save(&mut s)
-        } else {
-            Ok(())
-        };
-        execution_timing::record(|timings| timings.flush_quotes += started.elapsed());
         result
     }
 
@@ -2761,57 +3105,62 @@ impl ExecutionEngine {
         quotes: HashMap<String, ExecutionQuote>,
         persist: bool,
     ) -> Result<()> {
-        self.observe_quotes_at(quotes, persist, None).await
-    }
-
-    async fn observe_quotes_at(
-        &self,
-        mut quotes: HashMap<String, ExecutionQuote>,
-        persist: bool,
-        received_at: Option<i64>,
-    ) -> Result<()> {
-        // Strategy callbacks need the current requested alias (e.g. EG0) as
-        // well as the actual contract key, including the first tick after roll.
-        {
-            let lock_started = Instant::now();
-            let mut s = self.state.lock().await;
-            execution_timing::record(|timings| timings.state_lock_wait += lock_started.elapsed());
-            if self.consume_delayed_quotes(
-                &mut s,
-                &mut quotes,
-                received_at,
-                self.now_utc().timestamp(),
-            )? {
-                return Ok(());
-            }
-            for (code, q) in &quotes {
-                s.quotes.insert(q.instrument_id.to_uppercase(), q.clone());
-                s.quotes.insert(code.to_uppercase(), q.clone());
-            }
-        }
-        for quote in quotes
-            .values()
-            .filter(|q| q.valid_at(self.now_utc().timestamp()))
-        {
-            if let Err(e) = self
-                .dispatch_observation(StrategyEvent::Quote(quote.clone()), persist)
-                .await
-            {
-                let _ = self.pause(true).await;
-                tracing::error!("策略处理失败，继续保护已有持仓: {e}");
-            }
-        }
-        let fallback_mode = self.get_config().await.mode;
+        let fallback_config = self.get_config().await;
+        let identity = self.identity.read().await.clone();
         let lock_started = Instant::now();
         let mut s = self.state.lock().await;
         execution_timing::record(|timings| timings.state_lock_wait += lock_started.elapsed());
-        let mode = s.active_config.as_ref().map_or(fallback_mode, |config| config.mode);
-        let now = self.now_utc().timestamp();
-        // A tick can also expire while a strategy callback is waiting for the state lock.
-        if self.consume_delayed_quotes(&mut s, &mut quotes, received_at, now)? {
+        let _state_lock_hold = execution_timing::StateLockHold::start();
+        self.observe_quotes_locked(&mut s, quotes, persist, None, &fallback_config, &identity)
+    }
+
+    fn observe_quotes_locked(
+        &self,
+        s: &mut ExecutionState,
+        mut quotes: HashMap<String, ExecutionQuote>,
+        persist: bool,
+        received_at: Option<i64>,
+        fallback_config: &ExecutionConfig,
+        identity: &(String, String),
+    ) -> Result<()> {
+        // Strategy callbacks need the current requested alias (e.g. EG0) as
+        // well as the actual contract key, including the first tick after roll.
+        if self.consume_delayed_quotes(s, &mut quotes, received_at, self.now_utc().timestamp())? {
             return Ok(());
         }
+        for (code, q) in &quotes {
+            s.quotes.insert(q.instrument_id.to_uppercase(), q.clone());
+            s.quotes.insert(code.to_uppercase(), q.clone());
+        }
         let mut must_persist = false;
+        let quote_now = self.now_utc().timestamp();
+        for quote in quotes.values().filter(|q| q.valid_at(quote_now)) {
+            if let Err(e) = self.dispatch_observation_locked(
+                s,
+                &StrategyEvent::Quote(quote.clone()),
+                fallback_config,
+                identity,
+                false,
+            ) {
+                if !s.paused {
+                    s.paused = true;
+                    must_persist = true;
+                }
+                tracing::error!("策略处理失败，继续保护已有持仓: {e}");
+            }
+        }
+        let mode = s
+            .active_config
+            .as_ref()
+            .map_or(fallback_config.mode, |config| config.mode);
+        let now = self.now_utc().timestamp();
+        // A tick can also expire while a strategy callback is running.
+        if self.consume_delayed_quotes(s, &mut quotes, received_at, now)? {
+            if must_persist {
+                self.save(s)?;
+            }
+            return Ok(());
+        }
         let observed = quotes
             .values()
             .filter(|q| q.valid_at(now))
@@ -2820,24 +3169,20 @@ impl ExecutionEngine {
         for instrument in &observed {
             *s.quote_sequences.entry(instrument.clone()).or_default() += 1;
         }
-        let slots_changed = Self::release_symbol_slots(&mut s, &observed);
-        if quotes
-            .values()
-            .any(|q| q.valid_at(now))
-        {
+        let slots_changed = Self::release_symbol_slots(s, &observed);
+        if quotes.values().any(|q| q.valid_at(now)) {
             s.market_error = None;
         }
-        let state = &mut *s;
-        let comparison_changed = state
+        let counter_recheck = quotes.is_empty();
+        let comparison_changed = s
             .comparison
-            .advance(&state.quotes, now);
+            .modify(|c| c.advance_for((!counter_recheck).then_some(&observed), &s.quotes, now));
         for quote in quotes.values() {
-            state.quote_observations_dirty |= state.p3_runner.on_quote(quote, now);
+            s.quote_observations_dirty |= s.p3_runner.modify(|r| r.on_quote(quote, now));
         }
-        state.quote_observations_dirty |= state.on_p3_stall_quotes(&quotes, now);
+        s.quote_observations_dirty |= s.on_p3_stall_quotes(&quotes, now);
         // Normal quote batches commit ordinary observations at batch end.
         // A counter update has no such batch, so save any changes here.
-        let counter_recheck = quotes.is_empty();
         s.quote_observations_dirty |= slots_changed || comparison_changed;
         let mut candidate_ids: Vec<String> = s
             .conditions
@@ -2875,7 +3220,7 @@ impl ExecutionEngine {
             let strategy = cond
                 .frozen
                 .as_ref()
-                .and_then(|f| self.registry.strategy(&f.definition).ok());
+                .and_then(|f| self.registry.shared_strategy(&f.definition).ok());
             let constraints = strategy
                 .as_ref()
                 .map(|p| p.entry_constraints())
@@ -2898,13 +3243,22 @@ impl ExecutionEngine {
                     must_persist = true;
                 }
             }
+            let new_quote = observed
+                .iter()
+                .any(|inst| inst.eq_ignore_ascii_case(&cond.instrument_id));
+            if !new_quote
+                && !counter_recheck
+                && !s.authorized_entries.contains(&cond.id)
+                && (cond.state != ConditionState::Pending || constraints.next_quote)
+            {
+                continue;
+            }
             let Some(q) = s
                 .quotes
                 .get(&cond.instrument_id.to_uppercase())
                 .cloned()
                 .filter(|q| {
-                    q.valid_at(now)
-                        && q.instrument_id.eq_ignore_ascii_case(&cond.instrument_id)
+                    q.valid_at(now) && q.instrument_id.eq_ignore_ascii_case(&cond.instrument_id)
                 })
             else {
                 continue;
@@ -2914,7 +3268,6 @@ impl ExecutionEngine {
                 .as_ref()
                 .map(|f| f.execution.mode)
                 .unwrap_or(mode);
-            let new_quote = observed.contains(&cond.instrument_id.to_uppercase());
             if constraints.terminal_rejections
                 && new_quote
                 && !s.positions.get(&cond.id).is_some_and(|p| !p.is_closed)
@@ -2928,7 +3281,7 @@ impl ExecutionEngine {
                 && (q.last - cond.stop_price) * if cond.direction == "up" { 1.0 } else { -1.0 }
                     <= 0.0
             {
-                self.reject_strategy_entry(&mut s, &cond.id, "invalidated");
+                self.reject_strategy_entry(s, &cond.id, "invalidated");
                 must_persist = true;
                 continue;
             }
@@ -2955,23 +3308,25 @@ impl ExecutionEngine {
                     q.last <= cond.entry_price
                 };
                 if hit {
-                    if let Some(o) = s.conditions.get_mut(&cond.id) {
-                        if o.trigger_ts.is_none() {
-                            o.trigger_ts =
-                                Some(self.now_local().format("%Y-%m-%d %H:%M:%S").to_string());
-                            s.quote_observations_dirty = true;
-                        }
-                    }
                     if constraints.one_per_symbol {
-                        match self.portfolio_decision(&s, &cond, self.now_utc().timestamp()) {
+                        match self.portfolio_decision(s, &cond, self.now_utc().timestamp()) {
                             EntryDecision::Allow => {}
                             EntryDecision::Wait(reason) => {
                                 s.quote_observations_dirty |=
-                                    Self::set_entry_note(&mut s, &cond.id, reason);
+                                    Self::set_entry_note(s, &cond.id, reason);
                                 continue;
                             }
                             EntryDecision::Reject(reason) => {
-                                self.reject_strategy_entry(&mut s, &cond.id, &reason);
+                                if let Some(o) = s.conditions.get_mut(&cond.id) {
+                                    if o.trigger_ts.is_none() {
+                                        o.trigger_ts = Some(
+                                            self.now_local()
+                                                .format("%Y-%m-%d %H:%M:%S")
+                                                .to_string(),
+                                        );
+                                    }
+                                }
+                                self.reject_strategy_entry(s, &cond.id, &reason);
                                 must_persist = true;
                                 continue;
                             }
@@ -2986,12 +3341,21 @@ impl ExecutionEngine {
                         ) {
                             EntryDecision::Wait(reason) => {
                                 s.quote_observations_dirty |=
-                                    Self::set_entry_note(&mut s, &cond.id, reason);
+                                    Self::set_entry_note(s, &cond.id, reason);
                                 continue;
                             }
                             EntryDecision::Reject(reason) => {
+                                if let Some(o) = s.conditions.get_mut(&cond.id) {
+                                    if o.trigger_ts.is_none() {
+                                        o.trigger_ts = Some(
+                                            self.now_local()
+                                                .format("%Y-%m-%d %H:%M:%S")
+                                                .to_string(),
+                                        );
+                                    }
+                                }
                                 self.reject_strategy_entry_at_price(
-                                    &mut s,
+                                    s,
                                     &cond,
                                     &reason,
                                     EntryPriceCheckPhase::TriggerQuote,
@@ -3003,8 +3367,15 @@ impl ExecutionEngine {
                             }
                             EntryDecision::Allow => {}
                         }
-                        if Self::symbol_slot_blocked(&s, &cond) {
-                            self.reject_strategy_entry(&mut s, &cond.id, "blocked_symbol_slot");
+                        if Self::symbol_slot_blocked(s, &cond) {
+                            if let Some(o) = s.conditions.get_mut(&cond.id) {
+                                if o.trigger_ts.is_none() {
+                                    o.trigger_ts = Some(
+                                        self.now_local().format("%Y-%m-%d %H:%M:%S").to_string(),
+                                    );
+                                }
+                            }
+                            self.reject_strategy_entry(s, &cond.id, "blocked_symbol_slot");
                             s.quote_observations_dirty = true;
                             continue;
                         }
@@ -3061,7 +3432,7 @@ impl ExecutionEngine {
                 must_persist = true;
             }
             if entry_started && exposed && stop_hit {
-                must_persist |= Self::latch_exit(&mut s, &cond.id, "stop", cond.stop_price, true);
+                must_persist |= Self::latch_exit(s, &cond.id, "stop", cond.stop_price, true);
             }
             let Some(mut pos) = s.positions.get(&cond.id).cloned().filter(|p| !p.is_closed) else {
                 continue;
@@ -3077,8 +3448,7 @@ impl ExecutionEngine {
                 .map(|f| &f.definition.parameters)
                 .unwrap_or(&serde_json::Value::Null);
             if let Some(reason) = Self::crossed_protection(&pos, &q, parameters) {
-                must_persist |=
-                    Self::latch_exit(&mut s, &cond.id, reason, pos.current_stop_price, true);
+                must_persist |= Self::latch_exit(s, &cond.id, reason, pos.current_stop_price, true);
             }
             // Keep evaluating protection while a profit-taking order is working.
             {
@@ -3157,7 +3527,7 @@ impl ExecutionEngine {
                 if let Some((reason, volume)) = update.close {
                     let first_exit = !s.closes.contains_key(&cond.id);
                     must_persist |= Self::latch_exit_quantity(
-                        &mut s,
+                        s,
                         &cond.id,
                         &reason,
                         if matches!(reason.as_str(), "trailing" | "s1_lock" | "breakeven") {
@@ -3168,14 +3538,15 @@ impl ExecutionEngine {
                         volume,
                     );
                     if first_exit {
-                        s.p3_runner.on_v4_exit_trigger(&cond.id, &reason, q.timestamp, Some(&q));
+                        s.p3_runner
+                            .on_v4_exit_trigger(&cond.id, &reason, q.timestamp, Some(&q));
                     }
                 }
             }
             s.positions.insert(cond.id, pos);
         }
         if must_persist || (persist || counter_recheck) && s.quote_observations_dirty {
-            self.save(&mut s)?;
+            self.save(s)?;
         }
         Ok(())
     }
@@ -3192,14 +3563,19 @@ impl ExecutionEngine {
         };
         let mut latched = false;
         quotes.retain(|_, quote| {
-            let expired = now.checked_sub(quote.timestamp)
+            let expired = now
+                .checked_sub(quote.timestamp)
                 .is_some_and(|age| age > EXECUTION_QUOTE_MAX_AGE_SECONDS);
             if expired && quote.valid_at(quote.timestamp) {
                 // Neither live execution nor the time-dependent shadow policies
                 // can consume this book at the current decision time.
                 state.comparison.mark_quote_gap_for(Some(quote));
-                state.p3_runner.invalidate_active_for("quote_gap", Some(quote));
-                state.p3_stall.interrupt_for(&state.positions, "quote_gap", Some(quote));
+                state
+                    .p3_runner
+                    .invalidate_active_for("quote_gap", Some(quote));
+                state
+                    .p3_stall
+                    .interrupt_for(&state.positions, "quote_gap", Some(quote));
                 state.quote_observations_dirty = true;
                 if now >= received_at && quote.valid_at(received_at) {
                     latched |= Self::latch_delayed_protection(state, quote);
@@ -3245,20 +3621,27 @@ impl ExecutionEngine {
 
     fn latch_delayed_protection(state: &mut ExecutionState, quote: &ExecutionQuote) -> bool {
         // A newer processed book may already have moved the protection price.
-        if state.quotes.get(&quote.instrument_id.to_uppercase())
+        if state
+            .quotes
+            .get(&quote.instrument_id.to_uppercase())
             .is_some_and(|book| book.timestamp > quote.timestamp)
         {
             return false;
         }
-        let crossed: Vec<_> = state.positions.iter()
+        let crossed: Vec<_> = state
+            .positions
+            .iter()
             .filter(|(_, pos)| {
-                !pos.is_closed && pos.volume > 0
+                !pos.is_closed
+                    && pos.volume > 0
                     && pos.instrument_id.eq_ignore_ascii_case(&quote.instrument_id)
             })
             .filter_map(|(id, pos)| {
                 let exposed_at_tick = match super::candidates::parse_time(&pos.open_ts) {
                     Ok(opened) => opened <= quote.timestamp,
-                    Err(_) => state.unresolved_open_observed_at.get(id)
+                    Err(_) => state
+                        .unresolved_open_observed_at
+                        .get(id)
                         .is_some_and(|first_observation| *first_observation < quote.timestamp),
                 };
                 if !exposed_at_tick {
@@ -3308,7 +3691,7 @@ impl ExecutionEngine {
         execution_timing::record(|timings| timings.state_lock_wait += lock_started.elapsed());
         let cfg = s.active_config.as_ref().unwrap_or(&cfg).clone();
         let state = &mut *s;
-        if state.comparison.advance(&state.quotes, now) {
+        if state.comparison.modify(|c| c.advance(&state.quotes, now)) {
             self.save(&mut s)?;
         }
         let expired = s
@@ -3347,12 +3730,18 @@ impl ExecutionEngine {
         // A timeout is not a broker rejection. Never release unknown exposure.
         s.refresh_order_indices();
         let mut safety_changed = false;
-        let unknown_cancels: Vec<_> = s.unsettled_orders.iter().filter(|r| {
-            s.orders.get(r.as_str()).is_some_and(|o| {
-                o.phase == OrderPhase::CancelPending && o.cancel_attempts >= 3
-                    && now - o.action_at >= 15
+        let unknown_cancels: Vec<_> = s
+            .unsettled_orders
+            .iter()
+            .filter(|r| {
+                s.orders.get(r.as_str()).is_some_and(|o| {
+                    o.phase == OrderPhase::CancelPending
+                        && o.cancel_attempts >= 3
+                        && now - o.action_at >= 15
+                })
             })
-        }).cloned().collect();
+            .cloned()
+            .collect();
         for r in unknown_cancels {
             let o = s.orders.get_mut(&r).unwrap();
             tracing::warn!("报单 {r} 撤单未确认，保留未知敞口并禁止替换");
@@ -3507,7 +3896,7 @@ impl ExecutionEngine {
             let strategy = cond
                 .frozen
                 .as_ref()
-                .and_then(|f| self.registry.strategy(&f.definition).ok());
+                .and_then(|f| self.registry.shared_strategy(&f.definition).ok());
             let constraints = strategy
                 .as_ref()
                 .map(|p| p.entry_constraints())
@@ -3761,11 +4150,13 @@ impl ExecutionEngine {
                 }
             }
             // A partially filled entry has already started executing its frozen plan.
-            if reason.is_none() && filled == 0
+            if reason.is_none()
+                && filled == 0
                 && !s.positions.get(&cond.id).is_some_and(|p| !p.is_closed)
             {
                 if let Some(ratio) = cond.blocked_s1_wick_ratio(price, qty) {
-                    let decision = self.reject_strategy_entry(&mut s, &cond.id, "s1_wick_at_least_half");
+                    let decision =
+                        self.reject_strategy_entry(&mut s, &cond.id, "s1_wick_at_least_half");
                     decision["s1_wick_ratio"] = serde_json::json!(ratio);
                     decision["proposed"] = serde_json::json!(price);
                     entry_state_changed = true;
@@ -3895,9 +4286,15 @@ impl ExecutionEngine {
         self.save(&mut s)
     }
 
-    pub async fn update_entry_factor_history(&self, symbol: &str, bars: &[crate::analyze::model::Bar]) {
+    pub async fn update_entry_factor_history(
+        &self,
+        symbol: &str,
+        bars: &[crate::analyze::model::Bar],
+    ) {
         let mut state = self.state.lock().await;
-        state.comparison.update_factor_history(symbol, bars, self.now_utc().timestamp());
+        state
+            .comparison
+            .update_factor_history(symbol, bars, self.now_utc().timestamp());
     }
 
     pub async fn on_price_update(
@@ -3950,6 +4347,7 @@ impl ExecutionEngine {
                         | ConditionState::Canceled
                         | ConditionState::Expired
                         | ConditionState::Invalidated
+                        | ConditionState::Rejected
                 )
         }) {
             if bar_ts > o.warning_bar_ts.as_str() {

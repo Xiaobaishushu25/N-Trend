@@ -231,7 +231,10 @@ impl ExecutionStore {
         let mut state = previous.clone();
         read_orders(&connection, &mut state, omit_settled_rules)?;
         let migrated = state.migrate_entry_stops();
-        let mut store = Self { connection, previous };
+        let mut store = Self {
+            connection,
+            previous,
+        };
         if migrated {
             store.save(&state)?;
         }
@@ -449,7 +452,11 @@ fn read_optional_scalar<T: DeserializeOwned>(db: &Connection, field: &str) -> Re
         )
         .optional()
         .with_context(|| format!("读取执行状态 {field}"))?;
-    bytes.map(|bytes| serde_json::from_slice(&bytes).with_context(|| format!("解析执行状态 {field}"))).transpose()
+    bytes
+        .map(|bytes| {
+            serde_json::from_slice(&bytes).with_context(|| format!("解析执行状态 {field}"))
+        })
+        .transpose()
 }
 
 // Each collection has its own representation in SQLite and decodes directly

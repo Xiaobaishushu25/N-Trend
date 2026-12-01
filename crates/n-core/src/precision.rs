@@ -154,13 +154,15 @@ fn code_prefix(code: &str) -> &str {
 
 /// 品种默认 tick：优先按品种中文名匹配，其次按代码前缀，未收录兜底 1.0。
 pub fn default_tick(code: &str, variety: &str) -> f64 {
-    if let Some((_, tick)) = DEFAULT_TICKS.iter().find(|(name, _)| *name == variety) {
-        return *tick;
+    if !variety.is_empty() {
+        if let Some((_, tick)) = DEFAULT_TICKS.iter().find(|(name, _)| *name == variety) {
+            return *tick;
+        }
     }
-    let prefix = code_prefix(code);
+    let prefix = code_prefix(code).to_ascii_uppercase();
     DEFAULT_TICKS
         .iter()
-        .find(|(name, _)| *name == prefix)
+        .find(|(name, _)| name.to_ascii_uppercase() == prefix)
         .map(|(_, tick)| *tick)
         .unwrap_or(1.0)
 }
