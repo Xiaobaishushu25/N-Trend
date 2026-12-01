@@ -1,13 +1,11 @@
 //! P3: shared N admission/lifecycle, monetary sizing and explicit exit modes.
+use super::contract_guard::ContractGuard;
 use super::*;
 use crate::trader::policy::{align_protection, protection_reason};
-use crate::trader::{
-    model::{is_actual_futures_contract, ExecutionQuote},
-    ExecutionConfig,
-};
+use crate::trader::{model::ExecutionQuote, ExecutionConfig};
 
 #[path = "p3/risk_budget.rs"]
-mod risk_budget;
+pub(super) mod risk_budget;
 use risk_budget::{BudgetSettings, RiskBudget};
 
 pub const ID: &str = "n_p3_v1";
@@ -82,17 +80,7 @@ impl P3Parameters {
             self.min_net_rr.is_finite() && self.min_net_rr > 0.,
             "P3净盈亏比门槛必须为正有限数"
         );
-        for (instrument, timestamp) in &self.entry_cutoffs {
-            ensure!(
-                is_actual_futures_contract(instrument),
-                "P3合约截止配置必须使用实际月份合约"
-            );
-            ensure!(
-                instrument == &instrument.to_uppercase(),
-                "P3合约截止配置必须使用大写合约编号"
-            );
-            parse_time(timestamp)?;
-        }
+        ContractGuard::validate_cutoffs(&self.entry_cutoffs, "P3")?;
         Ok(())
     }
 }
@@ -136,112 +124,23 @@ impl P3Strategy {
         self.base = self.base.with_test_calendar_time(timestamp);
         self
     }
-    fn contract_month(instrument: &str, now: i64) -> Option<(i32, u32)> {
-        if !is_actual_futures_contract(instrument) {
-            return None;
-        }
-        let prefix = SessionCalendar::contract_prefix(instrument);
-        let digits = &instrument[prefix.len()..];
-        let day = SessionCalendar::get(instrument).trading_day(&local(now).naive_local());
-        let month = digits[digits.len() - 2..].parse::<u32>().ok()?;
-        if !(1..=12).contains(&month) {
-            return None;
-        }
-        let year = if digits.len() == 4 {
-            2000 + digits[..2].parse::<i32>().ok()?
-        } else {
-            let digit = digits[..1].parse::<i32>().ok()?;
-            (day.year() - 1..=day.year() + 8).find(|year| year % 10 == digit)?
-        };
-        Some((year, month))
-    }
-    fn expiry_cutoff(&self, instrument: &str, now: i64) -> Option<i64> {
-        let (year, month) = Self::contract_month(instrument, now)?;
-        let first = chrono::NaiveDate::from_ymd_opt(year, month, 1)?;
-        for days in 1..=31 {
-            let day = first - Duration::days(days);
-            if !SessionCalendar::is_trading_day(&day) {
-                continue;
-            }
-            let close = shanghai()
-                .from_local_datetime(&day.and_hms_opt(15, 0, 0)?)
-                .single()?
-                .timestamp();
-            if self.base.parameters.calendar.windows.iter().any(|h| {
-                parse_time(&h.last_close).is_ok_and(|c| close > c)
-                    && parse_time(&h.reopen).is_ok_and(|r| close < r)
-            }) {
-                continue;
-            }
-            return Some(close - 600);
-        }
-        None
-    }
-    fn forced_flat_reason(&self, instrument: &str, now: i64) -> Option<&'static str> {
-        if parse_time(&self.base.parameters.calendar.coverage_end).is_ok_and(|end| now >= end - 600)
-        {
-            Some("pre_calendar_end")
-        } else if self
-            .expiry_cutoff(instrument, now)
-            .is_some_and(|cut| now >= cut)
-        {
-            Some("contract_expiry")
-        } else {
-            None
+    fn guard(&self) -> ContractGuard<'_> {
+        ContractGuard {
+            calendar: &self.base.parameters.calendar,
+            entry_cutoffs: &self.entry_cutoffs,
+            weekend_lead_seconds: WEEKEND_EXIT_LEAD_SECONDS,
         }
     }
-
     pub(in crate::trader) fn comparison_flat_boundary(
         &self,
         instrument: &str,
         opened: i64,
     ) -> Option<(i64, &'static str)> {
-        let params = &self.base.parameters;
-        let holiday = params.calendar.windows.iter().filter_map(|window| {
-            (opened < parse_time(&window.reopen).ok()?)
-                .then(|| {
-                    parse_time(&window.flat_at)
-                        .ok()
-                        .map(|at| (at, "pre_holiday"))
-                })
-                .flatten()
-        });
-        let weekend = params
-            .weekend_windows(instrument, opened + 7 * 86400, WEEKEND_EXIT_LEAD_SECONDS)
-            .into_iter()
-            .filter(move |&(_, reopen)| opened < reopen)
-            .map(|(cutoff, _)| (cutoff, "pre_weekend"));
-        let expiry = self
-            .expiry_cutoff(instrument, opened)
-            .map(|at| (at, "contract_expiry"));
-        let calendar_end = parse_time(&params.calendar.coverage_end)
-            .ok()
-            .map(|at| (at - 600, "pre_calendar_end"));
-        holiday
-            .chain(weekend)
-            .chain(calendar_end)
-            .chain(expiry)
-            .min_by_key(|&(at, _)| at)
+        self.guard()
+            .comparison_flat_boundary(&self.base, instrument, opened)
     }
     fn contract_block(&self, instrument: &str, now: i64) -> Option<&'static str> {
-        let Some((year, month)) = Self::contract_month(instrument, now) else {
-            return Some("invalid_actual_contract");
-        };
-        let day = SessionCalendar::get(instrument).trading_day(&local(now).naive_local());
-        if (year, month) <= (day.year(), day.month()) {
-            return Some("delivery_month");
-        }
-        if let Some(reason) = self.forced_flat_reason(instrument, now) {
-            return Some(if reason == "contract_expiry" {
-                "contract_expiry_window"
-            } else {
-                "calendar_coverage_ending"
-            });
-        }
-        self.entry_cutoffs
-            .get(&instrument.to_uppercase())
-            .filter(|cut| parse_time(cut).is_ok_and(|t| now >= t))
-            .map(|_| "contract_entry_cutoff")
+        self.guard().contract_block(instrument, now)
     }
 }
 impl Strategy for P3Strategy {
@@ -264,18 +163,7 @@ impl Strategy for P3Strategy {
         fill: f64,
         now: i64,
     ) -> EntryDecision {
-        if let Some(reason) = self.contract_block(&plan.instrument_id, self.base.calendar_time(now))
-        {
-            return EntryDecision::Reject(reason.into());
-        }
-        let dt = local(self.base.calendar_time(now)).naive_local();
-        let session = SessionCalendar::get(&plan.instrument_id);
-        if !session.is_in_trading_time_naive(&dt)
-            || (dt.second() > 0 && session.is_session_close(dt.hour(), dt.minute()))
-        {
-            return EntryDecision::Wait("outside_trading_session".into());
-        }
-        self.base.check_entry(plan, q, fill, now)
+        self.guard().check_entry(&self.base, plan, q, fill, now)
     }
     fn on_event(
         &self,
@@ -332,53 +220,8 @@ impl Strategy for P3Strategy {
                 "max_lots":self.budget.max_lots,"approved_lots":lots,"exit_mode":self.exit_mode});
             result.push(TradeIntent::Open(plan));
         }
-        let event_time = match event {
-            StrategyEvent::Quote(q) => Some(self.base.calendar_time(q.timestamp)),
-            StrategyEvent::Timer { timestamp } => Some(self.base.calendar_time(*timestamp)),
-            _ => None,
-        };
-        if let Some(now) = event_time {
-            for condition in c.conditions.iter().filter(|o| {
-                matches!(
-                    o.state,
-                    ConditionState::Pending
-                        | ConditionState::WaitingConfirm
-                        | ConditionState::Triggered
-                        | ConditionState::Working
-                        | ConditionState::Unknown
-                        | ConditionState::PartFilled
-                )
-            }) {
-                let roll = matches!(event, StrategyEvent::Quote(_))
-                    && c.quotes.get(&condition.symbol).is_some_and(|q| {
-                        !q.instrument_id
-                            .eq_ignore_ascii_case(&condition.instrument_id)
-                    });
-                if let Some(reason) = self
-                    .forced_flat_reason(&condition.instrument_id, now)
-                    .or(roll.then_some("contract_rollover"))
-                {
-                    result.push(TradeIntent::CancelEntry {
-                        condition_id: condition.id.clone(),
-                        reason: reason.into(),
-                    });
-                }
-            }
-            for p in c.positions.iter().filter(|p| !p.is_closed && p.volume > 0) {
-                if let Some(reason) = self.forced_flat_reason(&p.instrument_id, now) {
-                    result.push(TradeIntent::Close {
-                        position_id: p.id.clone(),
-                        direction: if p.direction == "up" {
-                            Direction::Long
-                        } else {
-                            Direction::Short
-                        },
-                        volume: None,
-                        reason: reason.into(),
-                    });
-                }
-            }
-        }
+        self.guard()
+            .push_rollover_and_forced_flats(&self.base, event, c, &mut result);
         Ok(result)
     }
 }

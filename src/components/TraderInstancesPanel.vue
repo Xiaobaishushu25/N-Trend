@@ -29,12 +29,14 @@ function formatErrorMessage(e: unknown): string {
 
 const trader = useLiveTraderStore()
 const selected = computed(() => trader.instanceCatalog?.instances.find(r => r.instance.id === trader.selectedInstanceId))
-const dialog = ref<'create' | 'configure' | 'login' | 'rename' | null>(null)
+const dialog = ref<'create' | 'configure' | 'login' | 'rename' | 'delete' | null>(null)
 const busy = ref(false)
 const error = ref('')
 const dialogError = ref('')
 const name = ref('')
 const renameInstanceName = ref('')
+const deleteTarget = ref<{ id: string; name: string } | null>(null)
+const deleteConfirmation = ref('')
 const kind = ref<'paper' | 'ctp' | 'simnow'>('paper')
 const simnow = ref(emptySimnowLogin())
 const savedCredentials = ref(false)
@@ -88,9 +90,11 @@ const strategyChangeNote = ref('')
 const createPreset = ref('')
 const presets = computed(() => trader.instanceCatalog?.modules?.presets || [])
 const strategyIds = computed(() => [...new Set(trader.instanceCatalog?.modules?.strategies?.map(s => s.id))])
-const isCandidate = computed(() => ['n_p2', 'n_b5_six', 'n_p3_v1'].includes(strategy.value?.strategy_id || ''))
+const isCandidate = computed(() => ['n_p2', 'n_b5_six', 'n_p3_v1', 'n_p4_v1'].includes(strategy.value?.strategy_id || ''))
 const isB5 = computed(() => strategy.value?.strategy_id === 'n_b5_six')
 const isP3 = computed(() => strategy.value?.strategy_id === 'n_p3_v1')
+const isP4 = computed(() => strategy.value?.strategy_id === 'n_p4_v1')
+const isBudgeted = computed(() => isP3.value || isP4.value)
 const isP3V4 = computed(() => isP3.value && strategy.value?.code_version === '4')
 function lockP3V4Parameters() {
   if (!isP3V4.value) return
@@ -113,6 +117,12 @@ const p3ExitMode = computed({ get: () => String(p3Parameter('exit_mode', 'fixed_
 const p3Budget = computed({ get: () => Number(p3Parameter('risk_budget_yuan', 600)), set: (v: number) => updateP3Parameter('risk_budget_yuan', v) })
 const p3MaxLots = computed({ get: () => Number(p3Parameter('max_lots', 2)), set: (v: number) => updateP3Parameter('max_lots', v) })
 const p3MinNetRr = computed({ get: () => Number(p3Parameter('min_net_rr', 1)), set: (v: number) => updateP3Parameter('min_net_rr', v) })
+const p4MinV3Clean = computed({ get: () => Number(p3Parameter('min_v3_clean', 38)), set: (v: number) => updateP3Parameter('min_v3_clean', v) })
+const p4MaxTargetAtr = computed({ get: () => Number(p3Parameter('max_target_atr', 3.5)), set: (v: number) => updateP3Parameter('max_target_atr', v) })
+const p4NoFollowStopR = computed({ get: () => Number(p3Parameter('no_follow_stop_r', -0.6)), set: (v: number) => updateP3Parameter('no_follow_stop_r', v) })
+const p4S1LockRatio = computed({ get: () => Number(p3Parameter('s1_lock_ratio', 0.7)), set: (v: number) => updateP3Parameter('s1_lock_ratio', v) })
+const p4TrailActivateR = computed({ get: () => Number(p3Parameter('trail_activate_r', 1.8)), set: (v: number) => updateP3Parameter('trail_activate_r', v) })
+const p4TrailDistanceR = computed({ get: () => Number(p3Parameter('trail_distance_r', 0.8)), set: (v: number) => updateP3Parameter('trail_distance_r', v) })
 const compareOpen = ref(false)
 const compareBusy = ref(false)
 const compare = ref<any>(null)
@@ -121,6 +131,26 @@ function openRename() {
   renameInstanceName.value = selected.value.instance.name
   dialogError.value = ''
   dialog.value = 'rename'
+}
+function openDelete() {
+  if (!selected.value || !selected.value.paused || selected.value.instance.id === trader.instanceCatalog?.default_instance_id) return
+  deleteTarget.value = { id: selected.value.instance.id, name: selected.value.instance.name }
+  deleteConfirmation.value = ''
+  dialogError.value = ''
+  dialog.value = 'delete'
+}
+async function deleteInstance() {
+  const target = deleteTarget.value
+  if (busy.value || !target || deleteConfirmation.value !== target.name) return
+  busy.value = true; dialogError.value = ''
+  try {
+    await api.traderInstanceRequest('action', target.id, { action: 'delete' })
+    dialog.value = null
+    await trader.selectInstance(trader.instanceCatalog?.default_instance_id || 'default')
+    await trader.loadInstances()
+    setNotice(`实例【${target.name}】已从活动列表移除，服务端历史文件保留。`)
+  } catch (e) { setDialogError(e) }
+  finally { busy.value = false }
 }
 async function commitRename() {
   if (busy.value || !selected.value) return
@@ -143,7 +173,7 @@ const localDate = (timestamp: number) => {
 const from = ref(localDate(Date.now() - 30 * 86400000))
 const to = ref(localDate(Date.now()))
 const number = (v: unknown, digits = 2) => typeof v === 'number' && Number.isFinite(v) ? v.toFixed(digits) : '—'
-const moduleLabel = (id: string) => ({ n_b5_six: '六品种 B5', b5_structural_exit_v1: 'B5 结构目标与固定止损', n_pattern: 'N 字形', n_exit_v1: '现有 N 字形退出', n_score_v1: '现有评分分档', fixed_v1: '计划手数', protect_only_v1: '保护价退出', n_p2: 'P2 · ATR / 原 S1', p2_fixed_exit_v1: 'P2 固定止损与原 S1', candidate_one_lot_v1: 'P2 固定一手', n_p3_v1: 'P3 · 金额预算', p3_exit_v1: 'P3 S1 / 分批追踪', risk_budget_v1: '含成本金额预算' }[id] || id)
+const moduleLabel = (id: string) => ({ n_b5_six: '六品种 B5', b5_structural_exit_v1: 'B5 结构目标与固定止损', n_pattern: 'N 字形', n_exit_v1: '现有 N 字形退出', n_score_v1: '现有评分分档', fixed_v1: '计划手数', protect_only_v1: '保护价退出', n_p2: 'P2 · ATR / 原 S1', p2_fixed_exit_v1: 'P2 固定止损与原 S1', candidate_one_lot_v1: 'P2 固定一手', n_p3_v1: 'P3 · 金额预算', p3_exit_v1: 'P3 S1 / 分批追踪', risk_budget_v1: '含成本金额预算', n_p4_v1: 'P4 · V3评分 / S1锁盈追踪', p4_exit_v1: 'P4 S1锁盈与延迟追踪', p4_risk_budget_v1: 'P4 单手金额预算' }[id] || id)
 
 const connectionTooltip = computed(() => {
   if (trader.errorMsg) return trader.errorMsg
@@ -177,7 +207,7 @@ function applyPreset(id: string) {
   }
   strategy.value = JSON.parse(JSON.stringify(preset.definition)) as StrategyDefinition
   parameters.value = JSON.stringify(strategy.value.parameters, null, 2)
-  if (config.value) Object.assign(config.value, { min_entry_risk_ticks: 10, default_large_volume: 1, default_small_volume: 1, slippage_ticks: 0, ...(preset.definition.strategy_id === 'n_p3_v1' ? { order_wait_seconds: 3 } : {}) })
+  if (config.value) Object.assign(config.value, { min_entry_risk_ticks: 10, default_large_volume: 1, default_small_volume: 1, slippage_ticks: 0, ...(['n_p3_v1', 'n_p4_v1'].includes(preset.definition.strategy_id) ? { order_wait_seconds: 3 } : {}) })
 }
 
 function openCreate(copy: boolean) {
@@ -385,6 +415,14 @@ function onTabContextMenu(row: TraderInstanceRow, e: MouseEvent) {
           } else {
             openConfigure()
           }
+        },
+      },
+      {
+        label: '删除实例（保留历史文件）',
+        disabled: row.instance.id === trader.instanceCatalog?.default_instance_id || !row.paused,
+        onClick: async () => {
+          if (row.instance.id !== trader.selectedInstanceId) await trader.selectInstance(row.instance.id)
+          openDelete()
         },
       },
     ],
@@ -730,6 +768,15 @@ watch(
               </svg>
               克隆
             </button>
+            <button
+              type="button"
+              class="btn btn-sm btn-danger"
+              :disabled="busy || !selected?.paused || selected?.instance.id === trader.instanceCatalog?.default_instance_id"
+              :title="selected?.instance.id === trader.instanceCatalog?.default_instance_id ? '默认兼容实例不能删除' : !selected?.paused ? '请先暂停实例，再删除' : '从活动列表移除实例，服务端历史文件保留'"
+              @click="openDelete"
+            >
+              删除实例
+            </button>
           </div>
         </div>
       </div>
@@ -851,11 +898,11 @@ watch(
         <p class="drawer-footer-note">{{ compare?.note || '各账户可能只有部分区间的数据；交易胜率与盈亏因子按毛收益计算，未平仓交易不计入。净值样本每分钟保存一次。' }}</p>
       </div>
 
-      <!-- 弹窗设计：创建 / 登录 / 配置 / 重命名 -->
+      <!-- 弹窗设计：创建 / 登录 / 配置 / 重命名 / 删除 -->
       <div v-if="dialog" class="modal-backdrop" @click.self="!busy && (dialog = null)">
-        <form class="instance-dialog" @submit.prevent="dialog === 'create' ? create() : dialog === 'login' ? login() : dialog === 'rename' ? commitRename() : save()">
+        <form class="instance-dialog" @submit.prevent="dialog === 'create' ? create() : dialog === 'login' ? login() : dialog === 'rename' ? commitRename() : dialog === 'delete' ? deleteInstance() : save()">
           <div class="dialog-header">
-            <h3>{{ dialog === 'create' ? '创建策略实例' : dialog === 'login' ? (simnow.broker_id === '9999' || (!simnow.broker_id && selected?.account.broker_id === '9999') ? 'SimNow 仿真账户登录' : 'CTP 账户登录 / 认证配置') : dialog === 'rename' ? '重命名策略实例' : '配置策略与执行参数' }}</h3>
+            <h3>{{ dialog === 'create' ? '创建策略实例' : dialog === 'login' ? (simnow.broker_id === '9999' || (!simnow.broker_id && selected?.account.broker_id === '9999') ? 'SimNow 仿真账户登录' : 'CTP 账户登录 / 认证配置') : dialog === 'rename' ? '重命名策略实例' : dialog === 'delete' ? '删除策略实例' : '配置策略与执行参数' }}</h3>
             <button type="button" class="btn-close" :disabled="busy" @click="dialog = null">✕</button>
           </div>
 
@@ -886,7 +933,8 @@ watch(
                   <option v-for="p in presets" :key="presetKey(p)" :value="presetKey(p)">{{ p.label }}</option>
                 </select>
               </div>
-              <p v-if="createPreset === 'n_p3_v1'" class="field-hint">P3 按 600 元含成本预算开 0～2 手，默认 S1 净盈亏比门槛 1.0，保留摩擦限制并取消 ATR 下限。创建后可调整门槛与退出模式。</p>
+              <p v-if="createPreset === 'n_p4_v1'" class="field-hint">P4 V1 固定单手与 600 元预算（不限核心八品种），以 V3-Clean >= 38 准入、净 RR >= 1.0 且目标 <= 3.5 ATR；第 5 根无跟随收紧止损至 -0.60R，达目标锁定 0.7T，1.8R 后宽追踪 0.8R。</p>
+              <p v-else-if="createPreset === 'n_p3_v1'" class="field-hint">P3 按 600 元含成本预算开 0～2 手，默认 S1 净盈亏比门槛 1.0，保留摩擦限制并取消 ATR 下限。创建后可调整门槛与退出模式。</p>
               <p v-else-if="createPreset === 'n_p2_v2'" class="field-hint">P2 V2 准入门槛评分为 2.5（原版 P2 为 3.0），其余固定一手、10 tick 最小风险与 ATR 过滤规则保持一致。</p>
               <p v-else-if="createPreset" class="field-hint">候选策略使用固定一手、10 tick 最小风险和半自动模式。创建后请核对费用与日历；六品种 B5 固定交易 EG、PP、PVC、JD、SR、CJ。</p>
 
@@ -962,6 +1010,14 @@ watch(
             </template>
 
             <!-- 配置策略参数 -->
+            <template v-else-if="dialog === 'delete' && deleteTarget">
+              <p class="dialog-desc">将从活动列表移除 <strong>{{ deleteTarget.name }}</strong>。服务端历史文件会保留，但交易页不再显示这个实例。服务器仅允许删除已暂停且没有未完成条件单、委托或持仓的实例。</p>
+              <div class="form-row">
+                <label class="form-label">输入实例名称以确认：{{ deleteTarget.name }}</label>
+                <input v-model="deleteConfirmation" class="form-input" autocomplete="off" required>
+              </div>
+            </template>
+
             <template v-else-if="config && strategy">
               <!-- 实例名称 -->
               <div class="form-row">
@@ -1007,7 +1063,8 @@ watch(
                   <select v-model="strategy.code_version" class="form-select" @change="lockP3V4Parameters">
                     <option v-for="s in trader.instanceCatalog?.modules.strategies.filter(s => s.id === strategy?.strategy_id)" :key="s.version" :value="s.version">{{ s.version }}</option>
                   </select>
-                  <span v-if="isP3V4" class="field-hint">固定最多一手，到目标全平。成交后自动记录两套影子对比。</span>
+                  <span v-if="isP4" class="field-hint">P4 V1：固定一手、V3-Clean >= 38、净 RR >= 1.0、目标 <= 3.5 ATR、软无跟随与 S1 锁盈延迟追踪。</span>
+                  <span v-else-if="isP3V4" class="field-hint">固定最多一手，到目标全平。成交后自动记录两套影子对比。</span>
                   <span v-else-if="isP3 && strategy.code_version === '3'" class="field-hint">计划目标距离大于 3.5 ATR 时过滤新开仓信号。</span>
                   <span v-else-if="strategy.strategy_id === 'n_p2' && strategy.code_version === '2'" class="field-hint">P2 V2：准入门槛评分为 2.5（v1 为 3.0）。</span>
                   <span v-else-if="strategy.strategy_id === 'n_p2' && strategy.code_version === '1'" class="field-hint">P2 原版：准入门槛评分为 3.0。</span>
@@ -1015,34 +1072,34 @@ watch(
 
                 <div class="form-row">
                   <label class="form-label">退出模块</label>
-                  <select v-model="strategy.exit_policy" class="form-select" :disabled="isP3">
+                  <select v-model="strategy.exit_policy" class="form-select" :disabled="isBudgeted">
                     <option v-for="id in trader.instanceCatalog?.modules.exit_policies" :key="id" :value="id">{{ moduleLabel(id) }}</option>
                   </select>
                 </div>
 
                 <div class="form-row">
                   <label class="form-label">仓位模块</label>
-                  <select v-model="strategy.sizing_policy" class="form-select" :disabled="isP3">
+                  <select v-model="strategy.sizing_policy" class="form-select" :disabled="isBudgeted">
                     <option v-for="id in trader.instanceCatalog?.modules.sizing_policies" :key="id" :value="id">{{ moduleLabel(id) }}</option>
                   </select>
                 </div>
 
                 <div class="form-row">
                   <label class="form-label">大仓手数</label>
-                  <input v-model.number="config.default_large_volume" type="number" min="1" class="form-input" :disabled="isP3" required>
+                  <input v-model.number="config.default_large_volume" type="number" min="1" class="form-input" :disabled="isBudgeted" required>
                 </div>
 
                 <div class="form-row">
                   <label class="form-label">小仓手数</label>
-                  <input v-model.number="config.default_small_volume" type="number" min="1" class="form-input" :disabled="isP3" required>
+                  <input v-model.number="config.default_small_volume" type="number" min="1" class="form-input" :disabled="isBudgeted" required>
                 </div>
 
                 <div class="form-row">
                   <label class="form-label">最小入场风险 (tick)</label>
-                  <input v-model.number="config.min_entry_risk_ticks" type="number" min="0" class="form-input" :disabled="isP3" required>
+                  <input v-model.number="config.min_entry_risk_ticks" type="number" min="0" class="form-input" :disabled="isBudgeted" required>
                 </div>
 
-                <div v-if="['n_pattern', 'n_p2', 'n_p3_v1'].includes(strategy.strategy_id)" class="form-row">
+                <div v-if="['n_pattern', 'n_p2', 'n_p3_v1', 'n_p4_v1'].includes(strategy.strategy_id)" class="form-row">
                   <label class="form-label">
                     <input v-model="config.filter_long_s1_wick" type="checkbox">
                     过滤 S1 长影线
@@ -1064,6 +1121,41 @@ watch(
                     <option value="tianqin">天勤数据源 (TQSDK 增量流)</option>
                     <option value="ctp">CTP 官方极速行情 (MdFront 毫秒级推送)</option>
                   </select>
+                </div>
+              </div>
+
+              <div v-if="isP4" class="form-grid">
+                <div class="form-row">
+                  <label class="form-label">单笔风险预算（元）</label>
+                  <input v-model.number="p3Budget" type="number" min="1" step="10" class="form-input" required>
+                </div>
+                <div class="form-row">
+                  <label class="form-label">最低 V3-Clean 评分</label>
+                  <input v-model.number="p4MinV3Clean" type="number" min="1" max="100" step="0.5" class="form-input" required>
+                </div>
+                <div class="form-row">
+                  <label class="form-label">S1 最低净盈亏比</label>
+                  <input v-model.number="p3MinNetRr" type="number" min="0.01" step="0.01" class="form-input" required>
+                </div>
+                <div class="form-row">
+                  <label class="form-label">目标最大 ATR</label>
+                  <input v-model.number="p4MaxTargetAtr" type="number" min="0.1" step="0.1" class="form-input" required>
+                </div>
+                <div class="form-row">
+                  <label class="form-label">软无跟随收紧止损（R）</label>
+                  <input v-model.number="p4NoFollowStopR" type="number" min="-0.99" max="-0.01" step="0.05" class="form-input" required>
+                </div>
+                <div class="form-row">
+                  <label class="form-label">S1 锁盈比例（T）</label>
+                  <input v-model.number="p4S1LockRatio" type="number" min="0.05" max="1" step="0.05" class="form-input" required>
+                </div>
+                <div class="form-row">
+                  <label class="form-label">延迟追踪激活（R）</label>
+                  <input v-model.number="p4TrailActivateR" type="number" min="1" step="0.1" class="form-input" required>
+                </div>
+                <div class="form-row">
+                  <label class="form-label">追踪回撤距离（R）</label>
+                  <input v-model.number="p4TrailDistanceR" type="number" min="0.1" step="0.1" class="form-input" required>
                 </div>
               </div>
 
@@ -1097,6 +1189,7 @@ watch(
               </div>
 
               <p v-if="isB5" class="field-hint">六品种 B5：最近合格 A、不合并摆点、目标成本比≤10%、A 净实体同向；小时不顺向同组同向最多两单，同 A 两次原止损后停试。固定一手，独立生成新预警。</p>
+              <p v-else-if="isP4" class="field-hint">P4 V1：固定一手、全活跃品种准入，采用 V3-Clean >= 38 替代旧 5 分制，保留净 RR >= 1.0、目标 <= 3.5 ATR、摩擦 <= 20% 与 10 tick 下限；满 5 根 15m 无跟随收紧止损至 -0.60R，达目标锁定 0.7T、峰值达 1.8R 后开启 0.8R 宽追踪。</p>
               <p v-else-if="isP3" class="field-hint">P3 按含成本风险预算开 0～2 手，入场委托三秒未全成撤销剩余量。双手分批模式确认首手成交后才保护余仓。S1 净盈亏比准入按原生结构计算。修改配置只影响之后的新信号。</p>
               <p v-else-if="isCandidate" class="field-hint">候选策略固定一手、原结构止损和 S1 目标。修改参数仅对保存后产生的新信号生效，已有条件单和持仓保留原版本运行。</p>
             </template>
@@ -1104,8 +1197,8 @@ watch(
 
           <div class="dialog-actions">
             <button type="button" class="btn btn-outline" :disabled="busy" @click="dialog = null">取消</button>
-            <button type="submit" class="btn btn-primary" :disabled="busy">
-              {{ busy ? '处理中…' : dialog === 'login' ? '登录 / 重新连接' : kind === 'simnow' && dialog === 'create' ? '创建并连接' : dialog === 'rename' ? '保存重命名' : '保存配置' }}
+            <button type="submit" class="btn" :class="dialog === 'delete' ? 'btn-danger' : 'btn-primary'" :disabled="busy || (dialog === 'delete' && deleteConfirmation !== deleteTarget?.name)">
+              {{ busy ? '处理中…' : dialog === 'login' ? '登录 / 重新连接' : kind === 'simnow' && dialog === 'create' ? '创建并连接' : dialog === 'rename' ? '保存重命名' : dialog === 'delete' ? '确认删除' : '保存配置' }}
             </button>
           </div>
         </form>

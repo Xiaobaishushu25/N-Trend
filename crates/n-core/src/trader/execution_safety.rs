@@ -178,7 +178,7 @@ impl ExecutionEngine {
         reference: f64,
         volume: Option<i32>,
     ) -> bool {
-        let mut changed = s.abort_entry(id);
+        let mut changed = s.abort_entry(id, reason);
         let qty = s.positions.get(id).map(|p| p.volume).unwrap_or(0);
         let all = volume.is_none();
         let task = s.closes.entry(id.into()).or_insert_with(|| {

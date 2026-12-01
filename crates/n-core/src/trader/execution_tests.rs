@@ -1,6 +1,7 @@
 //! Three end-to-end state-machine regressions with a fake HTTP counter.
 //! No CTP library, credentials, or real trading connection.
 use super::*;
+use crate::trader::candidates;
 use serde_json::{json, Value};
 use std::io::{Read, Write};
 use std::net::TcpListener;
@@ -92,6 +93,91 @@ async fn cancelled_order_in_archive_accepts_a_late_fill_after_restart() {
     assert_eq!(state.positions[&id].volume, 1);
     assert_eq!(state.seen_trades.len(), 1);
     assert!(archived());
+}
+
+#[tokio::test]
+async fn ordinary_timeout_keeps_n_pattern_fill_with_earlier_broker_second() {
+    let counter = Counter::new();
+    let engine = counter.engine(ExecutionMode::FullAuto, 1);
+    ready(&engine, vec![], vec![]).await;
+    let id = register(&engine, 1000.0, 990.0).await;
+    quote(&engine, 1000.0).await;
+    let open = counter.inserts()[0].clone();
+    {
+        let mut state = engine.state.lock().await;
+        state.orders.values_mut().next().unwrap().submitted_at =
+            candidates::parse_time("2026-10-16 10:00:00").unwrap();
+    }
+    engine.drive().await.unwrap();
+    assert_eq!(counter.requests.lock().unwrap().last().unwrap().0, "/order/cancel");
+    assert!(matches!(engine.state.lock().await.entry_stops.get(&id), Some(EntryStop::Timeout(_))));
+    let broker_order = order(&open, "all_traded", 1);
+    ready(&engine, vec![broker_order.clone()], vec![]).await;
+    assert!(matches!(engine.state.lock().await.entry_stops.get(&id), Some(EntryStop::Timeout(_))));
+    drop(engine);
+
+    let engine = counter.engine(ExecutionMode::FullAuto, 1);
+    let mut fill = trade(&open, "clock-skew-fill", 1, 1000.0);
+    fill["trade_time"] = json!("09:59:59");
+    ready(&engine, vec![broker_order], vec![fill]).await;
+    {
+        let state = engine.state.lock().await;
+        assert_eq!(state.positions[&id].volume, 1);
+        assert!(!state.closes.contains_key(&id));
+        assert!(matches!(state.entry_stops.get(&id), Some(EntryStop::Abort { reason }) if reason == "timeout_settled"));
+    }
+    quote(&engine, 1001.0).await;
+    assert_eq!(counter.inserts().len(), 1);
+}
+
+#[tokio::test]
+async fn legacy_entry_stops_migrate_without_weakening_explicit_aborts() {
+    let counter = Counter::new();
+    let engine = counter.engine(ExecutionMode::MonitorOnly, 1);
+    {
+        let mut state = engine.state.lock().await;
+        state.aborted_entries.extend(["timed-out".into(), "risk-aborted".into()]);
+        state.entry_timeouts.insert("timed-out".into(), EntryTimeout {
+            order_ref: "entry-order".into(), deadline: 123,
+        });
+        engine.save(&mut state).unwrap();
+    }
+    drop(engine);
+
+    let engine = counter.engine(ExecutionMode::MonitorOnly, 1);
+    let state = engine.state.lock().await;
+    assert!(matches!(state.entry_stops.get("timed-out"),
+        Some(EntryStop::Timeout(EntryTimeout { order_ref, deadline: 123 })) if order_ref == "entry-order"));
+    assert!(matches!(state.entry_stops.get("risk-aborted"),
+        Some(EntryStop::Abort { reason }) if reason == "legacy_abort"));
+    assert!(state.aborted_entries.contains("timed-out"));
+    assert!(state.aborted_entries.contains("risk-aborted"));
+    assert!(state.entry_timeouts.is_empty());
+    drop(state);
+    let db = rusqlite::Connection::open(counter.directory.join("trader_execution.sqlite3")).unwrap();
+    let legacy_timeouts: i64 = db.query_row("SELECT count(*) FROM execution_fields WHERE field='entry_timeouts'", [], |r| r.get(0)).unwrap();
+    let rollback_stops: i64 = db.query_row("SELECT count(*) FROM execution_fields WHERE field='aborted_entries'", [], |r| r.get(0)).unwrap();
+    assert_eq!(legacy_timeouts, 0);
+    assert_eq!(rollback_stops, 2);
+}
+
+#[tokio::test]
+async fn legacy_json_import_preserves_timeout_and_abort_reasons() {
+    let counter = Counter::new();
+    let mut legacy = ExecutionState::default();
+    legacy.aborted_entries.extend(["timed-out".into(), "risk-aborted".into()]);
+    legacy.entry_timeouts.insert("timed-out".into(), EntryTimeout {
+        order_ref: "entry-order".into(), deadline: 123,
+    });
+    std::fs::write(counter.directory.join("trader_execution.json"),
+        serde_json::to_vec(&legacy).unwrap()).unwrap();
+
+    let engine = counter.engine(ExecutionMode::MonitorOnly, 1);
+    let state = engine.state.lock().await;
+    assert!(matches!(state.entry_stops.get("timed-out"), Some(EntryStop::Timeout(_))));
+    assert!(matches!(state.entry_stops.get("risk-aborted"),
+        Some(EntryStop::Abort { reason }) if reason == "legacy_abort"));
+    assert!(state.entry_timeouts.is_empty());
 }
 
 struct Counter {
@@ -1133,9 +1219,9 @@ async fn quote_gap_protects_live_exposure_without_reopening_historical_tasks() {
         let s = engine.state.lock().await;
         assert_eq!(s.closes.len(), 1);
         assert_eq!(s.closes[&id].reason, "market_gap");
-        assert!(s.aborted_entries.contains(&id));
-        assert!(!s.aborted_entries.contains("historical"));
-        assert!(!s.aborted_entries.contains("rejected"));
+        assert!(s.entry_stopped(&id));
+        assert!(!s.entry_stopped("historical"));
+        assert!(!s.entry_stopped("rejected"));
         assert_eq!(s.conditions["historical"].state, ConditionState::Closed);
         assert_eq!(s.conditions["historical"].note, "already closed");
         assert_eq!(s.conditions["rejected"].state, ConditionState::Rejected);
@@ -1174,7 +1260,7 @@ async fn quote_gap_keeps_terminal_orders_with_unreconciled_fills_protected() {
     let open = counter.inserts()[0].clone();
     ready(&engine, vec![order(&open, "canceled", 1)], vec![]).await;
     engine.quote_gap().await.unwrap();
-    assert!(engine.state.lock().await.aborted_entries.contains(&id));
+    assert!(engine.state.lock().await.entry_stopped(&id));
     ready(
         &engine,
         vec![order(&open, "canceled", 1)],
@@ -1379,7 +1465,7 @@ async fn batched_observation_persists_a_stop_immediately_before_the_batch_finish
         export_execution_state(&counter.directory.join("trader_execution.json")).unwrap(),
     ).unwrap();
     assert_eq!(persisted.closes[&id].reason, "stop");
-    assert!(persisted.aborted_entries.contains(&id));
+    assert!(persisted.entry_stopped(&id));
     assert_eq!(counter.inserts().len(), 1);
 }
 

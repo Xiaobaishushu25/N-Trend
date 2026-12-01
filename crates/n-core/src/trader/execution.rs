@@ -155,7 +155,8 @@ impl ConditionOrder {
                 self.tier == PositionTier::Large && lots >= 2 && target_distance > risk + 1e-6
             }
             (super::candidates::P2, "p2_fixed_exit_v1") => true,
-            (super::candidates::p3::ID, super::candidates::p3::EXIT) => {
+            (super::candidates::p3::ID, super::candidates::p3::EXIT)
+            | (super::candidates::p4::ID, super::candidates::p4::EXIT) => {
                 target_distance > risk + 1e-6
             }
             _ => false,
@@ -450,6 +451,12 @@ struct EntryTimeout {
     deadline: i64,
 }
 
+#[derive(Clone, serde::Serialize, serde::Deserialize, PartialEq)]
+enum EntryStop {
+    Timeout(EntryTimeout),
+    Abort { reason: String },
+}
+
 struct BrokerOrderReplay {
     snapshot: serde_json::Value,
     local_revision: u64,
@@ -554,11 +561,14 @@ struct ExecutionState {
     fill_links: SharedState<HashMap<String, execution_settlement::FillLink>>,
     settlement_days: SharedState<HashMap<String, execution_settlement::Statement>>,
     time_normalization_version: u32,
+    // Keep aborted_entries as a conservative rollback shadow for older binaries.
+    // New execution decisions use only entry_stops.
+    #[serde(skip_serializing_if = "HashSet::is_empty")]
     aborted_entries: HashSet<String>,
-    // Ordinary timeouts cancel the remainder. An explicit abort removes this
-    // marker so fills racing a risk exit are still flattened.
     #[serde(skip_serializing_if = "HashMap::is_empty")]
     entry_timeouts: HashMap<String, EntryTimeout>,
+    #[serde(skip_serializing_if = "HashMap::is_empty")]
+    entry_stops: HashMap<String, EntryStop>,
     authorized_entries: HashSet<String>,
     last_ref: u64,
     last_bars: HashMap<String, String>,
@@ -668,8 +678,44 @@ impl ExecutionState {
             && self.definition.parameters["max_lots"].as_i64() == Some(2)
     }
 
-    fn abort_entry(&mut self, id: &str) -> bool {
-        self.entry_timeouts.remove(id).is_some() | self.aborted_entries.insert(id.into())
+    fn migrate_entry_stops(&mut self) -> bool {
+        let mut changed = !self.entry_timeouts.is_empty();
+        for (id, timeout) in self.entry_timeouts.drain() {
+            changed |= self.aborted_entries.insert(id.clone());
+            if let std::collections::hash_map::Entry::Vacant(entry) = self.entry_stops.entry(id) {
+                entry.insert(EntryStop::Timeout(timeout));
+                changed = true;
+            }
+        }
+        for id in &self.aborted_entries {
+            if let std::collections::hash_map::Entry::Vacant(entry) = self.entry_stops.entry(id.clone()) {
+                entry.insert(EntryStop::Abort { reason: "legacy_abort".into() });
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    fn entry_stopped(&self, id: &str) -> bool {
+        self.entry_stops.contains_key(id)
+    }
+
+    fn timeout_entry(&mut self, id: &str, timeout: EntryTimeout) -> bool {
+        if self.entry_stopped(id) {
+            return false;
+        }
+        self.aborted_entries.insert(id.into());
+        self.entry_stops.insert(id.into(), EntryStop::Timeout(timeout));
+        true
+    }
+
+    fn abort_entry(&mut self, id: &str, reason: &str) -> bool {
+        let shadow_changed = self.aborted_entries.insert(id.into());
+        if matches!(self.entry_stops.get(id), Some(EntryStop::Abort { .. })) {
+            return shadow_changed;
+        }
+        self.entry_stops.insert(id.into(), EntryStop::Abort { reason: reason.into() });
+        true
     }
 
     pub(crate) fn rebuild_indices(&mut self) {
@@ -1553,7 +1599,7 @@ impl ExecutionEngine {
         }) {
             return Ok(false);
         }
-        s.abort_entry(id);
+        s.abort_entry(id, "manual_cancel");
         if let Some(o) = s.conditions.get_mut(id) {
             o.state = ConditionState::Canceled;
             o.note = "已取消后续开仓，正在处理剩余委托".into();
@@ -1568,7 +1614,7 @@ impl ExecutionEngine {
             .conditions
             .get(id)
             .is_some_and(|o| o.state == ConditionState::WaitingConfirm)
-            || s.aborted_entries.contains(id)
+            || s.entry_stopped(id)
             || s.paused
         {
             return Ok(false);
@@ -1959,22 +2005,26 @@ impl ExecutionEngine {
                     .get(&trade.order_ref)
                     .filter(|o| o.submitted_at > 0)
                     .map(|o| super::candidates::label(o.submitted_at));
-                let accepted_fill_after_timeout = s.entry_timeouts.get(&cond.id).is_some_and(|t| {
-                    // P3's deadline bounds the wait for unfilled lots.
-                    let keep_p3_fill = !natural_ts.is_empty()
-                        && cond
-                            .frozen
-                            .as_ref()
-                            .is_some_and(|f| f.definition.strategy_id == super::candidates::p3::ID);
-                    t.order_ref == trade.order_ref
-                        && !order.trading_day.is_empty()
-                        && normalize_date_key(fill_day) == normalize_date_key(&order.trading_day)
-                        && (keep_p3_fill
-                            || s.trade_times[key]
-                                .is_within_order_window(order.submitted_at, t.deadline))
-                });
-                let entry_aborted =
-                    s.aborted_entries.contains(&cond.id) && !accepted_fill_after_timeout;
+                // An ordinary timeout cancels the unfilled remainder, not a
+                // broker-confirmed fill. Do not compare exchange seconds with
+                // the local submission clock to decide whether to flatten.
+                let entry_aborted = match s.entry_stops.get(&cond.id) {
+                    Some(EntryStop::Timeout(t)) => {
+                        let confirmed = t.order_ref == trade.order_ref
+                            && !natural_ts.is_empty()
+                            && !order.trading_day.is_empty()
+                            && normalize_date_key(fill_day) == normalize_date_key(&order.trading_day);
+                        if confirmed {
+                            tracing::info!(condition_id = %cond.id, order_ref = %trade.order_ref,
+                                broker_trade_time = %trade.trade_time, submitted_at = order.submitted_at,
+                                timeout_deadline = t.deadline,
+                                "入场超时后确认原委托成交，保留已成交持仓");
+                        }
+                        !confirmed
+                    }
+                    Some(EntryStop::Abort { .. }) => true,
+                    None => false,
+                };
                 if natural_ts.is_empty() && !s.positions.contains_key(&cond.id) {
                     s.unresolved_open_observed_at.insert(cond.id.clone(), self.now_utc().timestamp());
                 }
@@ -2318,12 +2368,14 @@ impl ExecutionEngine {
             let p = progress.get(id.as_str()).copied().unwrap_or_default();
             let closing = s.closes.contains_key(id);
             let pos = s.positions.get(id);
-            if !p.entry_unsettled {
-                // Only keep the exception while the broker still owes order or fill evidence.
-                durable_changed |= s.entry_timeouts.remove(id).is_some();
+            if !p.entry_unsettled && matches!(s.entry_stops.get(id), Some(EntryStop::Timeout(_))) {
+                // A terminal order may precede its trade report. Once all
+                // reported fills are reconciled, a new fill is exceptional.
+                s.entry_stops.insert(id.clone(), EntryStop::Abort { reason: "timeout_settled".into() });
+                durable_changed = true;
             }
             let volume =
-                if p.open_filled > 0 && !p.entry_unsettled && s.aborted_entries.contains(id) {
+                if p.open_filled > 0 && !p.entry_unsettled && s.entry_stopped(id) {
                 // Freeze the actual entry quantity after the remainder is cancelled.
                 // The original plan and sizing configuration remain frozen.
                     condition.volume.min(p.open_filled)
@@ -2471,7 +2523,7 @@ impl ExecutionEngine {
         }
         durable_changed |= !expired.is_empty();
         for id in expired {
-            s.abort_entry(&id);
+            s.abort_entry(&id, "plan_expired");
         }
         if durable_changed || s.persistence_error.is_some() || s.comparison.archive_error.is_some()
         {
@@ -2833,7 +2885,7 @@ impl ExecutionEngine {
                     .expires_at
                     .is_some_and(|t| self.now_utc().timestamp() > t)
             }) {
-                s.quote_observations_dirty |= s.abort_entry(&cond.id);
+                s.quote_observations_dirty |= s.abort_entry(&cond.id, "plan_expired");
                 if let Some(c) = s.conditions.get_mut(&cond.id).filter(|c| {
                     matches!(
                         c.state,
@@ -2888,7 +2940,7 @@ impl ExecutionEngine {
                         .expires_at
                         .is_none_or(|t| self.now_utc().timestamp() <= t)
                 })
-                && !s.aborted_entries.contains(&cond.id)
+                && !s.entry_stopped(&cond.id)
                 && s.entry_symbols_ready.contains(&cond.symbol)
             {
                 let hit = if cond
@@ -2999,10 +3051,10 @@ impl ExecutionEngine {
             let exposed = s.is_entry_exposed(&cond.id);
             if !exposed
                 && s.authorized_entries.contains(&cond.id)
-                && !s.aborted_entries.contains(&cond.id)
+                && !s.entry_stopped(&cond.id)
                 && stop_hit
             {
-                s.abort_entry(&cond.id);
+                s.abort_entry(&cond.id, "stop_before_entry");
                 let o = s.conditions.get_mut(&cond.id).unwrap();
                 o.state = ConditionState::Canceled;
                 o.note = "报单前行情已越过止损，终止本次入场".into();
@@ -3019,17 +3071,17 @@ impl ExecutionEngine {
             s.quote_observations_dirty |= r > pos.max_mfe_r || r < pos.max_mae_r;
             pos.max_mfe_r = pos.max_mfe_r.max(r);
             pos.max_mae_r = pos.max_mae_r.min(r);
-            if let Some(reason) = Self::crossed_protection(&pos, &q) {
+            let parameters = cond
+                .frozen
+                .as_ref()
+                .map(|f| &f.definition.parameters)
+                .unwrap_or(&serde_json::Value::Null);
+            if let Some(reason) = Self::crossed_protection(&pos, &q, parameters) {
                 must_persist |=
                     Self::latch_exit(&mut s, &cond.id, reason, pos.current_stop_price, true);
             }
             // Keep evaluating protection while a profit-taking order is working.
             {
-                let parameters = cond
-                    .frozen
-                    .as_ref()
-                    .map(|f| &f.definition.parameters)
-                    .unwrap_or(&serde_json::Value::Null);
                 let policy_id = cond
                     .frozen
                     .as_ref()
@@ -3079,13 +3131,25 @@ impl ExecutionEngine {
                 }
                 must_persist |= pos.current_stop_price != update.stop;
                 pos.current_stop_price = update.stop;
-                if super::policy::protection_reason(
-                    pos.lot1_closed,
-                    pos.fill_price,
-                    update.stop,
-                    sign,
-                    q.tick,
-                ) == "trailing"
+                let p4_locked = pos.origin.strategy_id == super::candidates::p4::ID
+                    && matches!(
+                        super::candidates::p4::protection_reason_at(
+                            &pos,
+                            update.stop,
+                            q.tick,
+                            parameters,
+                            pos.max_mfe_r,
+                        ),
+                        "trailing" | "s1_lock"
+                    );
+                if p4_locked
+                    || super::policy::protection_reason(
+                        pos.lot1_closed,
+                        pos.fill_price,
+                        update.stop,
+                        sign,
+                        q.tick,
+                    ) == "trailing"
                 {
                     s.quote_observations_dirty |= pos.trailing_grade < 2;
                     pos.trailing_grade = pos.trailing_grade.max(2);
@@ -3096,7 +3160,7 @@ impl ExecutionEngine {
                         &mut s,
                         &cond.id,
                         &reason,
-                        if reason == "trailing" || reason == "breakeven" {
+                        if matches!(reason.as_str(), "trailing" | "s1_lock" | "breakeven") {
                             update.stop
                         } else {
                             q.last
@@ -3151,12 +3215,32 @@ impl ExecutionEngine {
         Ok(quotes.is_empty())
     }
 
-    fn crossed_protection(pos: &ManagedPosition, quote: &ExecutionQuote) -> Option<&'static str> {
+    fn crossed_protection(
+        pos: &ManagedPosition,
+        quote: &ExecutionQuote,
+        parameters: &serde_json::Value,
+    ) -> Option<&'static str> {
         let sign = if pos.direction == "up" { 1.0 } else { -1.0 };
-        (pos.current_stop_price > 0.0 && (quote.last - pos.current_stop_price) * sign <= 0.0)
-            .then(|| super::policy::protection_reason(
-                pos.lot1_closed, pos.fill_price, pos.current_stop_price, sign, quote.tick,
+        if pos.current_stop_price <= 0.0 || (quote.last - pos.current_stop_price) * sign > 0.0 {
+            return None;
+        }
+        if pos.origin.strategy_id == super::candidates::p4::ID {
+            Some(super::candidates::p4::protection_reason_at(
+                pos,
+                pos.current_stop_price,
+                quote.tick,
+                parameters,
+                pos.max_mfe_r,
             ))
+        } else {
+            Some(super::policy::protection_reason(
+                pos.lot1_closed,
+                pos.fill_price,
+                pos.current_stop_price,
+                sign,
+                quote.tick,
+            ))
+        }
     }
 
     fn latch_delayed_protection(state: &mut ExecutionState, quote: &ExecutionQuote) -> bool {
@@ -3180,7 +3264,13 @@ impl ExecutionEngine {
                 if !exposed_at_tick {
                     return None;
                 }
-                let reason = Self::crossed_protection(pos, quote)?;
+                let parameters = state
+                    .conditions
+                    .get(&pos.condition_order_id)
+                    .and_then(|c| c.frozen.as_ref())
+                    .map(|f| &f.definition.parameters)
+                    .unwrap_or(&serde_json::Value::Null);
+                let reason = Self::crossed_protection(pos, quote, parameters)?;
                 Some((id.clone(), reason, pos.current_stop_price))
             })
             .collect();
@@ -3228,13 +3318,14 @@ impl ExecutionEngine {
                 c.frozen
                     .as_ref()
                     .is_some_and(|f| f.plan.expires_at.is_some_and(|t| now > t))
-                    && (!s.aborted_entries.contains(&c.id) || s.entry_timeouts.contains_key(&c.id))
+                    && (!s.entry_stopped(&c.id)
+                        || matches!(s.entry_stops.get(&c.id), Some(EntryStop::Timeout(_))))
             })
             .map(|c| c.id.clone())
             .collect::<Vec<_>>();
         if !expired.is_empty() {
             for id in expired {
-                s.abort_entry(&id);
+                s.abort_entry(&id, "plan_expired");
                 if let Some(c) = s.conditions.get_mut(&id).filter(|c| {
                     matches!(
                         c.state,
@@ -3277,7 +3368,7 @@ impl ExecutionEngine {
                 if o.reason.is_some()
                     || o.settled()
                     || o.reported_filled >= o.request.volume
-                    || s.aborted_entries.contains(&o.condition_id)
+                    || s.entry_stopped(&o.condition_id)
                 {
                     return None;
                 }
@@ -3302,8 +3393,7 @@ impl ExecutionEngine {
             })
             .collect::<Vec<_>>();
         for (id, timeout) in timed_out {
-            if s.aborted_entries.insert(id.clone()) {
-                s.entry_timeouts.insert(id.clone(), timeout);
+            if s.timeout_entry(&id, timeout) {
                 let has_position = s.positions.get(&id).is_some_and(|p| p.volume > 0);
                 if let Some(c) = s.conditions.get_mut(&id) {
                     c.note = "entry_timeout: 停止开仓并撤销未成交剩余量".into();
@@ -3334,7 +3424,7 @@ impl ExecutionEngine {
                     .map(|f| &f.execution)
                     .unwrap_or(&cfg);
                 let wait = frozen_cfg.order_wait_seconds.max(1) as i64;
-                let abort = o.reason.is_none() && s.aborted_entries.contains(&o.condition_id);
+                let abort = o.reason.is_none() && s.entry_stopped(&o.condition_id);
                 let superseded = o.reason.is_some()
                     && s.closes.get(&o.condition_id).is_some_and(|task| {
                         task.all && o.reason.as_deref() != Some(task.reason.as_str())
@@ -3427,7 +3517,7 @@ impl ExecutionEngine {
                 && rejected_entries.contains(&cond.id)
             {
                 let recorded = cond.state == ConditionState::Rejected
-                    && s.aborted_entries.contains(&cond.id)
+                    && s.entry_stopped(&cond.id)
                     && s.entry_decisions
                         .get(&cond.id)
                         .is_some_and(|decision| decision["reason"] == "broker_rejected");
@@ -3475,7 +3565,7 @@ impl ExecutionEngine {
                     || cfg.mode == ExecutionMode::MonitorOnly
                     || !s.entry_symbols_ready.contains(&cond.symbol)
                     || !s.authorized_entries.contains(&cond.id)
-                    || s.aborted_entries.contains(&cond.id)
+                    || s.entry_stopped(&cond.id)
                 // 暂时停用日内亏损熔断限制（后续如需重新启用，解开下方注释即可）：
                 // || (cfg.daily_loss_limit_r > 0.0 && s.loss_r >= cfg.daily_loss_limit_r)
                 {
@@ -3641,7 +3731,7 @@ impl ExecutionEngine {
                         continue;
                     }
                     Ok(total) if total <= filled => {
-                        s.abort_entry(&cond.id);
+                        s.abort_entry(&cond.id, "sizing_complete");
                         if total < filled {
                             Self::latch_exit(&mut s, &cond.id, "risk_budget", price, true);
                         }
@@ -3871,7 +3961,7 @@ impl ExecutionEngine {
             }
         }
         for id in expired {
-            s.abort_entry(&id);
+            s.abort_entry(&id, "bars_expired");
         }
         let ids = s
             .positions

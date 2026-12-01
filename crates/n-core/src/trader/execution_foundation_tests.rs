@@ -682,7 +682,7 @@ async fn timeout_without_price_change_cancels_remainder_and_survives_restart() {
         counter.requests.lock().unwrap().last().unwrap().0,
         "/order/cancel"
     );
-    assert!(e.state.lock().await.aborted_entries.contains(&id));
+    assert!(e.state.lock().await.entry_stopped(&id));
     assert_eq!(e.state.lock().await.positions[&id].volume, 1);
     drop(e);
     let mut e = counter.engine(ExecutionMode::FullAuto, 2);

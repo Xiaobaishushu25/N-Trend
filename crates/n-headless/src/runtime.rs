@@ -193,6 +193,7 @@ fn market_checkpoint(last: &mut i64, at: i64) -> Option<i64> {
 
 struct SignalRegistrationTarget {
     engine: Arc<n_core::trader::ExecutionEngine>,
+    strategy_id: String,
     created_at: Option<i64>,
     registered: std::collections::HashSet<i64>,
 }
@@ -475,6 +476,7 @@ pub async fn register_execution_signals(
         let registered = registered_event_ids(engine.list_conditions().await, &strategy_id);
         targets.push(SignalRegistrationTarget {
             engine,
+            strategy_id,
             created_at,
             registered,
         });
@@ -482,12 +484,15 @@ pub async fn register_execution_signals(
     let signals = signals
         .iter()
         .filter(|s| {
-            s.entry_score >= 2.5
-                && n_core::trader::candidates::parse_time(&s.warning_ts)
-                    .is_ok_and(|ts| ts >= not_before)
+            n_core::trader::candidates::parse_time(&s.warning_ts)
+                .is_ok_and(|ts| ts >= not_before)
                 && matches!(s.direction.as_str(), "up" | "down")
                 && enabled.iter().any(|e| e.code == s.symbol)
-                && targets.iter().any(|t| t.needs(s.id, &s.warning_ts))
+                && targets.iter().any(|t| {
+                    t.needs(s.id, &s.warning_ts)
+                        && (s.entry_score >= 2.5
+                            || t.strategy_id == n_core::trader::candidates::p4::ID)
+                })
         })
         .collect::<Vec<_>>();
     if signals.is_empty() {
@@ -513,6 +518,8 @@ pub async fn register_execution_signals(
             raw_bars.insert(code.clone(), rows);
         }
     }
+    let matched_models = signals.iter().map(|s| (*s).clone()).collect::<Vec<_>>();
+    let quality_by_event = n_core::quality::store::display(&ctx.db, &matched_models).await;
     for signal in signals {
         let Some(bars) = signal_bars
             .get(&signal.symbol)
@@ -556,13 +563,25 @@ pub async fn register_execution_signals(
                     signal.s1_price,
                 )
             });
+        let quality = quality_by_event.get(&signal.id);
+        let v3_clean = quality.and_then(|q| q.v3.as_ref().and_then(|v| v.v3_clean));
         for target in &targets {
             let engine = &target.engine;
-            if !target.needs(signal.id, &signal.warning_ts) || engine.paused().await {
+            if !target.needs(signal.id, &signal.warning_ts)
+                || engine.paused().await
+                || (signal.entry_score < 2.5
+                    && target.strategy_id != n_core::trader::candidates::p4::ID)
+            {
                 continue;
             }
             let mut payload = serde_json::to_value(signal).unwrap_or_default();
             payload["s1_wick_ratio"] = serde_json::json!(s1_wick_ratio);
+            if let Some(v3) = v3_clean {
+                payload["v3_clean"] = serde_json::json!(v3);
+            }
+            if let Some(q) = quality {
+                payload["quality"] = serde_json::to_value(q).unwrap_or_default();
+            }
             payload["source_evidence"] = payload.clone();
             payload["instrument_id"] = serde_json::json!(actual);
             payload["created_at_epoch"] = serde_json::json!(chrono::Utc::now().timestamp());
@@ -2191,11 +2210,13 @@ mod quote_delivery_tests {
         let definition = engine.definition().await;
         let first = SignalRegistrationTarget {
             engine: engine.clone(),
+            strategy_id: definition.strategy_id.clone(),
             created_at: None,
             registered: registered_event_ids(conditions.clone(), &definition.strategy_id),
         };
         let other = SignalRegistrationTarget {
             engine: registration_engine(),
+            strategy_id: String::new(),
             created_at: None,
             registered: Default::default(),
         };
@@ -2216,6 +2237,7 @@ mod quote_delivery_tests {
                 .timestamp();
         let target = SignalRegistrationTarget {
             engine: registration_engine(),
+            strategy_id: String::new(),
             created_at: Some(created),
             registered: Default::default(),
         };

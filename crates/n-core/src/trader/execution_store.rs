@@ -122,7 +122,7 @@ macro_rules! state_fields {
             comparison, p3_runner);
         $apply!(scalar_default: p3_stall, shadow_gap_since, shadow_market_checkpoint);
         $apply!(map: strategy_states, strategy_bars, conditions, positions, closes,
-            trade_times, fill_links, settlement_days, entry_timeouts, last_bars, overnight_snapshots, entry_funding_waits,
+            trade_times, fill_links, settlement_days, entry_timeouts, entry_stops, last_bars, overnight_snapshots, entry_funding_waits,
             quote_sequences, entry_trigger_sequences, symbol_slots, symbol_release_after,
             entry_decisions);
         $apply!(set: seen_trades, aborted_entries, authorized_entries, recorded_checkpoints);
@@ -152,11 +152,12 @@ impl ExecutionStore {
             source.is_some() || !backup.exists(),
             "执行状态标记丢失，保留原始备份并停止迁移"
         );
-        let expected: ExecutionState = source
+        let mut expected: ExecutionState = source
             .as_deref()
             .map(serde_json::from_slice)
             .transpose()?
             .unwrap_or_default();
+        expected.migrate_entry_stops();
         let source_hash = source
             .as_deref()
             .map(|bytes| blake3::hash(bytes).to_hex().to_string());
@@ -229,13 +230,12 @@ impl ExecutionStore {
         let previous = read_fields(&connection)?;
         let mut state = previous.clone();
         read_orders(&connection, &mut state, omit_settled_rules)?;
-        Ok((
-            Self {
-                connection,
-                previous,
-            },
-            state,
-        ))
+        let migrated = state.migrate_entry_stops();
+        let mut store = Self { connection, previous };
+        if migrated {
+            store.save(&state)?;
+        }
+        Ok((store, state))
     }
 
     pub(super) fn save(&mut self, state: &ExecutionState) -> Result<()> {
@@ -385,6 +385,7 @@ pub(super) fn export(state_path: &Path) -> Result<serde_json::Value> {
 fn read_state(connection: &Connection) -> Result<ExecutionState> {
     let mut state = read_fields(connection)?;
     read_orders(connection, &mut state, false)?;
+    state.migrate_entry_stops();
     Ok(state)
 }
 

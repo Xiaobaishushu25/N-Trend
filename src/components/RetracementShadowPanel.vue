@@ -65,7 +65,7 @@ interface Summary {
 }
 
 const environments = { real: '实盘', simnow: 'SimNow', paper: '模拟盘' }
-const strategyNames: Record<string, string> = { n_pattern: '原型', n_p2: 'P2', n_p3_v1: 'P3' }
+const strategyNames: Record<string, string> = { n_pattern: '原型', n_p2: 'P2', n_p3_v1: 'P3', n_p4_v1: 'P4' }
 const summary = ref<Summary>()
 const loading = ref(false)
 const error = ref('')

@@ -39,6 +39,7 @@ import {
   ExternalLink,
   Eye,
   Flame,
+  History,
   InfoCircle,
   LayersSubtract,
   Pencil,
@@ -46,6 +47,7 @@ import {
   ShieldCheck,
   Target,
   Trash,
+  X,
 } from '@vicons/tabler'
 import { useLiveTraderStore } from '../stores/liveTrader'
 import StrategyComparisonPanel from '../components/StrategyComparisonPanel.vue'
@@ -134,6 +136,28 @@ const closeAlertType = computed(() => {
   if (closeRows.value.some(row => ['blocked', 'cancel_unconfirmed', 'rejected'].includes(row.status))) return 'warning'
   if (requestedPositionsClosed.value && !closeRows.value.length) return 'success'
   return 'info'
+})
+
+const closeStatusBadgeText = computed(() => {
+  if (trader.closeRequest?.status === 'submitting') return '正在提交'
+  if (trader.closeRequest?.status === 'failed') return '请求未确认'
+  if (requestedPositionsClosed.value && !closeRows.value.length) return '已全部平仓'
+  if (!closeRows.value.length && trader.closeRequest?.positionIds?.length === 0) return '无需平仓'
+  if (closeRows.value.some(row => ['blocked', 'cancel_unconfirmed', 'rejected'].includes(row.status))) return '异常待核'
+  if (closeRows.value.length) return '执行平仓中'
+  return '处理中'
+})
+
+function handleDismissCloseProgress() {
+  trader.closeRequest = null
+  trader.closeProgress = []
+}
+
+const currentStrategyOverviewItems = computed(() => {
+  if (!trader.currentStrategy) return []
+  const overview = strategyOverview(trader.currentStrategy, trader.config)
+  if (!overview) return []
+  return overview.split(' · ').map(s => s.trim()).filter(Boolean)
 })
 
 // 平仓流水分页与统计状态
@@ -298,9 +322,11 @@ const exitReasonOptions = [
   { label: '🎯 P3 首手 S1 止盈', value: 'p3_first_s1' },
   { label: '🎯 P3 首手 1R 止盈', value: 'p3_first_1r' },
   { label: '🎯 第一手 1.0R 止盈', value: 'target_1r' },
-  { label: '📈 第二手阶梯追踪', value: 'trailing' },
+  { label: '📈 追踪移动止盈', value: 'trailing' },
+  { label: '🔒 S1 锁盈保护退出', value: 's1_lock' },
   { label: '🛡️ 成本线保本出场', value: 'breakeven' },
   { label: '🛑 初始硬止损', value: 'stop' },
+  { label: '🛡️ 软无跟随紧止损', value: 'no_follow_stop' },
   { label: '⚠️ 第5根无跟随离场', value: 'no_follow' },
   { label: '⏳ 60根Bar超时出场', value: 'time_exit' },
   { label: '🏁 原形态目标S1', value: 'target_s1' },
@@ -535,6 +561,8 @@ interface StrategyNoteMeta {
 
 const STRATEGY_NOTE_MAP: Record<string, StrategyNoteMeta> = {
   zero_volume_at_price: { category: '金额风控', text: '拟报价格下允许手数为零', tooltip: '按当前拟报价格复核后没有可批准的开仓手数，本次信号终止。' },
+  v3_score_below_min: { category: 'V3 评分筛选', text: 'V3-Clean 综合评分未达门槛', tooltip: '该信号按 score_v3 计算的 V3-Clean 综合评分低于 P4 设定的准入下限。' },
+  v3_clean_unavailable: { category: 'V3 评分筛选', text: 'V3-Clean 评分数据不可用', tooltip: '预警产生时未能取得完整的 V3-Clean 特征或分值，P4 保守跳过该信号。' },
   s1_wick_at_least_half: { category: '入场筛选', text: 'S1 目标侧影线达到 50%', tooltip: '按拟报限价判断执行目标为 S1。做多看上影线，做空看下影线，影线占 S1 K 线振幅至少 50% 时拦截开仓。' },
   contract_rollover: { category: '换月保护', text: '主力合约已切换，撤销待开仓单', tooltip: '待开仓信号绑定的实际合约与当前主力合约不同，撤销剩余开仓意图。' },
   delivery_month: { category: '合约过滤', text: '避开交割月及过期合约', tooltip: 'P3 主动限制交割月及已过期月份合约开仓。' },
@@ -687,7 +715,9 @@ function getNoteTooltip(note?: string | null): string {
       target_1r: '【+1.0R第1止盈位】浮盈达到1倍初始风险目标。若是1手则全平落袋；若是多手则平第1手止盈，并将剩余持仓止损线自动移至开仓成本线保本。',
       breakeven: '【成本保护离场】首手成交后，余仓触及成本保护线，系统发起平仓；实际盈亏按成交价格和费用计算。',
       trailing: '【追踪移动止盈】浮盈大幅扩大后，动态保护线随最高点持续跟进；当价格自高位回撤触及移动止损线时平仓，锁住大部分趋势波段利润。',
+      s1_lock: '【S1 锁盈保护离场】持仓触及结构目标后未立即全平，按比例锁定部分浮盈；随后行情回撤触及锁盈线时全平兑现。',
       target_s1: '【结构阻力位止盈】行情冲刺触及前高/前低或战略结构位 S1，完成既定目标，全平获利了结。',
+      no_follow_stop: '【软无跟随紧止损】开仓满5根15m K线最大浮盈不足0.5R后，已将止损收紧至-0.60R；行情触及该收紧止损线，控损离场。',
       no_follow: '【动能衰竭离场】开仓后持有满5根K线但最大浮盈依然小于0.5R，显示突破缺乏跟进动能、走势停滞，主动平仓微利或微损离场，释放资金槽位。',
       time_exit: '【时间窗口离场】持仓达到策略设定的时间周期上限（60根K线），强制退出，防范陷入无序震荡。',
       pre_close: '【日盘收盘避险】临近日盘收盘，主动平仓离场，规避休市期间外部市场异动带来的跳空风险。',
@@ -782,8 +812,12 @@ function exitReasonBadge(reason: string) {
       return { text: '📈 追踪止盈', type: 'success' as const, tip: '回撤触及追踪止损线；当前规则为1.6R起按最高浮盈回撤0.8R连续追踪' }
     case 'breakeven':
       return { text: '🛡️ 成本线保护出场', type: 'info' as const, tip: '余仓触及成本保护线后平仓，实际盈亏按成交价格及费用计算' }
+    case 's1_lock':
+      return { text: '🔒 S1 锁盈退出', type: 'success' as const, tip: '到达 S1 目标后按 0.7T 锁定利润，回撤触及锁盈线全平兑现' }
     case 'stop':
       return { text: '🛑 触及初始止损', type: 'error' as const, tip: '触及 -1.0R 初始硬止损点' }
+    case 'no_follow_stop':
+      return { text: '🛡️ 软无跟随止损', type: 'warning' as const, tip: '第5根K线浮盈不足0.5R后已收紧止损至-0.60R，触发控损平仓' }
     case 'no_follow':
       return { text: '⚠️ 无跟随出场', type: 'warning' as const, tip: '入场第 5 根 K 线浮盈不足 0.5R 提前离场' }
     case 'time_exit':
@@ -1020,48 +1054,139 @@ function getSlippageInfo(fillPrice: number, plannedPrice?: number | null, direct
         </div>
       </div>
 
-      <div v-if="trader.currentStrategy" class="strategy-status-line">
-        <strong>当前策略</strong>
-        <n-tag size="small" type="info">{{ revisionLabels[activeRevisionKey || ''] }}</n-tag>
-        <span>{{ strategyOverview(trader.currentStrategy, trader.config) }}</span>
-        <n-tag v-if="positionRevisions.oldPositions" size="small" type="warning">
-          旧版持仓 {{ positionRevisions.oldPositions }} 笔
-        </n-tag>
-        <n-button size="small" text type="primary" @click="openRevisions()">策略变更历史</n-button>
+      <!-- 策略配置与版本元信息横条 -->
+      <div v-if="trader.currentStrategy" class="strategy-meta-bar">
+        <div class="strat-meta-main">
+          <div class="strat-title-tag">
+            <n-icon :component="Target" :size="13" />
+            <span>当前策略</span>
+          </div>
+          <span class="strat-version-badge" :title="activeRevisionKey || ''">
+            {{ revisionLabels[activeRevisionKey || ''] || '默认配置' }}
+          </span>
+
+          <div v-if="currentStrategyOverviewItems.length" class="strat-params-group">
+            <span
+              v-for="(item, idx) in currentStrategyOverviewItems"
+              :key="idx"
+              class="strat-param-chip font-num"
+            >
+              {{ item }}
+            </span>
+          </div>
+
+          <span v-if="positionRevisions.oldPositions" class="strat-old-alert" title="当前存在按历史策略版本执行开仓的活跃持仓">
+            <n-icon :component="AlertTriangle" :size="12" />
+            旧版持仓 {{ positionRevisions.oldPositions }} 笔
+          </span>
+        </div>
+
+        <button
+          type="button"
+          class="strat-history-btn"
+          title="查看该实例的策略变更历史与各版本配置快照"
+          @click="openRevisions()"
+        >
+          <n-icon :component="History" :size="13" />
+          <span>策略变更历史</span>
+        </button>
       </div>
 
-      <n-alert
+      <!-- 平仓执行进度监控卡片 -->
+      <div
         v-if="trader.closeRequest || closeRows.length"
-        class="close-progress"
-        title="平仓进度"
-        :type="closeAlertType"
+        class="close-monitor-card"
+        :class="['is-' + closeAlertType, { 'is-active': closeRows.length > 0 || trader.closeRequest?.status === 'submitting' }]"
         role="status"
+        aria-live="polite"
       >
-        <div v-if="trader.closeRequest?.status === 'submitting'">正在提交平仓请求…</div>
-        <div v-else-if="trader.closeRequest?.status === 'failed'">
-          平仓请求未确认。{{ trader.closeRequest.error }}
-        </div>
-        <div v-else-if="!closeRows.length && trader.closeRequest?.positionIds?.length === 0">受理时没有需要平的托管持仓。</div>
-        <div v-else-if="!closeRows.length && requestedPositionsClosed">本次托管持仓已归零。</div>
-        <div v-else-if="trader.closeRequest?.status === 'accepted' && !closeRows.length">
-          {{ trader.closeRequest.positionIds ? '平仓请求已受理，等待交易状态更新。' : '平仓请求已受理，服务端未返回进度明细，请查看委托记录。' }}
-        </div>
-        <template v-if="closeRows.length">
-          <div v-if="!trader.bridgeOnline">连接已断开，以下为最后一次收到的进度。</div>
-          <div class="close-progress-summary">
-            待平 {{ closeTotals.remaining }} 手 · 委托占用 {{ closeTotals.reserved }} 手 · 未占用 {{ closeTotals.unreserved }} 手
+        <div class="close-card-header">
+          <div class="close-card-title-group">
+            <div class="close-status-icon-box">
+              <n-spin v-if="trader.closeRequest?.status === 'submitting'" :size="14" />
+              <n-icon v-else-if="closeAlertType === 'error'" :component="CircleX" :size="16" class="icon-error" />
+              <n-icon v-else-if="closeAlertType === 'success'" :component="CircleCheck" :size="16" class="icon-success" />
+              <n-icon v-else-if="closeAlertType === 'warning'" :component="AlertTriangle" :size="16" class="icon-warning" />
+              <span v-else class="close-pulse-dot" />
+            </div>
+            <span class="close-card-title">平仓进度</span>
+            <span class="close-state-badge" :class="'badge-' + closeAlertType">
+              {{ closeStatusBadgeText }}
+            </span>
           </div>
-          <ul class="close-progress-list">
-            <li v-for="row in closeRows" :key="row.position_id">
-              <span class="font-num">{{ row.instrument_id }}</span>
-              {{ row.direction === 'up' ? '卖平' : '买平' }} {{ row.remaining }} 手
-              · {{ closeStatusLabels[row.status] }}
-              <span v-if="row.order_ref"> · 委托号 {{ row.order_ref }}</span>
-              <div v-if="row.detail">{{ row.detail }}</div>
-            </li>
-          </ul>
-        </template>
-      </n-alert>
+
+          <div v-if="closeRows.length" class="close-stats-chips">
+            <span class="close-stat-chip chip-remaining">
+              待平 <strong class="font-num">{{ closeTotals.remaining }}</strong> 手
+            </span>
+            <span class="close-stat-chip chip-reserved">
+              委托占用 <strong class="font-num">{{ closeTotals.reserved }}</strong> 手
+            </span>
+            <span class="close-stat-chip chip-unreserved" :class="{ 'is-warn': closeTotals.unreserved > 0 }">
+              未占用 <strong class="font-num">{{ closeTotals.unreserved }}</strong> 手
+            </span>
+          </div>
+
+          <div class="close-card-actions">
+            <span v-if="!trader.bridgeOnline" class="close-offline-warning font-num">
+              连接已断开，显示最后进度
+            </span>
+            <button
+              type="button"
+              class="close-dismiss-btn"
+              title="关闭平仓进度卡片"
+              @click="handleDismissCloseProgress"
+            >
+              <n-icon :component="X" :size="14" />
+            </button>
+          </div>
+        </div>
+
+        <div class="close-card-content">
+          <div v-if="trader.closeRequest?.status === 'submitting'" class="close-message-row">
+            <span class="close-text-muted">正在向柜台提交批量平仓请求，等待确认…</span>
+          </div>
+          <div v-else-if="trader.closeRequest?.status === 'failed'" class="close-message-row is-error">
+            <span class="font-bold">平仓请求未确认：</span>
+            <span>{{ trader.closeRequest.error }}</span>
+          </div>
+          <div v-else-if="!closeRows.length && trader.closeRequest?.positionIds?.length === 0" class="close-message-row">
+            <span>受理时没有需要平仓的托管持仓。</span>
+          </div>
+          <div v-else-if="!closeRows.length && requestedPositionsClosed" class="close-message-row is-success">
+            <n-icon :component="CircleCheck" :size="14" />
+            <span>本次托管持仓已成功全部平仓归零。</span>
+          </div>
+          <div v-else-if="trader.closeRequest?.status === 'accepted' && !closeRows.length" class="close-message-row">
+            <span>{{ trader.closeRequest.positionIds ? '平仓请求已受理，正在等待交易状态更新…' : '平仓请求已受理，服务端未返回进度明细，请查看委托记录。' }}</span>
+          </div>
+
+          <div v-if="closeRows.length" class="close-tasks-list">
+            <div
+              v-for="row in closeRows"
+              :key="row.position_id"
+              class="close-task-chip"
+              :class="'status-' + row.status"
+            >
+              <span class="task-symbol-badge font-num">{{ row.instrument_id }}</span>
+              <span class="task-action-badge font-num" :class="row.direction === 'up' ? 'action-sell' : 'action-buy'">
+                {{ row.direction === 'up' ? '卖平' : '买平' }}
+                <strong>{{ row.remaining }}</strong> 手
+              </span>
+              <span class="task-status-text">
+                <span class="task-status-indicator" :class="'indicator-' + row.status" />
+                {{ closeStatusLabels[row.status] || row.status }}
+              </span>
+              <span v-if="row.order_ref" class="task-order-pill font-num">
+                委托 #{{ row.order_ref }}
+              </span>
+              <span v-if="row.detail" class="task-detail-pill">
+                {{ row.detail }}
+              </span>
+            </div>
+          </div>
+        </div>
+      </div>
 
       <!-- 2. SimNow 真实账户资金横条（白色卡片条，大字号高清晰度） -->
       <div class="account-strip">
@@ -2162,26 +2287,471 @@ function getSlippageInfo(fillPrice: number, plannedPrice?: number | null, direct
 </template>
 
 <style scoped>
-.strategy-status-line {
+/* ==========================================================================
+   策略配置与版本元信息横条 (Strategy Meta Bar)
+   ========================================================================== */
+.strategy-meta-bar {
   display: flex;
-  flex-wrap: wrap;
   align-items: center;
-  gap: 6px 10px;
-  margin-top: 8px;
-  font-size: 12px;
-}
-.close-progress {
-  margin-bottom: 12px;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  background: #f8fafc;
+  border: 1px solid #e2e8f0;
+  border-radius: 6px;
+  padding: 5px 10px;
+  margin-bottom: 8px;
+  transition: all 0.15s ease-in-out;
 }
 
-.close-progress-summary {
+.strategy-meta-bar:hover {
+  border-color: #cbd5e1;
+  background: #f1f5f9;
+}
+
+.strat-meta-main {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 8px;
+}
+
+.strat-title-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  font-weight: 700;
+  color: #334155;
+  background: #e2e8f0;
+  padding: 2px 7px;
+  border-radius: 4px;
+  letter-spacing: 0.2px;
+}
+
+.strat-version-badge {
+  display: inline-flex;
+  align-items: center;
+  font-size: 11px;
+  font-weight: 600;
+  color: #1d4ed8;
+  background: #eff6ff;
+  border: 1px solid #bfdbfe;
+  padding: 2px 8px;
+  border-radius: 4px;
+  line-height: 1.3;
+}
+
+.strat-params-group {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.strat-param-chip {
+  display: inline-flex;
+  align-items: center;
+  background: #ffffff;
+  border: 1px solid #e2e8f0;
+  color: #475569;
+  font-size: 11px;
+  font-weight: 500;
+  padding: 2px 7px;
+  border-radius: 4px;
+  line-height: 1.35;
+  white-space: nowrap;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.02);
+}
+
+.strat-old-alert {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  font-weight: 600;
+  color: #b45309;
+  background: #fef3c7;
+  border: 1px solid #fde68a;
+  padding: 2px 8px;
+  border-radius: 4px;
+  animation: pulse-warn 2.5s infinite ease-in-out;
+}
+
+@keyframes pulse-warn {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.8; }
+}
+
+.strat-history-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  background: #ffffff;
+  border: 1px solid #cbd5e1;
+  color: #2563eb;
+  font-size: 11px;
+  font-weight: 600;
+  padding: 3px 9px;
+  border-radius: 4px;
+  cursor: pointer;
+  transition: all 0.15s ease-in-out;
+  white-space: nowrap;
+}
+
+.strat-history-btn:hover {
+  background: #eff6ff;
+  border-color: #3b82f6;
+  color: #1d4ed8;
+  box-shadow: 0 1px 3px rgba(37, 99, 235, 0.15);
+}
+
+/* ==========================================================================
+   平仓执行进度监控卡片 (Close Progress Monitor Card)
+   ========================================================================== */
+.close-monitor-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  background: #ffffff;
+  border: 1px solid #bfdbfe;
+  border-left: 4px solid #3b82f6;
+  border-radius: 6px;
+  padding: 7px 12px;
+  margin-bottom: 8px;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.04);
+  transition: all 0.2s ease-in-out;
+}
+
+.close-monitor-card.is-info {
+  background: #f8fafc;
+  border-color: #cbd5e1;
+  border-left-color: #3b82f6;
+}
+
+.close-monitor-card.is-warning {
+  background: #fffdf5;
+  border-color: #fde68a;
+  border-left-color: #f59e0b;
+}
+
+.close-monitor-card.is-error {
+  background: #fef8f8;
+  border-color: #fecaca;
+  border-left-color: #ef4444;
+}
+
+.close-monitor-card.is-success {
+  background: #f6fdf9;
+  border-color: #bbf7d0;
+  border-left-color: #10b981;
+}
+
+.close-card-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+}
+
+.close-card-title-group {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.close-status-icon-box {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.close-pulse-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #3b82f6;
+  box-shadow: 0 0 0 rgba(59, 130, 246, 0.4);
+  animation: close-pulse 1.8s infinite ease-in-out;
+}
+
+@keyframes close-pulse {
+  0% { transform: scale(0.9); box-shadow: 0 0 0 0 rgba(59, 130, 246, 0.6); }
+  70% { transform: scale(1.1); box-shadow: 0 0 0 5px rgba(59, 130, 246, 0); }
+  100% { transform: scale(0.9); box-shadow: 0 0 0 0 rgba(59, 130, 246, 0); }
+}
+
+.close-card-title {
+  font-size: 12px;
+  font-weight: 700;
+  color: #0f172a;
+  letter-spacing: 0.2px;
+}
+
+.close-state-badge {
+  display: inline-flex;
+  align-items: center;
+  font-size: 11px;
+  font-weight: 600;
+  padding: 1px 7px;
+  border-radius: 4px;
+}
+
+.badge-info {
+  background: #eff6ff;
+  color: #1d4ed8;
+  border: 1px solid #bfdbfe;
+}
+
+.badge-warning {
+  background: #fef3c7;
+  color: #b45309;
+  border: 1px solid #fde68a;
+}
+
+.badge-error {
+  background: #fee2e2;
+  color: #b91c1c;
+  border: 1px solid #fca5a5;
+}
+
+.badge-success {
+  background: #dcfce7;
+  color: #15803d;
+  border: 1px solid #86efac;
+}
+
+.close-stats-chips {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.close-stat-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  font-size: 11px;
+  color: #475569;
+  background: #ffffff;
+  border: 1px solid #e2e8f0;
+  padding: 2px 7px;
+  border-radius: 4px;
+  line-height: 1.3;
+}
+
+.close-stat-chip.chip-remaining strong {
+  color: #dc2626;
+  font-weight: 700;
+}
+
+.close-stat-chip.chip-reserved strong {
+  color: #2563eb;
+  font-weight: 700;
+}
+
+.close-stat-chip.chip-unreserved strong {
+  color: #475569;
+  font-weight: 700;
+}
+
+.close-stat-chip.chip-unreserved.is-warn {
+  border-color: #fde68a;
+  background: #fffbeb;
+}
+
+.close-stat-chip.chip-unreserved.is-warn strong {
+  color: #d97706;
+}
+
+.close-card-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.close-offline-warning {
+  font-size: 11px;
+  color: #b45309;
+  background: #fef3c7;
+  border: 1px solid #fde68a;
+  padding: 1px 6px;
+  border-radius: 3px;
+}
+
+.close-dismiss-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  border: none;
+  background: transparent;
+  color: #94a3b8;
+  border-radius: 4px;
+  cursor: pointer;
+  transition: all 0.15s ease-in-out;
+}
+
+.close-dismiss-btn:hover {
+  background: #e2e8f0;
+  color: #334155;
+}
+
+.close-card-content {
+  font-size: 12px;
+}
+
+.close-message-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 0;
+  color: #334155;
+}
+
+.close-message-row.is-error {
+  color: #b91c1c;
+}
+
+.close-message-row.is-success {
+  color: #15803d;
   font-weight: 600;
 }
 
-.close-progress-list {
-  margin: 6px 0 0;
-  padding-inline-start: 20px;
-  overflow-wrap: anywhere;
+.close-text-muted {
+  color: #64748b;
+}
+
+.close-tasks-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 2px;
+}
+
+.close-task-chip {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 8px;
+  background: #ffffff;
+  border: 1px solid #cbd5e1;
+  border-radius: 4px;
+  padding: 4px 8px;
+  font-size: 11px;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.02);
+  transition: all 0.15s ease-in-out;
+}
+
+.close-task-chip:hover {
+  border-color: #94a3b8;
+}
+
+.task-symbol-badge {
+  font-weight: 700;
+  color: #0f172a;
+  background: #f1f5f9;
+  border: 1px solid #e2e8f0;
+  padding: 1px 6px;
+  border-radius: 3px;
+  font-size: 11px;
+  letter-spacing: 0.3px;
+}
+
+.task-action-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 1px 6px;
+  border-radius: 3px;
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.action-sell {
+  color: #0369a1;
+  background: #f0f9ff;
+  border: 1px solid #bae6fd;
+}
+
+.action-buy {
+  color: #b45309;
+  background: #fffbeb;
+  border: 1px solid #fde68a;
+}
+
+.task-status-text {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: #475569;
+  font-weight: 500;
+}
+
+.task-status-indicator {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #94a3b8;
+}
+
+.indicator-working,
+.indicator-waiting_quote,
+.indicator-waiting_submit,
+.indicator-waiting_broker,
+.indicator-waiting_ack,
+.indicator-waiting_cancel,
+.indicator-waiting_fills {
+  background: #3b82f6;
+  animation: task-pulse 1.5s infinite;
+}
+
+.indicator-cancel_unconfirmed,
+.indicator-blocked {
+  background: #f59e0b;
+}
+
+.indicator-rejected {
+  background: #ef4444;
+}
+
+@keyframes task-pulse {
+  0% { transform: scale(0.9); opacity: 0.6; }
+  50% { transform: scale(1.2); opacity: 1; }
+  100% { transform: scale(0.9); opacity: 0.6; }
+}
+
+.task-order-pill {
+  color: #64748b;
+  background: #f8fafc;
+  border: 1px solid #e2e8f0;
+  padding: 1px 5px;
+  border-radius: 3px;
+  font-size: 10px;
+}
+
+.task-detail-pill {
+  color: #b45309;
+  background: #fffbeb;
+  border: 1px solid #fde68a;
+  padding: 1px 5px;
+  border-radius: 3px;
+  font-size: 10px;
+}
+
+.icon-error {
+  color: #ef4444;
+}
+
+.icon-warning {
+  color: #f59e0b;
+}
+
+.icon-success {
+  color: #10b981;
 }
 .orders-toolbar {
   display: flex;

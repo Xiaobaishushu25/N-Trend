@@ -78,8 +78,29 @@ async fn deliver_registration(
     ctx: &Arc<ServerContext>,
     e: &pattern_events::Model,
 ) -> Result<DeliveryResult> {
-    if e.entry_score < 2.5 || !matches!(e.direction.as_str(), "up" | "down") {
+    if !matches!(e.direction.as_str(), "up" | "down") {
         return Ok(DeliveryResult::Skipped);
+    }
+    if e.entry_score < 2.5 {
+        let has_p4 = if let Some(manager) = ctx.instances.get() {
+            let mut found = false;
+            for runtime in manager.all().await {
+                if !runtime.engine.paused().await
+                    && runtime.engine.definition().await.strategy_id
+                        == n_core::trader::candidates::p4::ID
+                {
+                    found = true;
+                    break;
+                }
+            }
+            found
+        } else {
+            ctx.execution_engine.definition().await.strategy_id
+                == n_core::trader::candidates::p4::ID
+        };
+        if !has_p4 {
+            return Ok(DeliveryResult::Skipped);
+        }
     }
     let Some(age) = age_seconds(e) else {
         return Ok(DeliveryResult::Skipped);
@@ -115,6 +136,9 @@ async fn deliver_registration(
     let Some(manager) = ctx.instances.get() else {
         let engine = &ctx.execution_engine;
         let strategy_id = engine.definition().await.strategy_id;
+        if strategy_id != n_core::trader::strategy::N_STRATEGY || e.entry_score < 2.5 {
+            return Ok(DeliveryResult::Done);
+        }
         let registered = registered_event_ids(engine.list_conditions().await, &strategy_id);
         return if registered.contains(&e.id) {
             Ok(DeliveryResult::Done)
@@ -128,7 +152,7 @@ async fn deliver_registration(
             continue;
         }
         let strategy_id = runtime.engine.definition().await.strategy_id;
-        if strategy_id != n_core::trader::strategy::N_STRATEGY {
+        if strategy_id != n_core::trader::strategy::N_STRATEGY || e.entry_score < 2.5 {
             continue;
         }
         if runtime.engine.paused().await {

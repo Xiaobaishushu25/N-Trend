@@ -8,8 +8,9 @@ function setup({ p3V4 = false } = {}) {
   const preset = { label: 'P2', definition: { strategy_id: 'n_p2', code_version: '1', revision: '1', exit_policy: 'p2_fixed_exit_v1', sizing_policy: 'candidate_one_lot_v1', parameters: { fees: { id: 'frozen' }, calendar: { id: 'frozen-calendar' } } } }
   const p2v2Preset = { label: 'P2 V2', definition: { strategy_id: 'n_p2', code_version: '2', revision: '1', exit_policy: 'p2_fixed_exit_v1', sizing_policy: 'candidate_one_lot_v1', parameters: { fees: { id: 'frozen' }, calendar: { id: 'frozen-calendar' } } } }
   const p3Preset = { label: p3V4 ? 'P3 V4' : 'P3', definition: { strategy_id: 'n_p3_v1', code_version: p3V4 ? '4' : '3', revision: '1', exit_policy: 'p3_exit_v1', sizing_policy: 'risk_budget_v1', parameters: { fees: { id: 'p3-fees' }, calendar: { id: 'p3-calendar' }, risk_budget_yuan: 600, max_lots: p3V4 ? 1 : 2, exit_mode: 'fixed_s1', min_net_rr: 1, entry_cutoffs: {} } } }
+  const p4Preset = { label: 'P4 V1', definition: { strategy_id: 'n_p4_v1', code_version: '1', revision: '1', exit_policy: 'p4_exit_v1', sizing_policy: 'p4_risk_budget_v1', parameters: { fees: { id: 'p4-fees' }, calendar: { id: 'p4-calendar' }, risk_budget_yuan: 600, max_lots: 1, min_v3_clean: 38, min_net_rr: 1, max_target_atr: 3.5, no_follow_stop_r: -0.6, s1_lock_ratio: 0.7, trail_activate_r: 1.8, trail_distance_r: 0.8, entry_cutoffs: {} } } }
   const calls = []
-  const trader = { instanceCatalog: { instances: [], modules: { presets: [preset, p2v2Preset, p3Preset] } }, selectedInstanceId: 'default',
+  const trader = { instanceCatalog: { instances: [], modules: { presets: [preset, p2v2Preset, p3Preset, p4Preset] } }, selectedInstanceId: 'default',
     async loadInstances() {}, async selectInstance(id) { this.selectedInstanceId = id } }
   const context = { exports: {}, Date, console, crypto: { randomUUID: () => 'fixture' }, defineEmits: () => () => {},
     require(name) {
@@ -23,7 +24,7 @@ function setup({ p3V4 = false } = {}) {
       throw Error(name)
     } }
   const source = fs.readFileSync('src/components/TraderInstancesPanel.vue', 'utf8').match(/<script setup lang="ts">([\s\S]*?)<\/script>/)[1]
-  const compiled = ts.transpileModule(source + '\nexport { applyPreset, strategy, parameters, config, createPreset, contracts, create, kind, error, dialogError, formatErrorMessage, p3ExitMode, p3Budget, p3MaxLots, p3MinNetRr, lockP3V4Parameters };', { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } })
+  const compiled = ts.transpileModule(source + '\nexport { applyPreset, strategy, parameters, config, createPreset, contracts, create, kind, error, dialogError, formatErrorMessage, p3ExitMode, p3Budget, p3MaxLots, p3MinNetRr, lockP3V4Parameters, isP4, p4MinV3Clean, p4MaxTargetAtr, p4NoFollowStopR, p4S1LockRatio, p4TrailActivateR, p4TrailDistanceR };', { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } })
   vm.runInNewContext(compiled.outputText, context)
   return { ui: context.exports, trader, preset, p3Preset, calls }
 }
@@ -136,4 +137,49 @@ test('creation failure scopes error to dialogError and provides friendly 422 exp
   const formatted422 = ui.formatErrorMessage('服务端返回错误状态码: 422 Unprocessable Entity')
   assert.match(formatted422, /422 Unprocessable Entity/)
   assert.match(formatted422, /BrokerID/)
+})
+
+test('P4 V1 creation and parameter controls preserve paired V3-Clean and S1-lock defaults', async () => {
+  const { ui, calls } = setup()
+  ui.config.value = { mode: 'MonitorOnly', order_wait_seconds: 9 }
+  ui.applyPreset('n_p4_v1')
+  assert.equal(ui.strategy.value.exit_policy, 'p4_exit_v1')
+  assert.equal(ui.strategy.value.sizing_policy, 'p4_risk_budget_v1')
+  assert.equal(ui.config.value.order_wait_seconds, 3)
+  assert.equal(ui.isP4.value, true)
+  ui.p4MinV3Clean.value = 40
+  ui.p3MinNetRr.value = 1.2
+  ui.p4MaxTargetAtr.value = 3.2
+  ui.p4NoFollowStopR.value = -0.55
+  ui.p4S1LockRatio.value = 0.75
+  ui.p4TrailActivateR.value = 2.0
+  ui.p4TrailDistanceR.value = 0.9
+  const params = JSON.parse(ui.parameters.value)
+  assert.equal(params.min_v3_clean, 40)
+  assert.equal(params.min_net_rr, 1.2)
+  assert.equal(params.max_target_atr, 3.2)
+  assert.equal(params.no_follow_stop_r, -0.55)
+  assert.equal(params.s1_lock_ratio, 0.75)
+  assert.equal(params.trail_activate_r, 2.0)
+  assert.equal(params.trail_distance_r, 0.9)
+
+  ui.createPreset.value = 'n_p4_v1'
+  ui.contracts.value = [{ symbol: 'rb2701', multiplier: '10', margin: '10', open: '3', close: '3', today: '3' }]
+  await ui.create()
+  assert.equal(calls.length, 1)
+  const payload = calls[0][2]
+  assert.equal(payload.strategy.strategy_id, 'n_p4_v1')
+  assert.equal(payload.strategy.code_version, '1')
+  assert.equal(payload.strategy.exit_policy, 'p4_exit_v1')
+  assert.equal(payload.strategy.sizing_policy, 'p4_risk_budget_v1')
+  assert.equal(payload.strategy.parameters.min_v3_clean, 38)
+  assert.equal(payload.strategy.parameters.min_net_rr, 1)
+  assert.equal(payload.strategy.parameters.max_target_atr, 3.5)
+  assert.equal(payload.strategy.parameters.no_follow_stop_r, -0.6)
+  assert.equal(payload.strategy.parameters.s1_lock_ratio, 0.7)
+  assert.equal(payload.strategy.parameters.trail_activate_r, 1.8)
+  assert.equal(payload.strategy.parameters.trail_distance_r, 0.8)
+  assert.equal(payload.strategy.parameters.max_lots, 1)
+  assert.equal(payload.config.order_wait_seconds, 3)
+  assert.equal(payload.config.mode, 'SemiAuto')
 })

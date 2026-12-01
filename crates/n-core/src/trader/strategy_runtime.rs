@@ -194,7 +194,7 @@ impl ExecutionEngine {
         id: &str,
         reason: &str,
     ) -> &'a mut serde_json::Value {
-        s.abort_entry(id);
+        s.abort_entry(id, reason);
         if let Some(c) = s.conditions.get_mut(id) {
             c.state = if reason == "invalidated" {
                 ConditionState::Invalidated
@@ -293,7 +293,7 @@ impl ExecutionEngine {
                         && (!matches!(o.phase, OrderPhase::Terminal | OrderPhase::Rejected)
                             || o.filled < o.reported_filled)
                 });
-                let terminal = s.aborted_entries.contains(id)
+                let terminal = s.entry_stopped(id)
                     || s.conditions.get(id).is_some_and(|c| {
                         matches!(
                             c.state,
@@ -564,7 +564,7 @@ impl ExecutionEngine {
         if paused {
             let ids = s.active_entry_condition_ids();
             for id in ids {
-                s.abort_entry(&id);
+                s.abort_entry(&id, "paused");
             }
         }
         self.save(&mut s)
@@ -579,7 +579,7 @@ impl ExecutionEngine {
             .collect::<Vec<_>>();
         let ids = s.conditions.keys().cloned().collect::<Vec<_>>();
         for id in ids {
-            s.abort_entry(&id);
+            s.abort_entry(&id, "flatten_all");
         }
         for c in s.conditions.values_mut().filter(|c| {
             matches!(
@@ -1398,7 +1398,7 @@ impl ExecutionEngine {
                 condition_id,
                 reason,
             } => {
-                s.abort_entry(&condition_id);
+                s.abort_entry(&condition_id, &reason);
                 if let Some(c) = s.conditions.get_mut(&condition_id) {
                     c.note = reason;
                     c.state = ConditionState::Canceled;

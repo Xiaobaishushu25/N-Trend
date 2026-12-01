@@ -52,9 +52,11 @@ function rejectionNote(reason: string, values: Record<string, any>): string {
     : `${metric(minRiskAtr)}～${metric(maxRiskAtr)}`
   const reasons: Record<string, string> = {
     risk_budget_exceeded: `单手含成本风险超过 ${metric(values.risk_budget_yuan)} 元预算，放弃开仓`,
-    delivery_month: 'P3 主动避开交割月及已过期合约',
+    delivery_month: `${values.min_v3_clean != null ? 'P4' : 'P3'} 主动避开交割月及已过期合约`,
     contract_expiry_window: '已进入合约到期前的退出窗口，禁止开仓',
     calendar_coverage_ending: '即将超出交易日历覆盖范围，停止开仓',
+    v3_score_below_min: `V3-Clean 综合评分 ${metric(values.v3_clean)} 低于 ${metric(values.min_v3_clean ?? 38)} 门槛`,
+    v3_clean_unavailable: '预警时点的 V3-Clean 综合评分数据不可用',
     contract_entry_cutoff: '已到该实际合约配置的开仓截止时间',
     contract_metadata_mismatch: '信号与实际合约元数据不一致',
     invalid_actual_contract: '实际月份合约编号无效',
@@ -63,7 +65,7 @@ function rejectionNote(reason: string, values: Record<string, any>): string {
     friction_above20: `预估往返摩擦成本 ${metric(values.friction_yuan)} 元，超过计划风险金额的 20%`,
     atr_unavailable: '预警时点的完整 ATR14 数据不可用',
     atr_out_of_range: `止损距离 / ATR14 为 ${metric(values.risk_atr)}，超出允许区间 ${atrRange}`,
-    target_atr_above_max: `P3 计划入场价到 S1 的距离为 ${metric(values.target_atr)} ATR，超过 ${metric(values.max_target_atr)} ATR 上限`,
+    target_atr_above_max: `${values.min_v3_clean != null ? 'P4' : 'P3'} 计划入场价到 S1 的距离为 ${metric(values.target_atr)} ATR，超过 ${metric(values.max_target_atr)} ATR 上限`,
     filtered_net_rr_plan: `扣除手续费及滑点后，S1 目标净空间不足 ${metric(values.min_net_rr ?? 1)}R`,
     filtered_holiday_window: '处于节假日禁止开仓窗口',
     filtered_weekend_window: '处于周末禁止开仓窗口',

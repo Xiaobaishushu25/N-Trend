@@ -5,13 +5,15 @@ use crate::trader::{
     candidates::{
         self,
         p3::{self, ExitMode, P3Parameters, P3Strategy},
+        p4::{self, P4Parameters, P4Strategy},
     },
 };
 use std::collections::BTreeMap;
 
 #[tokio::test]
-async fn p3_timeout_keeps_confirmed_fills_under_normal_position_management() {
+async fn timeout_keeps_confirmed_p3_fills_under_normal_position_management() {
     for (filled, terminal_status, trade_time, market_gap, expected_exit) in [
+        (2, "all_traded", "09:59:59", false, None),
         (2, "all_traded", "10:00:00", false, None),
         (1, "canceled", "10:00:02", false, None),
         (2, "all_traded", "10:00:03", false, None),
@@ -39,14 +41,14 @@ async fn p3_timeout_keeps_confirmed_fills_under_normal_position_management() {
             counter.requests.lock().unwrap().last().unwrap().0,
             "/order/cancel"
         );
-        assert!(e.state.lock().await.entry_timeouts.contains_key(&id));
+        assert!(matches!(e.state.lock().await.entry_stops.get(&id), Some(EntryStop::Timeout(_))));
         let order_status = vec![order(&open, terminal_status, filled)];
         // The terminal order report may arrive before its trade, even across a restart.
         ready(&e, order_status.clone(), vec![]).await;
-        assert!(e.state.lock().await.entry_timeouts.contains_key(&id));
+        assert!(matches!(e.state.lock().await.entry_stops.get(&id), Some(EntryStop::Timeout(_))));
         if market_gap {
             e.quote_gap().await.unwrap();
-            assert!(!e.state.lock().await.entry_timeouts.contains_key(&id));
+            assert!(matches!(e.state.lock().await.entry_stops.get(&id), Some(EntryStop::Abort { reason }) if reason == "market_gap"));
         }
         drop(e);
 
@@ -63,7 +65,7 @@ async fn p3_timeout_keeps_confirmed_fills_under_normal_position_management() {
                 s.closes.get(&id).map(|task| task.reason.as_str()),
                 expected_exit
             );
-            assert!(!s.entry_timeouts.contains_key(&id));
+            assert!(matches!(s.entry_stops.get(&id), Some(EntryStop::Abort { .. })));
         }
         quote(&e, 999.).await;
         assert_eq!(
@@ -78,6 +80,48 @@ async fn p3_timeout_keeps_confirmed_fills_under_normal_position_management() {
             assert_eq!(counter.inserts()[1]["volume"], filled);
         }
     }
+}
+
+#[tokio::test]
+async fn ordinary_timeout_keeps_confirmed_p4_fill() {
+    let counter = Counter::new();
+    let mut e = counter.engine(ExecutionMode::FullAuto, 1);
+    let mut registry = StrategyRegistry::default();
+    p4::register(&mut registry);
+    registry.register_strategy(p4::ID, p4::VERSION, |parameters| {
+        Ok(Box::new(P4Strategy::new(serde_json::from_value(parameters.clone())?)?
+            .with_test_calendar_time(candidates::parse_time("2026-10-21 10:00:00")?)))
+    });
+    e.registry = Arc::new(registry);
+    let mut parameters = P4Parameters::reference_snapshot();
+    parameters.fees.products.insert("PB".into(),
+        serde_json::from_value(json!({"roundtrip_fixed_yuan_per_lot":6.})).unwrap());
+    let mut cfg = e.get_config().await;
+    cfg.slippage_ticks = 0;
+    e.configure_strategy(p4::definition(parameters), cfg).await.unwrap();
+    ready(&e, vec![], vec![]).await;
+
+    let mut payload = signal("p4-timeout", false, 20., 40.);
+    payload["v3_clean"] = json!(42.0);
+    send(&e, payload).await;
+    quote(&e, 1000.).await;
+    age(&e).await;
+    quote(&e, 1001.).await;
+    let open = counter.inserts()[0].clone();
+    let id = e.list_conditions().await[0].id.clone();
+    {
+        let mut state = e.state.lock().await;
+        state.orders.values_mut().next().unwrap().submitted_at =
+            candidates::parse_time("2026-10-16 10:00:00").unwrap();
+    }
+    e.drive().await.unwrap();
+    assert!(matches!(e.state.lock().await.entry_stops.get(&id), Some(EntryStop::Timeout(_))));
+    let mut fill = trade(&open, "p4-delayed-open", 1, 1001.);
+    fill["trade_time"] = json!("09:59:59");
+    ready(&e, vec![order(&open, "all_traded", 1)], vec![fill]).await;
+    let state = e.state.lock().await;
+    assert_eq!(state.positions[&id].volume, 1);
+    assert!(!state.closes.contains_key(&id));
 }
 
 #[tokio::test]

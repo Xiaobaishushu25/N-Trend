@@ -23,7 +23,10 @@ pub struct RetracementExecution {
 fn supported(strategy: &str) -> bool {
     matches!(
         strategy,
-        N_STRATEGY | super::super::candidates::P2 | super::super::candidates::p3::ID
+        N_STRATEGY
+            | super::super::candidates::P2
+            | super::super::candidates::p3::ID
+            | super::super::candidates::p4::ID
     )
 }
 

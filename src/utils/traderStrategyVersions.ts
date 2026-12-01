@@ -49,16 +49,20 @@ export function originRevisionKey(row?: StrategyOriginFields | null): string | u
   }
 }
 
-const names: Record<string, string> = { n_pattern: '原策略', n_p2: 'P2', n_p3_v1: 'P3', n_b5_six: '六品种 B5' }
+const names: Record<string, string> = { n_pattern: '原策略', n_p2: 'P2', n_p3_v1: 'P3', n_p4_v1: 'P4', n_b5_six: '六品种 B5' }
 const values: Record<string, string> = {
   fixed_s1: '到目标全平', hybrid_s1: '首手止盈、余仓追踪',
+  p4_exit_v1: 'P4 S1锁盈 + 延迟追踪', p4_risk_budget_v1: 'P4 单手金额预算',
   FullAuto: '全自动', SemiAuto: '半自动确认', MonitorOnly: '仅监控',
   tianqin: '天勤行情', ctp: 'CTP 行情',
 }
 const fields: Record<string, string> = {
   strategy_id: '信号模块', code_version: '代码版本', sizing_policy: '仓位模块', exit_policy: '退出模块',
   exit_mode: '出场方式', max_lots: '最多手数', risk_budget_yuan: '单笔风险预算（元）',
-  min_net_rr: '最低净 RR', fees: '费率表', calendar: '交易日历', entry_cutoffs: '按合约限制开仓',
+  min_net_rr: '最低净 RR', min_v3_clean: '最低 V3-Clean 评分', max_target_atr: '目标最大 ATR',
+  no_follow_stop_r: '软无跟随止损（R）', s1_lock_ratio: 'S1 锁盈比例',
+  trail_activate_r: '延迟追踪激活（R）', trail_distance_r: '追踪回撤（R）',
+  fees: '费率表', calendar: '交易日历', entry_cutoffs: '按合约限制开仓',
   mode: '执行模式', max_risk_percent: '最大风险比例', default_large_volume: '大仓手数',
   default_small_volume: '小仓手数', daily_loss_limit_r: '日亏损上限（R）', order_wait_seconds: '委托等待（秒）',
   slippage_ticks: '报单偏移（tick）', max_slippage_ticks: '最大入场滑点（tick）',
@@ -84,6 +88,8 @@ export function strategyOverview(definition?: StrategyDefinition | null, executi
   if (typeof p.max_lots === 'number') parts.push(`最多 ${p.max_lots} 手`)
   if (typeof p.exit_mode === 'string') parts.push(values[p.exit_mode] || p.exit_mode)
   if (typeof p.min_net_rr === 'number') parts.push(`最低净 RR ${p.min_net_rr.toFixed(2)}`)
+  if (typeof p.min_v3_clean === 'number') parts.push(`V3-Clean >= ${p.min_v3_clean}`)
+  if (typeof p.max_target_atr === 'number') parts.push(`目标 <= ${p.max_target_atr} ATR`)
   if (definition?.strategy_id === 'n_p2') parts.push('固定一手 · 原 S1 全平')
   if (definition?.strategy_id === 'n_pattern' && execution) {
     parts.push(`大仓 ${execution.default_large_volume} 手 / 小仓 ${execution.default_small_volume} 手`)

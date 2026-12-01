@@ -21,7 +21,9 @@ pub const CODE_VERSION_2: &str = "2";
 pub const EXECUTION_VERSION: &str = "candidate-book-v1";
 pub const ONE_LOT: &str = "candidate_one_lot_v1";
 
+mod contract_guard;
 pub mod p3;
+pub mod p4;
 
 fn shanghai() -> FixedOffset {
     FixedOffset::east_opt(28800).unwrap()
@@ -227,7 +229,7 @@ impl Parameters {
     /// Exchange wall-clock windows, selected from the bound contract rather than
     /// the broker's trading-day label (Friday night is often labelled Monday).
     /// Frozen holiday closures can remove the nominal Friday night session.
-    fn weekend_windows(&self, instrument: &str, now: i64, lead_seconds: i64) -> Vec<(i64, i64)> {
+    pub(super) fn weekend_windows(&self, instrument: &str, now: i64, lead_seconds: i64) -> Vec<(i64, i64)> {
         weekend_sessions(instrument, now)
             .into_iter()
             .map(|(nominal_close, reopen)| {
@@ -474,11 +476,39 @@ impl State {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(super) enum ScoreRule {
+    LegacyMin(f64),
+    V3CleanMin(f64),
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) enum NoFollowMode {
+    Close,
+    TightenStop { stop_r: f64 },
+}
+
+fn extract_v3_clean(p: &Value) -> Option<f64> {
+    if let Some(v) = p["v3_clean"].as_f64().filter(|v| v.is_finite()) {
+        return Some(v);
+    }
+    if let Some(v) = p["v3"]["v3_clean"].as_f64().filter(|v| v.is_finite()) {
+        return Some(v);
+    }
+    p.get("quality")
+        .and_then(|q| {
+            serde_json::from_value::<n_protocol::quality::SignalQualityDto>(q.clone()).ok()
+        })
+        .and_then(|dto| crate::quality::score_v3::score(&dto).v3_clean)
+        .filter(|v| v.is_finite())
+}
+
 pub struct CandidateStrategy {
     parameters: Parameters,
-    min_score: f64,
+    score_rule: ScoreRule,
     min_risk_atr: f64,
     min_net_rr: f64,
+    no_follow_mode: NoFollowMode,
     weekend_exit_lead_seconds: i64,
     #[cfg(test)]
     calendar_time_override: Option<i64>,
@@ -501,9 +531,27 @@ impl CandidateStrategy {
         parameters.validate()?;
         Ok(Self {
             parameters,
-            min_score,
+            score_rule: ScoreRule::LegacyMin(min_score),
             min_risk_atr: 0.75,
             min_net_rr: 1.,
+            no_follow_mode: NoFollowMode::Close,
+            weekend_exit_lead_seconds: DEFAULT_WEEKEND_LEAD_SECONDS,
+            #[cfg(test)]
+            calendar_time_override: None,
+        })
+    }
+    fn with_min_v3_clean(parameters: Parameters, min_v3_clean: f64) -> Result<Self> {
+        parameters.validate()?;
+        ensure!(
+            min_v3_clean.is_finite() && min_v3_clean > 0. && min_v3_clean <= 100.,
+            "V3-Clean门槛必须在 (0, 100] 区间"
+        );
+        Ok(Self {
+            parameters,
+            score_rule: ScoreRule::V3CleanMin(min_v3_clean),
+            min_risk_atr: 0.75,
+            min_net_rr: 1.,
+            no_follow_mode: NoFollowMode::Close,
             weekend_exit_lead_seconds: DEFAULT_WEEKEND_LEAD_SECONDS,
             #[cfg(test)]
             calendar_time_override: None,
@@ -520,6 +568,14 @@ impl CandidateStrategy {
             "净盈亏比门槛必须为正有限数"
         );
         self.min_net_rr = min_net_rr;
+        Ok(self)
+    }
+    fn with_soft_no_follow(mut self, stop_r: f64) -> Result<Self> {
+        ensure!(
+            stop_r.is_finite() && stop_r > -1. && stop_r < 0.,
+            "软无跟随止损倍数必须在 (-1, 0) 之间"
+        );
+        self.no_follow_mode = NoFollowMode::TightenStop { stop_r };
         Ok(self)
     }
     #[cfg(test)]
@@ -586,6 +642,10 @@ impl CandidateStrategy {
                 Some("down") => Direction::Short,
                 _ => anyhow::bail!("invalid direction"),
             };
+            let legacy_score = match self.score_rule {
+                ScoreRule::LegacyMin(_) => number("entry_score")?,
+                ScoreRule::V3CleanMin(_) => number("entry_score").unwrap_or(0.),
+            };
             let (entry, stop, target, risk, tick, multiplier, score) = (
                 number("entry")?,
                 number("stop")?,
@@ -593,7 +653,7 @@ impl CandidateStrategy {
                 number("risk")?,
                 number("tick_size")?,
                 number("multiplier")?,
-                number("entry_score")?,
+                legacy_score,
             );
             let sign = if direction == Direction::Long {
                 1.
@@ -658,8 +718,17 @@ impl CandidateStrategy {
         let friction = 2. * s.tick * s.multiplier
             + s.fees
                 .bound(forecast, s.stop - s.sign() * s.tick, s.multiplier);
-        let reason = if s.score < self.min_score {
-            Some("score_below_min")
+        let v3_clean = extract_v3_clean(p);
+        let score_reason = match self.score_rule {
+            ScoreRule::LegacyMin(min_score) => (s.score < min_score).then_some("score_below_min"),
+            ScoreRule::V3CleanMin(min_v3) => match v3_clean {
+                None => Some("v3_clean_unavailable"),
+                Some(v3) if v3 < min_v3 => Some("v3_score_below_min"),
+                Some(_) => None,
+            },
+        };
+        let reason = if let Some(reason) = score_reason {
+            Some(reason)
         } else if s.risk / s.tick + 1e-6 < 10. {
             Some("risk_ticks_below_min")
         } else if friction > 0.20 * s.risk * s.multiplier + 1e-7 {
@@ -678,10 +747,19 @@ impl CandidateStrategy {
                 .block(&s.instrument, self.calendar_time(now))
         };
         let (net_reward, net_loss) = s.net_reward_loss(forecast);
-        let values = json!({"warning":values,"snapshot":s,"friction_yuan":friction,
-            "risk_atr":s.risk/s.atr14,"min_score":self.min_score,
+        let mut values = json!({"warning":values,"snapshot":s,"friction_yuan":friction,
+            "risk_atr":s.risk/s.atr14,
             "min_risk_atr":self.min_risk_atr,"max_risk_atr":2.5,
             "min_net_rr":self.min_net_rr,"planned_net_rr":net_reward/net_loss});
+        match self.score_rule {
+            ScoreRule::LegacyMin(min_score) => {
+                values["min_score"] = json!(min_score);
+            }
+            ScoreRule::V3CleanMin(min_v3) => {
+                values["v3_clean"] = json!(v3_clean);
+                values["min_v3_clean"] = json!(min_v3);
+            }
+        }
         if let Some(reason) = reason {
             state.record(&key, reason, values);
             return Ok(vec![]);
@@ -914,24 +992,86 @@ impl Strategy for CandidateStrategy {
                     if no_follow_due {
                         clock.no_follow_checked = true;
                     }
-                    let reason = if completed.len() >= TIME_HORIZON_BARS {
-                        Some("time_exit")
-                    } else if no_follow_due && first_mfe < NO_FOLLOW_MFE_R {
-                        Some("no_follow")
+                    let dir = if p.direction == "up" {
+                        Direction::Long
                     } else {
-                        None
+                        Direction::Short
                     };
-                    if let Some(reason) = reason {
+                    if completed.len() >= TIME_HORIZON_BARS {
                         actions.push(TradeIntent::Close {
                             position_id: p.id.clone(),
-                            direction: if p.direction == "up" {
-                                Direction::Long
-                            } else {
-                                Direction::Short
-                            },
+                            direction: dir,
                             volume: None,
-                            reason: reason.into(),
+                            reason: "time_exit".into(),
                         });
+                    } else if no_follow_due && first_mfe < NO_FOLLOW_MFE_R {
+                        match self.no_follow_mode {
+                            NoFollowMode::Close => {
+                                actions.push(TradeIntent::Close {
+                                    position_id: p.id.clone(),
+                                    direction: dir,
+                                    volume: None,
+                                    reason: "no_follow".into(),
+                                });
+                            }
+                            NoFollowMode::TightenStop { stop_r } => {
+                                let sign = if p.direction == "up" { 1. } else { -1. };
+                                let raw_stop = p.fill_price + sign * stop_r * p.risk;
+                                let tick = c
+                                    .quotes
+                                    .iter()
+                                    .find(|(_, q)| {
+                                        q.instrument_id.eq_ignore_ascii_case(&p.instrument_id)
+                                    })
+                                    .map(|(_, q)| q.tick)
+                                    .or_else(|| {
+                                        c.conditions
+                                            .iter()
+                                            .find(|o| o.id == p.id)
+                                            .and_then(|o| o.frozen.as_ref())
+                                            .and_then(|f| {
+                                                f.plan.evidence["candidate"]["tick_size"].as_f64()
+                                            })
+                                    })
+                                    .filter(|t| t.is_finite() && *t > 0.);
+                                let aligned = tick.map_or(raw_stop, |t| {
+                                    super::policy::align_protection(raw_stop, sign, t)
+                                });
+                                let tighter = p.current_stop_price <= 0.
+                                    || if sign > 0. {
+                                        aligned > p.current_stop_price + 1e-9
+                                    } else {
+                                        aligned < p.current_stop_price - 1e-9
+                                    };
+                                let effective_stop = if tighter {
+                                    actions.push(TradeIntent::Protect {
+                                        position_id: p.id.clone(),
+                                        stop_price: aligned,
+                                    });
+                                    aligned
+                                } else {
+                                    p.current_stop_price
+                                };
+                                let breached = c
+                                    .quotes
+                                    .iter()
+                                    .find(|(_, q)| {
+                                        q.instrument_id.eq_ignore_ascii_case(&p.instrument_id)
+                                    })
+                                    .is_some_and(|(_, q)| {
+                                        q.last.is_finite()
+                                            && (q.last - effective_stop) * sign <= 0.
+                                    });
+                                if breached {
+                                    actions.push(TradeIntent::Close {
+                                        position_id: p.id.clone(),
+                                        direction: dir,
+                                        volume: None,
+                                        reason: "no_follow_stop".into(),
+                                    });
+                                }
+                            }
+                        }
                     }
                 }
             }

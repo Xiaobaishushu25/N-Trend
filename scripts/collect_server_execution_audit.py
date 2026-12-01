@@ -63,7 +63,7 @@ with tempfile.TemporaryDirectory(prefix='ntrend-readonly-audit-') as tmp:
                 body=default_export if default_export is not None else execution_state(default_state)
                 add_bytes(tar,name,body)
             except Exception as e:manifest['errors'][name]=str(e)
-        for name in ['trader_config.json','strategy_comparison.jsonl','overnight_attribution.jsonl','overnight_tracking.jsonl','trading_calendar.json']:
+        for name in ['trader_config.json','strategy_comparison.jsonl','overnight_attribution.jsonl','overnight_tracking.jsonl','trading_calendar.json','execution-research-scope.json']:
             p=root/'data'/name
             if p.exists():add_bytes(tar,name,p.read_bytes())
         for p in sorted((root/'data').glob('ntrend.log.*')):

@@ -1,6 +1,6 @@
 use super::*;
 
-pub(super) struct BudgetSettings {
+pub(in super::super) struct BudgetSettings {
     cents: i64,
     pub max_lots: i32,
 }
@@ -35,7 +35,7 @@ fn cents_up(yuan: f64) -> Result<i64> {
     );
     Ok((yuan * 100.).ceil() as i64)
 }
-pub(super) fn unit_loss(s: &Snapshot, fill: f64) -> Result<i64> {
+pub(in super::super) fn unit_loss(s: &Snapshot, fill: f64) -> Result<i64> {
     let stop = s.stop - s.sign() * s.tick;
     let points = (fill - stop) * s.sign();
     ensure!(
@@ -47,14 +47,14 @@ pub(super) fn unit_loss(s: &Snapshot, fill: f64) -> Result<i64> {
     ensure!(cents > 0, "P3单手风险必须为正");
     Ok(cents)
 }
-pub(super) fn initial_volume(s: &Snapshot, budget: &BudgetSettings) -> Result<i32> {
+pub(in super::super) fn initial_volume(s: &Snapshot, budget: &BudgetSettings) -> Result<i32> {
     Ok(
         (budget.cents / unit_loss(s, s.entry + s.sign() * s.tick)?).min(budget.max_lots as i64)
             as i32,
     )
 }
 
-pub(super) fn v3_two_lots_at_prices(
+pub(in super::super) fn v3_two_lots_at_prices(
     plan: &EntryPlan,
     budget: f64,
     proposed: f64,
@@ -67,7 +67,7 @@ pub(super) fn v3_two_lots_at_prices(
         && unit_loss(&snapshot, fill)? <= budget.cents / 2)
 }
 
-pub(super) struct RiskBudget;
+pub(in super::super) struct RiskBudget;
 fn snapshot(plan: &EntryPlan) -> Result<Snapshot> {
     let s: Snapshot = serde_json::from_value(plan.evidence["candidate"].clone())?;
     ensure!(

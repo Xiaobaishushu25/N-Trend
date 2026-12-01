@@ -369,6 +369,7 @@ impl Default for StrategyRegistry {
         r.register_sizing("fixed_v1", Arc::new(FixedSizing));
         super::candidates::register(&mut r);
         super::candidates::p3::register(&mut r);
+        super::candidates::p4::register(&mut r);
         super::b5::register(&mut r);
         r
     }
@@ -415,6 +416,7 @@ impl StrategyRegistry {
         self.sizing(&d.sizing_policy)?;
         super::candidates::validate_definition(d)?;
         super::candidates::p3::validate_definition(d)?;
+        super::candidates::p4::validate_definition(d)?;
         super::b5::validate_definition(d)?;
         Ok(())
     }
@@ -425,6 +427,7 @@ impl StrategyRegistry {
             .unwrap_or_default();
         presets.push(super::b5::preset());
         presets.push(super::candidates::p3::preset());
+        presets.push(super::candidates::p4::preset());
         serde_json::json!({"strategies":self.strategies.keys().map(|(id,v)|serde_json::json!({"id":id,"version":v})).collect::<Vec<_>>(),
             "exit_policies":self.exits.keys().collect::<Vec<_>>(), "sizing_policies":self.sizing.keys().collect::<Vec<_>>(),
             "presets":presets})
