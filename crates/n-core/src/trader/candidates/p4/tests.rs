@@ -322,6 +322,60 @@ fn accepts_all_varieties_without_core8_and_enforces_rr_target_atr_and_budget() {
 }
 
 #[test]
+fn atr_pct_floor_rejects_low_volatility_signal_and_keeps_high_volatility_one() {
+    let mut p = P4Parameters::reference_snapshot();
+    p.min_atr_pct = 0.0025;
+    p.fees.products.insert(
+        "PB".into(),
+        serde_json::from_value(json!({"roundtrip_fixed_yuan_per_lot":0.})).unwrap(),
+    );
+    let strategy = P4Strategy::new(p).unwrap();
+
+    // Same geometry, only ATR differs: entry 1000、target +2.5、stop -2、tick 0.1。
+    // atr14 0.8 => ATR% 0.08% < 0.25%，但 target_atr 只有 3.13，说明这条不是目标上限的重复。
+    let mut low = signal();
+    low["entry"] = json!(1000.);
+    low["stop"] = json!(998.);
+    low["target"] = json!(1002.5);
+    low["risk"] = json!(2.);
+    low["tick_size"] = json!(0.1);
+    low["warning_context"]["atr14"] = json!(0.8);
+    let (actions, decision) = signal_decision(&strategy, low.clone());
+    assert!(actions.is_empty(), "low ATR% must be rejected: {decision}");
+    assert_eq!(decision["reason"], "atr_pct_below_min");
+    assert!((decision["values"]["atr_pct"].as_f64().unwrap() - 0.0008).abs() < 1e-9);
+    assert!((decision["values"]["min_atr_pct"].as_f64().unwrap() - 0.0025).abs() < 1e-12);
+
+    // atr14 3.0 => ATR% 0.30% >= 0.25%，同一笔单应当放行。
+    let mut high = signal();
+    high["entry"] = json!(1000.);
+    high["stop"] = json!(998.);
+    high["target"] = json!(1002.5);
+    high["risk"] = json!(2.);
+    high["tick_size"] = json!(0.1);
+    high["warning_context"]["atr14"] = json!(3.0);
+    let (actions, decision) = signal_decision(&strategy, high);
+    match actions.as_slice() {
+        [TradeIntent::Open(plan)] => {
+            assert_eq!(plan.requested_volume, 1);
+            assert!((plan.evidence["p4"]["atr_pct"].as_f64().unwrap() - 0.003).abs() < 1e-9);
+        }
+        other => panic!("expected open plan, got {other:?}, decision={decision}"),
+    }
+
+    // 门槛设为 0 即关闭。
+    let mut off = P4Parameters::reference_snapshot();
+    off.min_atr_pct = 0.;
+    off.fees.products.insert(
+        "PB".into(),
+        serde_json::from_value(json!({"roundtrip_fixed_yuan_per_lot":0.})).unwrap(),
+    );
+    let open = P4Strategy::new(off).unwrap();
+    let (actions, _) = signal_decision(&open, low);
+    assert!(matches!(actions.as_slice(), [TradeIntent::Open(_)]));
+}
+
+#[test]
 fn soft_no_follow_tightens_stop_and_skips_p3_stall_while_keeping_time_exit() {
     let strategy = P4Strategy::new(parameters()).unwrap();
     for short in [false, true] {

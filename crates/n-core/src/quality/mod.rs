@@ -13,7 +13,10 @@ pub mod structure;
 pub mod structure_study;
 
 use crate::{
-    analyze::{indicators, model::Bar},
+    analyze::{
+        indicators,
+        model::{Bar, ATR_PERIOD},
+    },
     storage::entities::pattern_events,
 };
 use n_protocol::quality::{QualityContribution, SignalQualityDto};
@@ -297,8 +300,17 @@ pub(super) fn evaluate_with_research_calendar(
     if bars.windows(2).any(|p| p[0].dt >= p[1].dt) {
         return fail(q, "invalid_bars", "K线时间重复或乱序");
     }
-    // The warmup is part of trend evidence. Do not bridge a contract switch silently.
-    if bars.iter().any(|b| b.rollover) {
+    // Only a rollover inside the effective indicator/shape evidence crosses contracts.
+    // `bars` retains up to `warmup_max` rows for deterministic hashing, but the oldest
+    // rows do not feed the earliest MA/ATR used by the trend slopes. Rejecting on any
+    // retained row incorrectly made a rollover exactly `warmup_max` rows before S0
+    // invalidate an otherwise fully post-roll setup.
+    let max_slope_lag = rules.slope_lags.into_iter().max().unwrap_or_default();
+    let continuity_start = s0.saturating_sub(ATR_PERIOD + max_slope_lag);
+    if bars[continuity_start.saturating_add(1)..=w]
+        .iter()
+        .any(|b| b.rollover)
+    {
         return fail(q, "rollover", "评分窗口包含换月，均线证据不可直接延续");
     }
     if has_missing_session_bar(&e.symbol, &bars, night_override) {
@@ -322,8 +334,8 @@ pub(super) fn evaluate_with_research_calendar(
     if risk <= 0. || !rr.is_finite() || rr <= 0. {
         return fail(q, "invalid_geometry", "入场到止损或S1的空间异常");
     }
-    let atr = indicators::atr(&bars, 20);
-    let ma = indicators::ma_series(&bars, 20);
+    let atr = indicators::atr(&bars, ATR_PERIOD);
+    let ma = indicators::ma_series(&bars, ATR_PERIOD);
     let Some(ar) = atr[s1].filter(|x| *x > 0.) else {
         return fail(q, "invalid_atr", "缺少有效ATR20(S1)");
     };

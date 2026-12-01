@@ -294,18 +294,9 @@ class CtpTraderManager(tdapi.CThostFtdcTraderSpi):
             self.is_authenticated = False
             self._set_login_error("认证失败", pRspInfo)
             logger.error("[穿透认证] %s", self.login_error)
-            # 柜台前置可能未初始化或不活跃，延迟 10 秒后自动重试穿透认证
-            def retry_auth():
-                time.sleep(10)
-                if self.is_connected and not self.is_authenticated and not self._stop_requested:
-                    logger.info("[穿透认证] 正在自动重试穿透式认证...")
-                    req = tdapi.CThostFtdcReqAuthenticateField()
-                    req.BrokerID = self.config.get("BrokerID", "9999")
-                    req.UserID = self.config.get("UserID", "")
-                    req.AppID = self.config.get("AppID", "simnow_client_test")
-                    req.AuthCode = self.config.get("AuthCode", "0000000000000000")
-                    self.api.ReqAuthenticate(req, self.get_req_id())
-            threading.Thread(target=retry_auth, daemon=True).start()
+            # An explicit rejection requires corrected credentials. Repeating
+            # the same request can trigger a counter lockout and also makes the
+            # UI appear to be perpetually "connecting".
             return
         logger.info("[穿透认证] 穿透式认证成功，开始用户登录...")
         self.is_authenticated = True
@@ -323,17 +314,8 @@ class CtpTraderManager(tdapi.CThostFtdcTraderSpi):
             self.is_logged_in = False
             self._set_login_error("登录失败", pRspInfo)
             logger.error("[用户登录] %s", self.login_error)
-            # 延迟 10 秒后自动重试登录
-            def retry_login():
-                time.sleep(10)
-                if self.is_connected and self.is_authenticated and not self.is_logged_in and not self._stop_requested:
-                    logger.info("[用户登录] 正在自动重试用户登录...")
-                    login_req = tdapi.CThostFtdcReqUserLoginField()
-                    login_req.BrokerID = self.config.get("BrokerID", "9999")
-                    login_req.UserID = self.config.get("UserID", "")
-                    login_req.Password = self.config.get("Password", "")
-                    self.api.ReqUserLogin(login_req, self.get_req_id())
-            threading.Thread(target=retry_login, daemon=True).start()
+            # Do not retry rejected passwords automatically. The operator must
+            # correct the credentials and explicitly reconnect.
             return
         self.is_logged_in = True
         self.login_error = None

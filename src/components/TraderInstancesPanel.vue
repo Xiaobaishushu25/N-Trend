@@ -3,7 +3,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useMessage } from 'naive-ui'
 import { api } from '../services/api'
 import { useLiveTraderStore } from '../stores/liveTrader'
-import type { CtpConnectionSettings, ExecutionConfig, StrategyDefinition, TraderInstanceRow } from '../types'
+import type { CtpConnectionSettings, ExecutionConfig, LiveTraderSnapshot, StrategyDefinition, TraderInstanceRow } from '../types'
 import SimnowLoginFields from './SimnowLoginFields.vue'
 import { emptySimnowLogin, ctpConnectionLabel } from '../utils/simnow'
 import { openContextMenu } from '../utils/contextMenu'
@@ -33,6 +33,7 @@ const dialog = ref<'create' | 'configure' | 'login' | 'rename' | 'delete' | null
 const busy = ref(false)
 const error = ref('')
 const dialogError = ref('')
+const dialogStatus = ref('')
 const name = ref('')
 const renameInstanceName = ref('')
 const deleteTarget = ref<{ id: string; name: string } | null>(null)
@@ -41,6 +42,7 @@ const kind = ref<'paper' | 'ctp' | 'simnow'>('paper')
 const simnow = ref(emptySimnowLogin())
 const savedCredentials = ref(false)
 const loginTarget = ref('')
+const loginSelected = computed(() => trader.instanceCatalog?.instances.find(r => r.instance.id === loginTarget.value) || selected.value)
 const notice = ref('')
 const accountLabel = (account?: { kind: string; broker_id?: string }) => account?.kind === 'paper' ? '本地模拟' : account?.broker_id === '9999' ? 'SimNow 仿真（CTP）' : 'CTP 实盘'
 
@@ -69,6 +71,7 @@ function setNotice(msg: string) {
 
 watch(dialog, value => {
   dialogError.value = ''
+  dialogStatus.value = ''
   if (!value) { simnow.value = emptySimnowLogin(); savedCredentials.value = false }
 })
 watch(() => trader.selectedInstanceId, () => {
@@ -119,6 +122,11 @@ const p3MaxLots = computed({ get: () => Number(p3Parameter('max_lots', 2)), set:
 const p3MinNetRr = computed({ get: () => Number(p3Parameter('min_net_rr', 1)), set: (v: number) => updateP3Parameter('min_net_rr', v) })
 const p4MinV3Clean = computed({ get: () => Number(p3Parameter('min_v3_clean', 38)), set: (v: number) => updateP3Parameter('min_v3_clean', v) })
 const p4MaxTargetAtr = computed({ get: () => Number(p3Parameter('max_target_atr', 3.5)), set: (v: number) => updateP3Parameter('max_target_atr', v) })
+// 界面按百分比展示，保存为比例（0.25% -> 0.0025）。
+const p4MinAtrPct = computed({
+  get: () => Number((Number(p3Parameter('min_atr_pct', 0.0025)) * 100).toFixed(4)),
+  set: (v: number) => updateP3Parameter('min_atr_pct', Number(v) / 100),
+})
 const p4NoFollowStopR = computed({ get: () => Number(p3Parameter('no_follow_stop_r', -0.6)), set: (v: number) => updateP3Parameter('no_follow_stop_r', v) })
 const p4S1LockRatio = computed({ get: () => Number(p3Parameter('s1_lock_ratio', 0.7)), set: (v: number) => updateP3Parameter('s1_lock_ratio', v) })
 const p4TrailActivateR = computed({ get: () => Number(p3Parameter('trail_activate_r', 1.8)), set: (v: number) => updateP3Parameter('trail_activate_r', v) })
@@ -237,13 +245,50 @@ async function openLogin() {
 }
 async function login() {
   if (busy.value) return
-  busy.value = true; dialogError.value = ''
+  busy.value = true; dialogError.value = ''; dialogStatus.value = '正在等待柜台验证账号、密码和认证码…'
   try {
     await trader.loginSimnow(loginTarget.value, { ...simnow.value })
-    dialog.value = null
-    setNotice('连接请求已提交，正在等待柜台认证和资金持仓同步；策略启用状态未改变。')
+    const result = await verifyCtpConnection(loginTarget.value)
+    if (result.status === 'ready') {
+      dialog.value = null
+      setNotice('柜台登录成功，账号凭据已验证，资金与持仓已同步；策略启用状态未改变。')
+    } else if (result.status === 'rejected') {
+      throw new Error(result.message)
+    } else {
+      setDialogError(result.message)
+    }
   } catch (e) { setDialogError(e) }
-  finally { simnow.value.password = ''; busy.value = false }
+  finally { simnow.value.password = ''; dialogStatus.value = ''; busy.value = false }
+}
+
+type CtpVerification =
+  | { status: 'ready' }
+  | { status: 'rejected' | 'unconfirmed'; message: string }
+
+async function verifyCtpConnection(instanceId: string, timeoutMs = 30000): Promise<CtpVerification> {
+  const deadline = Date.now() + timeoutMs
+  let lastProblem = ''
+  while (Date.now() < deadline) {
+    try {
+      // Directly query the target instance so an overlapping store refresh or a
+      // tab selection change cannot hide the login result.
+      const snapshot = await api.traderInstanceRequest<LiveTraderSnapshot>('snapshot', instanceId)
+      const health = snapshot.health
+      if (health?.login_error) {
+        const code = health.login_error_code == null ? '' : `（错误码 ${health.login_error_code}）`
+        return { status: 'rejected', message: `柜台拒绝登录${code}：${health.login_error}。请核对交易密码、认证码和 AppID 后重试。` }
+      }
+      if (health?.ready) return { status: 'ready' }
+      lastProblem = snapshot.execution_error || health?.sync_error || health?.message || lastProblem
+    } catch (e) {
+      lastProblem = formatErrorMessage(e)
+    }
+    await new Promise(resolve => window.setTimeout(resolve, 500))
+  }
+  return {
+    status: 'unconfirmed',
+    message: `实例已保持暂停，但 30 秒内未能确认柜台登录结果${lastProblem ? `：${lastProblem}` : '。可能处于休市或前置不可用状态'}。账号信息尚未验证，请稍后重新连接；确认成功前不要启用策略。`,
+  }
 }
 function openConfigure() {
   strategyChangeNote.value = ''
@@ -263,7 +308,9 @@ function openConfigure() {
 }
 async function create() {
   if (busy.value) return
-  busy.value = true; dialogError.value = ''; error.value = ''
+  busy.value = true; dialogError.value = ''; dialogStatus.value = ''; error.value = ''
+  const creatingSimnow = kind.value === 'simnow'
+  let createdInstanceId: string | null = null
   try {
     const id = `account-${crypto.randomUUID()}`
     let account: Record<string, unknown> = { id, name: name.value, kind: kind.value }
@@ -282,12 +329,42 @@ async function create() {
     }
     const preset = presets.value.find(p => presetKey(p) === createPreset.value || p.definition.strategy_id === createPreset.value)
     const candidateConfig: ExecutionConfig = { mode: 'SemiAuto', max_risk_percent: 1, daily_loss_limit_r: 3, default_large_volume: 1, default_small_volume: 1, order_wait_seconds: 3, slippage_ticks: 0, max_slippage_ticks: 20, max_exit_slippage_ticks: 0, min_entry_risk_ticks: 10, quote_source: 'ctp' }
-    const result = await api.traderInstanceRequest<{ instance_id: string }>('create', undefined, { name: name.value, ...(kind.value === 'simnow' ? { simnow: { ...simnow.value } } : { account }), copy_from: copyFrom.value,
+    if (creatingSimnow) dialogStatus.value = '正在创建暂停实例，并等待柜台验证账号、密码和认证码…'
+    const result = await api.traderInstanceRequest<{ instance_id: string }>('create', undefined, { name: name.value, ...(creatingSimnow ? { simnow: { ...simnow.value } } : { account }), copy_from: copyFrom.value,
       ...(preset ? { strategy: preset.definition, config: candidateConfig } : {}) })
+    // Record this before follow-up refreshes: the server may already have
+    // created the instance even if a later client refresh fails.
+    createdInstanceId = result.instance_id
     await trader.loadInstances(); await trader.selectInstance(result.instance_id)
-    dialog.value = null
-    setNotice(kind.value === 'simnow' ? '已创建 CTP 策略实例并提交连接；策略保持暂停，请核对资金持仓和配置后手动启用。' : '策略实例创建成功。')
-  } catch (e) { setDialogError(e) } finally { simnow.value.password = ''; busy.value = false }
+    if (creatingSimnow) {
+      const result = await verifyCtpConnection(createdInstanceId)
+      if (result.status === 'ready') {
+        dialog.value = null
+        setNotice('已创建 CTP 策略实例，柜台已确认账号凭据且资金与持仓已同步；策略保持暂停，请核对配置后手动启用。')
+      } else {
+        loginTarget.value = createdInstanceId
+        savedCredentials.value = false
+        simnow.value.password = ''
+        dialog.value = 'login'
+        await nextTick()
+        setDialogError(result.message)
+      }
+    } else {
+      dialog.value = null
+      setNotice('策略实例创建成功。')
+    }
+  } catch (e) {
+    if (createdInstanceId && creatingSimnow) {
+      loginTarget.value = createdInstanceId
+      savedCredentials.value = false
+      simnow.value.password = ''
+      dialog.value = 'login'
+      await nextTick()
+      setDialogError(`实例已创建并保持暂停，但柜台登录验证未完成：${formatErrorMessage(e)}。请核对密码或认证码后重新连接。`)
+    } else {
+      setDialogError(e)
+    }
+  } finally { simnow.value.password = ''; dialogStatus.value = ''; busy.value = false }
 }
 async function save() {
   if (busy.value || !config.value || !strategy.value) return
@@ -902,7 +979,7 @@ watch(
       <div v-if="dialog" class="modal-backdrop" @click.self="!busy && (dialog = null)">
         <form class="instance-dialog" @submit.prevent="dialog === 'create' ? create() : dialog === 'login' ? login() : dialog === 'rename' ? commitRename() : dialog === 'delete' ? deleteInstance() : save()">
           <div class="dialog-header">
-            <h3>{{ dialog === 'create' ? '创建策略实例' : dialog === 'login' ? (simnow.broker_id === '9999' || (!simnow.broker_id && selected?.account.broker_id === '9999') ? 'SimNow 仿真账户登录' : 'CTP 账户登录 / 认证配置') : dialog === 'rename' ? '重命名策略实例' : dialog === 'delete' ? '删除策略实例' : '配置策略与执行参数' }}</h3>
+            <h3>{{ dialog === 'create' ? '创建策略实例' : dialog === 'login' ? (simnow.broker_id === '9999' || (!simnow.broker_id && loginSelected?.account.broker_id === '9999') ? 'SimNow 仿真账户登录' : 'CTP 账户登录 / 认证配置') : dialog === 'rename' ? '重命名策略实例' : dialog === 'delete' ? '删除策略实例' : '配置策略与执行参数' }}</h3>
             <button type="button" class="btn-close" :disabled="busy" @click="dialog = null">✕</button>
           </div>
 
@@ -916,6 +993,10 @@ watch(
               </svg>
               <span class="alert-text">{{ dialogError }}</span>
               <button type="button" class="btn-dismiss" title="关闭提示" @click="dialogError = ''">✕</button>
+            </div>
+            <div v-if="dialogStatus" role="status" class="alert-bar is-pending dialog-status-bar">
+              <span class="status-spinner" aria-hidden="true" />
+              <span class="alert-text">{{ dialogStatus }}</span>
             </div>
 
             <!-- 创建实例 -->
@@ -986,9 +1067,9 @@ watch(
             <!-- 登录 / 重新连接 CTP 柜台 -->
             <template v-else-if="dialog === 'login'">
               <div class="dialog-desc">
-                当前正在连接 <strong>{{ selected?.instance.name }}</strong>（{{ selected?.account.name }}）。提交后将使用最新凭据重建账户专属通信桥，并重新同步资金、在手持仓与在途委托。
+                当前正在连接 <strong>{{ loginSelected?.instance.name }}</strong>（{{ loginSelected?.account.name }}）。提交后将使用最新凭据重建账户专属通信桥，并重新同步资金、在手持仓与在途委托。
               </div>
-              <SimnowLoginFields v-model="simnow" :saved="savedCredentials" :lock-user="!!selected?.account.user_id" />
+              <SimnowLoginFields v-model="simnow" :saved="savedCredentials" :lock-user="!!loginSelected?.account.user_id" />
             </template>
 
             <!-- 快捷重命名策略实例 -->
@@ -1140,6 +1221,13 @@ watch(
                 <div class="form-row">
                   <label class="form-label">目标最大 ATR</label>
                   <input v-model.number="p4MaxTargetAtr" type="number" min="0.1" step="0.1" class="form-input" required>
+                </div>
+                <div class="form-row">
+                  <label class="form-label">
+                    波动率门槛 ATR14/价格（%）
+                    <span class="label-tip">低于此值不开仓；0 表示关闭</span>
+                  </label>
+                  <input v-model.number="p4MinAtrPct" type="number" min="0" max="5" step="0.05" class="form-input" required>
                 </div>
                 <div class="form-row">
                   <label class="form-label">软无跟随收紧止损（R）</label>
@@ -1790,6 +1878,21 @@ watch(
   border: 1px solid #bbf7d0;
   color: #15803d;
 }
+.alert-bar.is-pending {
+  background: #eff6ff;
+  border: 1px solid #bfdbfe;
+  color: #1d4ed8;
+}
+.status-spinner {
+  width: 13px;
+  height: 13px;
+  flex: 0 0 auto;
+  border: 2px solid #93c5fd;
+  border-top-color: #2563eb;
+  border-radius: 50%;
+  animation: status-spin 0.8s linear infinite;
+}
+@keyframes status-spin { to { transform: rotate(360deg); } }
 .alert-text {
   flex: 1;
   word-break: break-word;

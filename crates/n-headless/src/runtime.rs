@@ -672,6 +672,52 @@ struct CtpSubscriptionPlan {
     subscribe_contracts: Vec<String>,
     raw_codes: Vec<String>,
     contract_to_symbol: std::collections::HashMap<String, String>,
+    /// Only the current main contract for each continuous symbol (e.g. `EB2701` -> `EB0`).
+    /// Keeps held/old contracts out of `live_chart` updates.
+    main_contract_to_symbol: std::collections::HashMap<String, String>,
+}
+
+fn actual_contract_from_quote(q: &ExecutionQuote) -> Option<String> {
+    let from_underlying = q.underlying_symbol.rsplit('.').next().unwrap_or("");
+    if n_core::trader::model::is_actual_futures_contract(from_underlying) {
+        return Some(from_underlying.to_string());
+    }
+    if n_core::trader::model::is_actual_futures_contract(&q.instrument_id) {
+        return Some(q.instrument_id.clone());
+    }
+    None
+}
+
+fn latest_rollover_contracts(
+    rollovers: &[n_core::storage::entities::rollovers::Model],
+) -> std::collections::HashMap<String, String> {
+    use n_core::trader::model::is_actual_futures_contract;
+    let mut latest_by_sym = std::collections::HashMap::<String, (bool, String, String)>::new();
+    for row in rollovers {
+        if !is_actual_futures_contract(&row.to_contract) {
+            continue;
+        }
+        let sym = row.symbol.to_uppercase();
+        let replace = latest_by_sym.get(&sym).is_none_or(|(confirmed, ts, _)| {
+            (row.confirmed, row.ts.as_str()) > (*confirmed, ts.as_str())
+        });
+        if replace {
+            latest_by_sym.insert(sym, (row.confirmed, row.ts.clone(), row.to_contract.clone()));
+        }
+    }
+    latest_by_sym
+        .into_iter()
+        .map(|(sym, (_, _, contract))| (sym, contract))
+        .collect()
+}
+
+fn ctp_chart_symbol_for_tick<'a>(
+    main_contract_to_symbol: &'a std::collections::HashMap<String, String>,
+    instrument_id: &str,
+) -> Option<&'a str> {
+    main_contract_to_symbol
+        .get(&instrument_id.to_uppercase())
+        .map(String::as_str)
 }
 
 fn select_ctp_port_candidates(candidates: &[(u16, String, bool, bool)]) -> Vec<u16> {
@@ -776,7 +822,8 @@ async fn collect_ctp_subscriptions(
     let mut raw_set = BTreeSet::<String>::new();
     let mut contracts_by_upper = BTreeMap::<String, String>::new();
     let mut contract_to_symbol = HashMap::<String, String>::new();
-    let mut market_symbols = BTreeSet::<String>::new();
+    let mut main_contract_to_symbol = HashMap::<String, String>::new();
+    let mut continuous_symbols = BTreeSet::<String>::new();
 
     let mut record_engine =
         |contracts: Vec<String>,
@@ -787,7 +834,7 @@ async fn collect_ctp_subscriptions(
                 if is_actual_futures_contract(&c) {
                     contracts_by_upper.entry(c.to_uppercase()).or_insert(c);
                 } else {
-                    market_symbols.insert(c.to_uppercase());
+                    continuous_symbols.insert(c.to_uppercase());
                 }
             }
             for (inst_upper, sym_upper) in mapping {
@@ -800,7 +847,7 @@ async fn collect_ctp_subscriptions(
                         .entry(sub.symbol.to_uppercase())
                         .or_insert(sub.symbol);
                 } else {
-                    market_symbols.insert(sub.symbol.to_uppercase());
+                    continuous_symbols.insert(sub.symbol.to_uppercase());
                 }
             }
         };
@@ -819,69 +866,65 @@ async fn collect_ctp_subscriptions(
             );
         }
     }
-
-    // Resolve continuous symbols (e.g. BU0 -> bu2701) via active conditions/cache/rollovers/TQ.
-    let mut unresolved = Vec::new();
-    for sym in &market_symbols {
-        if let Some((contract_upper, _)) = contract_to_symbol.iter().find(|(_, v)| *v == sym) {
-            contracts_by_upper
-                .entry(contract_upper.clone())
-                .or_insert_with(|| contract_upper.clone());
-            continue;
+    for sym in quote_ctx.realtime_hub.chart_symbols().await {
+        if !is_actual_futures_contract(&sym) {
+            continuous_symbols.insert(sym.to_uppercase());
         }
+    }
+
+    // Resolve continuous symbols (e.g. EB0 -> eb2701) via cache -> live TQ -> rollovers.
+    // Never treat held/old position contracts in `contract_to_symbol` as the main contract.
+    let mut unresolved = Vec::new();
+    for sym in &continuous_symbols {
         if let Some((contract, cached_at)) = continuous_cache.get(sym) {
             if cached_at.elapsed() < Duration::from_secs(300) {
+                let upper = contract.to_uppercase();
                 contracts_by_upper
-                    .entry(contract.to_uppercase())
+                    .entry(upper.clone())
                     .or_insert_with(|| contract.clone());
-                contract_to_symbol.insert(contract.to_uppercase(), sym.clone());
+                contract_to_symbol.insert(upper.clone(), sym.clone());
+                main_contract_to_symbol.insert(upper, sym.clone());
                 continue;
             }
         }
         unresolved.push(sym.clone());
     }
 
-    if !unresolved.is_empty() {
-        if let Ok(rollovers) = n_core::storage::repo::all_rollovers(&quote_ctx.db).await {
-            let mut latest_by_sym = HashMap::<String, (String, String)>::new();
-            for row in rollovers {
-                let sym = row.symbol.to_uppercase();
-                let replace = latest_by_sym.get(&sym).is_none_or(|(ts, _)| row.ts > *ts);
-                if replace && is_actual_futures_contract(&row.to_contract) {
-                    latest_by_sym.insert(sym, (row.ts, row.to_contract));
-                }
-            }
-            let now_inst = Instant::now();
-            unresolved.retain(|sym| {
-                if let Some((_, contract)) = latest_by_sym.get(sym) {
-                    continuous_cache.insert(sym.clone(), (contract.clone(), now_inst));
-                    contracts_by_upper
-                        .entry(contract.to_uppercase())
-                        .or_insert_with(|| contract.clone());
-                    contract_to_symbol.insert(contract.to_uppercase(), sym.clone());
-                    false
-                } else {
-                    true
-                }
-            });
-        }
-    }
-
-    if !unresolved.is_empty() {
+    if !unresolved.is_empty() && quote_ctx.services.data_source.tq_is_available() {
         let tq = quote_ctx.services.data_source.tq_client().await;
         if let Ok(Ok(quotes)) =
             tokio::time::timeout(Duration::from_secs(3), tq.execution_quotes(&unresolved)).await
         {
             let now_inst = Instant::now();
+            unresolved.retain(|sym| {
+                let Some(contract) = quotes.get(sym).and_then(actual_contract_from_quote) else {
+                    return true;
+                };
+                let upper = contract.to_uppercase();
+                continuous_cache.insert(sym.clone(), (contract.clone(), now_inst));
+                contracts_by_upper
+                    .entry(upper.clone())
+                    .or_insert(contract);
+                contract_to_symbol.insert(upper.clone(), sym.clone());
+                main_contract_to_symbol.insert(upper, sym.clone());
+                false
+            });
+        }
+    }
+
+    if !unresolved.is_empty() {
+        if let Ok(rollovers) = n_core::storage::repo::all_rollovers(&quote_ctx.db).await {
+            let latest_by_sym = latest_rollover_contracts(&rollovers);
+            let now_inst = Instant::now();
             for sym in unresolved {
-                if let Some(q) = quotes.get(&sym) {
-                    if is_actual_futures_contract(&q.instrument_id) {
-                        continuous_cache.insert(sym.clone(), (q.instrument_id.clone(), now_inst));
-                        contracts_by_upper
-                            .entry(q.instrument_id.to_uppercase())
-                            .or_insert_with(|| q.instrument_id.clone());
-                        contract_to_symbol.insert(q.instrument_id.to_uppercase(), sym);
-                    }
+                if let Some(contract) = latest_by_sym.get(&sym) {
+                    let upper = contract.to_uppercase();
+                    continuous_cache.insert(sym.clone(), (contract.clone(), now_inst));
+                    contracts_by_upper
+                        .entry(upper.clone())
+                        .or_insert_with(|| contract.clone());
+                    contract_to_symbol.insert(upper.clone(), sym.clone());
+                    main_contract_to_symbol.insert(upper, sym);
                 }
             }
         }
@@ -891,6 +934,7 @@ async fn collect_ctp_subscriptions(
         subscribe_contracts: contracts_by_upper.into_values().collect(),
         raw_codes: raw_set.into_iter().collect(),
         contract_to_symbol,
+        main_contract_to_symbol,
     }
 }
 
@@ -1054,6 +1098,7 @@ fn spawn_execution(ctx: Arc<ServerContext>) {
                 }
                 n_core::trader::QuoteSource::Ctp => {
                     let mut contract_to_symbol = plan.contract_to_symbol;
+                    let mut main_contract_to_symbol = plan.main_contract_to_symbol;
                     if ctp_stream.is_none() {
                         let ports = prioritized_ctp_ports(&quote_ctx).await;
                         let mut chosen = None;
@@ -1214,6 +1259,35 @@ fn spawn_execution(ctx: Arc<ServerContext>) {
                                                 } => {
                                                     cursor = cursor.max(seq_id);
                                                     let inst_upper = instrument_id.to_uppercase();
+                                                    if let Some(chart_symbol) = ctp_chart_symbol_for_tick(
+                                                        &main_contract_to_symbol,
+                                                        &inst_upper,
+                                                    ) {
+                                                        let now_dt = chrono::Local::now().naive_local();
+                                                        let updated_bars = quote_ctx.services.live_chart.update_ctp_tick(
+                                                            chart_symbol,
+                                                            last_price,
+                                                            volume,
+                                                            open_interest,
+                                                            trading_day,
+                                                            now_dt,
+                                                        );
+                                                        for bar in updated_bars {
+                                                            let sym = bar.symbol.clone();
+                                                            let tf = bar.timeframe.clone();
+                                                            quote_ctx
+                                                                .realtime_hub
+                                                                .broadcast_kline(
+                                                                    quote_ctx.next_event_seq(),
+                                                                    "kline.partial",
+                                                                    &sym,
+                                                                    &tf,
+                                                                    serde_json::json!({ "symbol": sym, "timeframe": tf, "bar": bar }),
+                                                                )
+                                                                .await;
+                                                        }
+                                                    }
+
                                                     let mapped_symbol = contract_to_symbol
                                                         .get(&inst_upper)
                                                         .cloned()
@@ -1225,29 +1299,6 @@ fn spawn_execution(ctx: Arc<ServerContext>) {
                                                                 format!("{}0", prefix.to_uppercase())
                                                             }
                                                         });
-                                                    let now_dt = chrono::Local::now().naive_local();
-                                                    let updated_bars = quote_ctx.services.live_chart.update_ctp_tick(
-                                                        &mapped_symbol,
-                                                        last_price,
-                                                        volume,
-                                                        open_interest,
-                                                        trading_day,
-                                                        now_dt,
-                                                    );
-                                                    for bar in updated_bars {
-                                                        let sym = bar.symbol.clone();
-                                                        let tf = bar.timeframe.clone();
-                                                        quote_ctx
-                                                            .realtime_hub
-                                                            .broadcast_kline(
-                                                                quote_ctx.next_event_seq(),
-                                                                "kline.partial",
-                                                                &sym,
-                                                                &tf,
-                                                                serde_json::json!({ "symbol": sym, "timeframe": tf, "bar": bar }),
-                                                            )
-                                                            .await;
-                                                    }
 
                                                     if let Some(mut quote) = ev.to_execution_quote() {
                                                         quote.underlying_symbol = mapped_symbol.clone();
@@ -1301,6 +1352,7 @@ fn spawn_execution(ctx: Arc<ServerContext>) {
                                 }
                                 let next_plan = collect_ctp_subscriptions(&quote_ctx, &mut continuous_cache).await;
                                 contract_to_symbol = next_plan.contract_to_symbol;
+                                main_contract_to_symbol = next_plan.main_contract_to_symbol;
                                 let missing: Vec<String> = next_plan
                                     .subscribe_contracts
                                     .into_iter()
@@ -2784,6 +2836,71 @@ mod quote_delivery_tests {
         assert_eq!(
             n_core::trader::QuoteSource::default(),
             n_core::trader::QuoteSource::Ctp
+        );
+    }
+
+    #[test]
+    fn actual_contract_from_quote_prefers_underlying_contract_and_handles_continuous_code() {
+        let mut tq_continuous = quote("eb", 8522.0).quote;
+        tq_continuous.underlying_symbol = "DCE.eb2701".into();
+        assert_eq!(
+            actual_contract_from_quote(&tq_continuous).as_deref(),
+            Some("eb2701")
+        );
+
+        let mut explicit_contract = quote("pb2611", 16800.0).quote;
+        explicit_contract.underlying_symbol = "PB0".into();
+        assert_eq!(
+            actual_contract_from_quote(&explicit_contract).as_deref(),
+            Some("pb2611")
+        );
+
+        let mut unresolved = quote("eb", 8522.0).quote;
+        unresolved.underlying_symbol = "EB0".into();
+        assert_eq!(actual_contract_from_quote(&unresolved), None);
+    }
+
+    #[test]
+    fn latest_rollover_contracts_picks_confirmed_latest_and_ignores_invalid_rows() {
+        use n_core::storage::entities::rollovers::Model;
+        let row = |symbol: &str, ts: &str, to_contract: &str, confirmed: bool| Model {
+            symbol: symbol.into(),
+            ts: ts.into(),
+            from_contract: String::new(),
+            to_contract: to_contract.into(),
+            confirmed,
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        let resolved = latest_rollover_contracts(&[
+            row("EB0", "2026-10-20 09:05:00", "", false),
+            row("EB0", "2026-11-25 21:05:00", "eb2612", true),
+            row("EB0", "2026-12-01 09:05:00", "eb2701", true),
+            row("EB0", "2026-12-01 21:05:00", "eb2702", false),
+        ]);
+        assert_eq!(resolved.get("EB0").map(String::as_str), Some("eb2701"));
+    }
+
+    #[test]
+    fn ctp_chart_symbol_for_tick_excludes_non_main_and_held_old_contracts() {
+        let main_contract_to_symbol =
+            std::collections::HashMap::from([("EB2701".to_string(), "EB0".to_string())]);
+        assert_eq!(
+            ctp_chart_symbol_for_tick(&main_contract_to_symbol, "eb2701"),
+            Some("EB0")
+        );
+        assert_eq!(
+            ctp_chart_symbol_for_tick(&main_contract_to_symbol, "EB2701"),
+            Some("EB0")
+        );
+        // Old/held or far-month contracts must not update EB0's live chart candle
+        assert_eq!(
+            ctp_chart_symbol_for_tick(&main_contract_to_symbol, "eb2612"),
+            None
+        );
+        assert_eq!(
+            ctp_chart_symbol_for_tick(&main_contract_to_symbol, "eb2702"),
+            None
         );
     }
 }

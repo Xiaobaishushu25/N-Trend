@@ -241,7 +241,7 @@ impl Services {
         let rules = crate::quality::Rules::default();
         let closed_through = bars.last().map(bar_ts);
         let bars = crate::quality::review::warning_window(event, bars, &rules);
-        let quality = crate::quality::evaluate(
+        let mut quality = crate::quality::evaluate(
             event,
             bars,
             tick,
@@ -249,6 +249,7 @@ impl Services {
             "review_recompute",
             &rules,
         );
+        quality.v3 = Some(crate::quality::score_v3::score(&quality));
         let key = format!(
             "{}:{}:{}",
             quality.event_key, quality.input_hash, quality.parameter_hash
@@ -585,6 +586,11 @@ mod tests {
             recent.iter().map(|r| r.event_id).collect::<Vec<_>>(),
             vec![24, 23, 22, 21, 20]
         );
+        assert!(recent.iter().all(|row| row
+            .quality
+            .as_ref()
+            .and_then(|q| q.v3.as_ref())
+            .is_some()));
         let scored = services.review_score_cache.read().await.len();
         assert_eq!(
             scored, 5,

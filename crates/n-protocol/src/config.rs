@@ -238,6 +238,12 @@ pub struct ClientLocalSettings {
     pub chart_right_gap: usize,
     #[serde(alias = "min_bar_spacing")]
     pub min_bar_spacing: f64,
+    #[serde(
+        default = "default_true",
+        alias = "chart_allow_multiple_signals",
+        alias = "chartAllowMultipleSignals"
+    )]
+    pub chart_allow_multiple_signals: bool,
     pub timeframes: Vec<String>,
     #[serde(alias = "last_group_id")]
     pub last_group_id: Option<i64>,
@@ -316,6 +322,7 @@ impl Default for ClientLocalSettings {
             mobile_chart_fullscreen_bars: 180,
             chart_right_gap: 15,
             min_bar_spacing: 6.0,
+            chart_allow_multiple_signals: true,
             timeframes: vec![
                 "5m".to_string(),
                 "15m".to_string(),

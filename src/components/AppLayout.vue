@@ -375,6 +375,11 @@ onMounted(async () => {
   reportPerformance('layout_mounted', mountedAt)
   // 复盘窗口点击明细行时：主窗口接收事件并打开对应K线图（复盘点位重绘见 ChartView）
   try {
+    unlisteners.push(
+      await listen<import('../types').ClientLocalSettings>('client-settings-updated', (e) => {
+        settingsStore.setClientSettings(e.payload)
+      }),
+    )
     if (getCurrentWindow().label === 'main') {
       unlisteners.push(
         await listen<OpenReviewChartPayload>('open-review-chart', (e) => {

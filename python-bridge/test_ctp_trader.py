@@ -113,13 +113,23 @@ class QueryTests(unittest.TestCase):
     def test_login_failure_is_published_with_code_and_without_credentials(self):
         self.m.config.update(Password="fixture-password", AuthCode="fixture-auth")
         info=types.SimpleNamespace(ErrorID=3,ErrorMsg="reject fixture-password fixture-auth")
-        self.m.OnRspUserLogin(None,info,1,True)
+        with patch.object(bridge.threading, "Thread") as retry_thread:
+            self.m.OnRspUserLogin(None,info,1,True)
+        retry_thread.assert_not_called()
         health=self.m.health_snapshot()
         self.assertFalse(health["logged_in"])
         self.assertEqual(health["login_error_code"],3)
         self.assertNotIn("fixture-password",json.dumps(health))
         self.assertNotIn("fixture-auth",json.dumps(self.m.update_events))
         self.assertEqual(self.m.update_events[-1]["type"],"login_error")
+
+    def test_auth_failure_is_published_without_automatic_retry(self):
+        info=types.SimpleNamespace(ErrorID=7,ErrorMsg="invalid auth code")
+        with patch.object(bridge.threading, "Thread") as retry_thread:
+            self.m.OnRspAuthenticate(None,info,1,True)
+        retry_thread.assert_not_called()
+        self.assertFalse(self.m.is_authenticated)
+        self.assertEqual(self.m.health_snapshot()["login_error_code"],7)
 
     def setUp(self):
         self.m = bridge.CtpTraderManager({})

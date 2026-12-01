@@ -1,6 +1,6 @@
 //! P4 V1: 1-lot systematic strategy combining V3-Clean (>=38), Far-S1 (min_net_rr>=1.0),
-//! target<=3.5 ATR, Soft No-Follow (-0.60R), and two-stage S1-Lock (0.7T) + delayed trailing (1.8R / 0.8R)
-//! across all active varieties.
+//! target<=3.5 ATR, a volatility floor (ATR14/entry), Soft No-Follow (-0.60R), and two-stage
+//! S1-Lock (0.7T) + delayed trailing (1.8R / 0.8R) across all active varieties.
 use super::contract_guard::ContractGuard;
 use super::p3::risk_budget::{self, BudgetSettings, RiskBudget};
 use super::*;
@@ -18,6 +18,11 @@ const DEFAULT_NO_FOLLOW_STOP_R: f64 = -0.60;
 const DEFAULT_S1_LOCK_RATIO: f64 = 0.70;
 const DEFAULT_TRAIL_ACTIVATE_R: f64 = 1.8;
 const DEFAULT_TRAIL_DISTANCE_R: f64 = 0.8;
+/// 15m ATR14 / entry 的下限（0.0025 = 0.25%）。2026-07~11 复盘：在 P4 准入口径
+/// （old>=2.5、净 RR>=1、目标<=3.5 ATR）的 1,240 个信号里，ATR% 低于 0.25% 的占 31%，
+/// 平均 -0.538R；剔除后其余信号从 -0.279R 升到 -0.164R。该下限与 target<=3.5 ATR
+/// 不重复：目标上限按 ATR 归一化，恰好抹掉了绝对波动率信息。
+const DEFAULT_MIN_ATR_PCT: f64 = 0.0025;
 const WEEKEND_EXIT_LEAD_SECONDS: i64 = 5 * 60;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -35,6 +40,9 @@ pub struct P4Parameters {
     pub min_net_rr: f64,
     #[serde(default = "default_max_target_atr")]
     pub max_target_atr: f64,
+    /// ATR14/entry 的绝对波动率下限，0 表示关闭。
+    #[serde(default = "default_min_atr_pct")]
+    pub min_atr_pct: f64,
     #[serde(default = "default_no_follow_stop_r")]
     pub no_follow_stop_r: f64,
     #[serde(default = "default_s1_lock_ratio")]
@@ -61,6 +69,9 @@ fn default_min_net_rr() -> f64 {
 }
 fn default_max_target_atr() -> f64 {
     MAX_TARGET_ATR
+}
+fn default_min_atr_pct() -> f64 {
+    DEFAULT_MIN_ATR_PCT
 }
 fn default_no_follow_stop_r() -> f64 {
     DEFAULT_NO_FOLLOW_STOP_R
@@ -92,6 +103,7 @@ impl P4Parameters {
             min_v3_clean: default_min_v3_clean(),
             min_net_rr: default_min_net_rr(),
             max_target_atr: default_max_target_atr(),
+            min_atr_pct: default_min_atr_pct(),
             no_follow_stop_r: default_no_follow_stop_r(),
             s1_lock_ratio: default_s1_lock_ratio(),
             trail_activate_r: default_trail_activate_r(),
@@ -130,6 +142,10 @@ impl P4Parameters {
             "P4 目标ATR上限必须为正有限数"
         );
         ensure!(
+            self.min_atr_pct.is_finite() && self.min_atr_pct >= 0. && self.min_atr_pct < 0.05,
+            "P4 波动率门槛必须为 [0, 0.05) 之间的 ATR14/价格比例"
+        );
+        ensure!(
             self.no_follow_stop_r.is_finite()
                 && self.no_follow_stop_r > -1.
                 && self.no_follow_stop_r < 0.,
@@ -159,6 +175,7 @@ pub struct P4Strategy {
     budget: BudgetSettings,
     min_v3_clean: f64,
     max_target_atr: f64,
+    min_atr_pct: f64,
     entry_cutoffs: BTreeMap<String, String>,
 }
 
@@ -175,6 +192,7 @@ impl P4Strategy {
             budget: p.budget()?,
             min_v3_clean: p.min_v3_clean,
             max_target_atr: p.max_target_atr,
+            min_atr_pct: p.min_atr_pct,
             entry_cutoffs: p.entry_cutoffs,
         })
     }
@@ -245,9 +263,15 @@ impl Strategy for P4Strategy {
             };
             let lots = risk_budget::initial_volume(&snapshot, &self.budget)?;
             let target_atr = (snapshot.target - snapshot.entry) * snapshot.sign() / snapshot.atr14;
+            let atr_pct = if snapshot.entry > 0. && snapshot.atr14.is_finite() {
+                snapshot.atr14 / snapshot.entry
+            } else {
+                0.
+            };
             let reason = reason
                 .or((lots == 0).then_some("risk_budget_exceeded"))
-                .or((target_atr - self.max_target_atr > 1e-9).then_some("target_atr_above_max"));
+                .or((target_atr - self.max_target_atr > 1e-9).then_some("target_atr_above_max"))
+                .or((atr_pct + 1e-12 < self.min_atr_pct).then_some("atr_pct_below_min"));
             if let Some(reason) = reason {
                 let mut audit: State = serde_json::from_value(state.clone())?;
                 if let Some(decision) = audit.decisions.get_mut(&plan.signal_id) {
@@ -256,6 +280,8 @@ impl Strategy for P4Strategy {
                     decision["values"]["min_v3_clean"] = json!(self.min_v3_clean);
                     decision["values"]["target_atr"] = json!(target_atr);
                     decision["values"]["max_target_atr"] = json!(self.max_target_atr);
+                    decision["values"]["atr_pct"] = json!(atr_pct);
+                    decision["values"]["min_atr_pct"] = json!(self.min_atr_pct);
                 }
                 audit.pending.remove(&plan.signal_id);
                 *state = serde_json::to_value(audit)?;
@@ -269,6 +295,8 @@ impl Strategy for P4Strategy {
                 "approved_lots": lots,
                 "min_v3_clean": self.min_v3_clean,
                 "max_target_atr": self.max_target_atr,
+                "atr_pct": atr_pct,
+                "min_atr_pct": self.min_atr_pct,
             });
             result.push(TradeIntent::Open(plan));
         }

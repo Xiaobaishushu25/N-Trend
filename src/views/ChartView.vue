@@ -725,6 +725,11 @@ const hiddenNumbers = ref<Set<number>>(new Set())
 /** 最近历史形态中用户主动点开绘制到K线图上的编号 */
 const shownRecentNumbers = ref<Set<number>>(new Set())
 
+/** 多信号绘制是终端本地偏好，关闭后活跃信号与最近信号共用同一个绘制名额。 */
+const allowMultipleSignalDrawings = computed(
+  () => settingsStore.clientSettings.chartAllowMultipleSignals ?? true,
+)
+
 /** 是否在K线图上标记当前视图的最高价/最低价 */
 const showExtremes = ref(true)
 
@@ -1660,6 +1665,11 @@ function toggleRecentPattern(num: number) {
   if (next.has(num)) {
     next.delete(num)
   } else {
+    if (!allowMultipleSignalDrawings.value) {
+      hiddenNumbers.value = new Set(signals.value.map((signal) => signal.number))
+      shownRecentNumbers.value = new Set([num])
+      return
+    }
     next.add(num)
   }
   shownRecentNumbers.value = next
@@ -1700,6 +1710,13 @@ function handleChartWheel(e: WheelEvent) {
 function togglePattern(num: number) {
   const next = new Set(hiddenNumbers.value)
   if (next.has(num)) {
+    if (!allowMultipleSignalDrawings.value) {
+      hiddenNumbers.value = new Set(
+        signals.value.map((signal) => signal.number).filter((number) => number !== num),
+      )
+      shownRecentNumbers.value = new Set()
+      return
+    }
     next.delete(num)
   } else {
     next.add(num)
@@ -2145,8 +2162,30 @@ async function deleteManualLevel(level: import('../types').ManualLevelDto) {
 
 let unlisteners: (() => void)[] = []
 
+/** 将已有绘制收敛为一个；优先保留当前排序最靠前的活跃信号。 */
+function enforceSingleSignalDrawing() {
+  if (allowMultipleSignalDrawings.value) return
+  const visibleActive = signals.value.filter((signal) => !hiddenNumbers.value.has(signal.number))
+  if (visibleActive.length) {
+    const keep = visibleActive[0].number
+    hiddenNumbers.value = new Set(
+      signals.value.map((signal) => signal.number).filter((number) => number !== keep),
+    )
+    shownRecentNumbers.value = new Set()
+    return
+  }
+  const visibleRecent = recentHistorySignals.value.filter((signal) => shownRecentNumbers.value.has(signal.number))
+  if (visibleRecent.length > 1) shownRecentNumbers.value = new Set([visibleRecent[0].number])
+}
+
 // 形态列表就绪后（含进入页面、扫描完成刷新）按默认规则隐藏非首个形态
-watch(signals, applyDefaultHidden, { immediate: true })
+watch(signals, () => {
+  applyDefaultHidden()
+  enforceSingleSignalDrawing()
+}, { immediate: true })
+
+// 从设置窗口关闭多信号绘制时立即整理当前图表，无需重新进入页面。
+watch(allowMultipleSignalDrawings, enforceSingleSignalDrawing)
 
 // 修改“默认显示首个信号”设置后，重新应用K线图上的默认隐藏规则
 watch(() => settingsStore.settings.ui.chart_show_first_signal, () => {

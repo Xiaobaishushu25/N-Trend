@@ -284,6 +284,7 @@ const clientSettings = ref<ClientLocalSettings>({
   mobileChartFullscreenBars: 180,
   chartRightGap: 15,
   minBarSpacing: 6,
+  chartAllowMultipleSignals: true,
   timeframes: ['5m', '15m', '30m', '1h', '2h', '4h', '1d'],
   lastGroupId: null,
   desktopNotificationEnabled: true,
@@ -347,6 +348,7 @@ async function loadClientSettings() {
       mobileChartFullscreenBars: Number(s.mobileChartFullscreenBars ?? (s as any).mobile_chart_fullscreen_bars) || 180,
       chartRightGap: Number(s.chartRightGap ?? (s as any).chart_right_gap) || 15,
       minBarSpacing: Number(s.minBarSpacing ?? (s as any).min_bar_spacing) || 6,
+      chartAllowMultipleSignals: s.chartAllowMultipleSignals ?? (s as any).chart_allow_multiple_signals ?? true,
       timeframes: Array.isArray(s.timeframes) && s.timeframes.length > 0 ? s.timeframes : ['5m', '15m', '30m', '1h', '2h', '4h', '1d'],
       lastGroupId: s.lastGroupId ?? (s as any).last_group_id ?? null,
       desktopNotificationEnabled: s.desktopNotificationEnabled ?? (s as any).desktop_notification_enabled ?? true,
@@ -391,6 +393,7 @@ async function saveClientSettings() {
       mobileChartFullscreenBars,
       chartRightGap,
       minBarSpacing,
+      chartAllowMultipleSignals: raw.chartAllowMultipleSignals ?? true,
       timeframes: Array.isArray(raw.timeframes) && raw.timeframes.length > 0 ? raw.timeframes : ['5m', '15m', '30m', '1h', '2h', '4h', '1d'],
       lastGroupId: raw.lastGroupId ?? null,
       desktopNotificationEnabled: raw.desktopNotificationEnabled ?? true,
@@ -402,6 +405,13 @@ async function saveClientSettings() {
     }
     await api.updateClientSettings(payload)
     settingsStore.setClientSettings(payload)
+    if (inTauri) {
+      try {
+        await emit('client-settings-updated', payload)
+      } catch {
+        // 跨窗口同步失败不影响本窗口保存，主窗口下次加载设置时仍会生效。
+      }
+    }
 
     // 即时更新 pinia store 中的 UI 设置，使图表视图立即生效
     if (settingsStore.settings?.ui) {
@@ -968,6 +978,13 @@ onMounted(async () => {
                     <Tip text="图表横向缩放时防止K线过细的最小像素间距。" />
                   </div>
                   <n-input-number v-model:value="clientSettings.minBarSpacing" :min="2" :max="30" class="setting-input-number" />
+                </div>
+                <div class="setting-card-row is-switch-row">
+                  <div class="row-label">
+                    允许同时绘制多个信号
+                    <Tip text="关闭后，K线图一次只绘制一个信号；点击另一个信号会自动关闭当前绘制。再次点击当前信号仍可隐藏它。" />
+                  </div>
+                  <n-switch v-model:value="clientSettings.chartAllowMultipleSignals" />
                 </div>
                 <div class="setting-card-row">
                   <div class="row-label">

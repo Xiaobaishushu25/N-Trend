@@ -849,6 +849,8 @@ export interface ClientLocalSettings {
   mobile_chart_fullscreen_bars?: number
   chartRightGap: number
   minBarSpacing: number
+  /** 是否允许K线图同时绘制多个信号；关闭后新选择的信号会替换当前绘制 */
+  chartAllowMultipleSignals: boolean
   timeframes: string[]
   lastGroupId: number | null
   desktopNotificationEnabled: boolean

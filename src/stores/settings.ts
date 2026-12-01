@@ -11,6 +11,7 @@ export const defaultClientSettings = (): ClientLocalSettings => ({
   mobileChartFullscreenBars: 180,
   chartRightGap: 15,
   minBarSpacing: 6,
+  chartAllowMultipleSignals: true,
   timeframes: ['5m', '15m', '30m', '1h', '2h', '4h', '1d'],
   lastGroupId: null,
   desktopNotificationEnabled: true,
@@ -151,6 +152,11 @@ export const useSettingsStore = defineStore('settings', {
           : Array.isArray((client as any).manual_level_events)
             ? (client as any).manual_level_events
             : (this.clientSettings.manualLevelEvents || ['approach', 'testing', 'breakout', 'rejection', 'retest']),
+        chartAllowMultipleSignals:
+          client.chartAllowMultipleSignals ??
+          (client as any).chart_allow_multiple_signals ??
+          this.clientSettings.chartAllowMultipleSignals ??
+          true,
       }
     },
     async save(next: Config) {

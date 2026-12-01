@@ -276,6 +276,13 @@ fn bad_inputs_are_explicit_and_never_fake_full_scores() {
     let mut roll = bs.clone();
     roll[i].rollover = true;
     assert_eq!(score(&e, &roll, tick).status, "rollover");
+    let mut old_roll = bs.clone();
+    old_roll[i - Rules::default().warmup_max].rollover = true;
+    assert_eq!(
+        score(&e, &old_roll, tick).status,
+        "ok",
+        "a rollover outside the effective MA/ATR evidence must not invalidate the setup"
+    );
     let mut missing = bs.clone();
     missing.remove(i + 2);
     assert_eq!(score(&e, &missing, tick).status, "missing_data");
