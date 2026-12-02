@@ -42,6 +42,8 @@ pub struct ServerContext {
     pub automatic_backup: Mutex<Option<(chrono::NaiveDate, n_core::backup::SnapshotResult)>>,
     pub backup_download: Arc<tokio::sync::Semaphore>,
     pub(crate) history_cache: crate::instance_runtime::HistoryCache,
+    /// 实例级行情健康：把"桥接登录成功"和"行情真的在推"分开观测。
+    pub market_watch: crate::market_watch::MarketWatch,
 }
 
 impl ServerContext {
@@ -132,6 +134,7 @@ impl ServerContext {
             automatic_backup: Mutex::new(None),
             backup_download: Arc::new(tokio::sync::Semaphore::new(1)),
             history_cache: Default::default(),
+            market_watch: crate::market_watch::MarketWatch::new(),
         })
     }
 

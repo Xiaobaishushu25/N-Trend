@@ -26,8 +26,10 @@ from tqsdk import TqApi, TqAuth
 from tqsdk.exceptions import TqTimeoutError
 
 # Configure logging
+# 默认 INFO。现场复现时用 NTREND_BRIDGE_LOG_LEVEL=DEBUG 启动，
+# 访问日志与逐条回调都会恢复原始粒度。
 logging.basicConfig(
-    level=logging.INFO,
+    level=os.environ.get("NTREND_BRIDGE_LOG_LEVEL", "INFO").upper(),
     format="%(asctime)s [%(levelname)s] [TqBridge] %(message)s",
     datefmt="%Y-%m-%d %H:%M:%S",
 )
@@ -1599,13 +1601,89 @@ def create_app() -> web.Application:
     return app
 
 
-class SilentEventAccessLogger(AccessLogger):
-    """过滤高频探活与事件长轮询正常返回的冗余访问日志，仅在异常报错 (>=400) 时输出。"""
+class _AccessAggregator:
+    """把高频成功访问折叠成每分钟一行，异常仍逐条输出。
 
-    def log(self, request, response, time):
-        if request.path in ("/health", "/api/events") and response.status < 400:
+    逐条访问日志会淹没有用信息，但"每分钟多少次"恰恰是排查重连风暴的依据，
+    因此折叠时保留 count / errors / avg_ms / max_ms，慢请求和风暴都还看得见。
+    """
+
+    def __init__(self, window_secs: float = 60.0):
+        self.window_secs = window_secs
+        self._lock = threading.Lock()
+        self._buckets: Dict[str, Dict[str, float]] = {}
+        self._started = time.time()
+        self._flusher: Optional[threading.Thread] = None
+
+    def observe(self, key: str, status: int, elapsed_ms: float) -> None:
+        with self._lock:
+            bucket = self._buckets.setdefault(
+                key, {"count": 0.0, "errors": 0.0, "total_ms": 0.0, "max_ms": 0.0}
+            )
+            bucket["count"] += 1
+            if status >= 400:
+                bucket["errors"] += 1
+            bucket["total_ms"] += elapsed_ms
+            bucket["max_ms"] = max(bucket["max_ms"], elapsed_ms)
+            start_flusher = self._flusher is None
+            if start_flusher:
+                self._flusher = threading.Thread(
+                    target=self._run, name="tq-access-flush", daemon=True
+                )
+        if start_flusher:
+            self._flusher.start()
+
+    def _run(self) -> None:
+        while True:
+            time.sleep(self.window_secs)
+            self.flush()
+
+    def flush(self, now: Optional[float] = None) -> None:
+        now = time.time() if now is None else now
+        with self._lock:
+            if now - self._started < self.window_secs:
+                return
+            buckets, self._buckets = self._buckets, {}
+            self._started = now
+        for key, bucket in sorted(buckets.items()):
+            count = int(bucket["count"])
+            logger.info(
+                "HTTP_SUMMARY %s count=%d errors=%d avg_ms=%.1f max_ms=%.0f",
+                key,
+                count,
+                int(bucket["errors"]),
+                bucket["total_ms"] / count,
+                bucket["max_ms"],
+            )
+
+
+ACCESS_AGGREGATE = _AccessAggregator()
+
+
+class AggregatingAccessLogger(AccessLogger):
+    """探活静默、高频访问按分钟汇总，任何 4xx/5xx 逐条保留。"""
+
+    SILENT_PATHS = frozenset({"/health", "/api/events"})
+
+    def log(self, request, response, elapsed):
+        path = request.path
+        status = response.status
+        if status >= 400:
+            logger.warning(
+                "HTTP %s %s -> %s (%.0fms)",
+                request.method,
+                path,
+                status,
+                elapsed * 1000,
+            )
             return
-        super().log(request, response, time)
+        if path in self.SILENT_PATHS:
+            return
+        if logger.isEnabledFor(logging.DEBUG):
+            # 现场复现时保留原始逐条访问日志，排查结束后重启即恢复聚合。
+            super().log(request, response, elapsed)
+            return
+        ACCESS_AGGREGATE.observe(f"{request.method} {path}", status, elapsed * 1000)
 
 
 def main():
@@ -1672,7 +1750,7 @@ def main():
             host="127.0.0.1",
             port=port,
             print=logger.info,
-            access_log_class=SilentEventAccessLogger,
+            access_log_class=AggregatingAccessLogger,
         )
     except OSError as e:
         logger.error("Port %d is already in use: %s", port, e)

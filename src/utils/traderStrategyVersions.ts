@@ -65,7 +65,8 @@ const fields: Record<string, string> = {
   fees: '费率表', calendar: '交易日历', entry_cutoffs: '按合约限制开仓',
   mode: '执行模式', max_risk_percent: '最大风险比例', default_large_volume: '大仓手数',
   default_small_volume: '小仓手数', daily_loss_limit_r: '日亏损上限（R）', order_wait_seconds: '委托等待（秒）',
-  slippage_ticks: '报单偏移（tick）', max_slippage_ticks: '最大入场滑点（tick）',
+  entry_offset_ticks: '入场穿价（tick）', exit_offset_ticks: '出场穿价（tick）',
+  max_chase_ticks: '最大追价（tick）', entry_wait_seconds: '入场挂单等待（秒）',
   max_exit_slippage_ticks: '最大平仓滑点（tick）', min_entry_risk_ticks: '最小入场风险（tick）',
   filter_long_s1_wick: '过滤 S1 长影线', quote_source: '执行行情来源',
 }

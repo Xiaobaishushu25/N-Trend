@@ -5,6 +5,7 @@ mod ctp_login;
 mod ctp_sidecar;
 mod instance_runtime;
 mod lock;
+mod market_watch;
 mod realtime;
 mod runtime;
 mod secrets;
@@ -36,8 +37,11 @@ fn log_filter(level: &str) -> tracing_subscriber::EnvFilter {
         return tracing_subscriber::EnvFilter::try_from_default_env()
             .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(level));
     }
+    // market_trace 是逐品种 K 线诊断（KLINE_TRACE/SOURCE/ANOMALY/PIPELINE），
+    // 默认关闭；需要时用 RUST_LOG=...,market_trace=info 临时打开，不必重新编译。
+    // audit=info 让审计台账不受全局级别影响：即使日志调成 warn，状态变更仍要留档。
     let base = format!(
-        "{level},sqlx=warn,sqlx::query=error,sea-orm=warn,sea_orm=warn,hyper=warn,reqwest=warn,rustls=warn,h2=warn,tower_http=warn"
+        "{level},audit=info,market_trace=warn,sqlx=warn,sqlx::query=error,sea-orm=warn,sea_orm=warn,hyper=warn,reqwest=warn,rustls=warn,h2=warn,tower_http=warn"
     );
     tracing_subscriber::EnvFilter::try_new(&base)
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info,sqlx=warn,sea-orm=warn"))
@@ -147,6 +151,13 @@ async fn main() -> anyhow::Result<()> {
         "🚀 ntrend-server v{} 启动 | 数据目录: {}",
         env!("CARGO_PKG_VERSION"),
         data_dir.display()
+    );
+    tracing::info!(
+        target: "audit",
+        event = "startup",
+        version = env!("CARGO_PKG_VERSION"),
+        pid = std::process::id(),
+        "服务启动"
     );
 
     let db = storage::connect(&db_path).await?;
@@ -315,6 +326,8 @@ async fn main() -> anyhow::Result<()> {
     // 启动后台运行时任务（调度器、实时现价轮询、天勤闭合事件消费）
     let close_scan_mode = ctx.services.scheduler_config().await.close_scan_mode;
     runtime::spawn_runtime_tasks(ctx.clone(), close_scan_mode);
+    // 实例级行情观测：轮询每个 CTP 桥接的 /market/health，与实例消费时间合并判定。
+    market_watch::spawn_bridge_poller(ctx.clone());
 
     // 构建 Axum REST API 与 WebSocket 路由
     let router = api::build_router(ctx.clone());
@@ -342,38 +355,73 @@ async fn main() -> anyhow::Result<()> {
     }
     n_core::process::SidecarManager::stop();
     tracing::info!("👋 ntrend-server 已完全退出");
+    tracing::info!(target: "audit", event = "shutdown", "服务退出");
     Ok(())
 }
 
+/// 审计台账的日志 target。带这个 target 的记录只落 ntrend.audit.log，
+/// 不进主日志，也不受日志级别过滤（级别再高也保留状态变更）。
+pub const AUDIT_TARGET: &str = "audit";
+
 fn init_logging(dir: &Path, level: &str) -> anyhow::Result<()> {
+    use tracing_subscriber::filter::FilterFn;
+    use tracing_subscriber::Layer;
+
     std::fs::create_dir_all(dir)?;
     prune_application_logs(
         dir,
+        "ntrend.log.",
         std::time::Duration::from_secs(14 * 24 * 3600),
         512 * 1024 * 1024,
+    );
+    prune_application_logs(
+        dir,
+        "ntrend.audit.log.",
+        std::time::Duration::from_secs(90 * 24 * 3600),
+        64 * 1024 * 1024,
     );
     let file_appender = tracing_appender::rolling::daily(dir, "ntrend.log");
     let (file_writer, guard) = tracing_appender::non_blocking(file_appender);
     std::mem::forget(guard);
+    // 审计台账：只记状态变更（启停、行情源切换、连接建断、成交回报），
+    // 一天几十到几百行，单独保留 90 天，回答"什么时候发生了什么"。
+    let audit_appender = tracing_appender::rolling::daily(dir, "ntrend.audit.log");
+    let (audit_writer, audit_guard) = tracing_appender::non_blocking(audit_appender);
+    std::mem::forget(audit_guard);
+
     let filter = log_filter(level);
     let console = tracing_subscriber::fmt::layer()
         .with_timer(LocalTime)
         .with_target(false)
-        .with_writer(std::io::stdout);
+        .with_writer(std::io::stdout)
+        .with_filter(FilterFn::new(|meta| meta.target() != AUDIT_TARGET));
     let file = tracing_subscriber::fmt::layer()
         .with_timer(LocalTime)
         .with_target(false)
         .with_ansi(false)
-        .with_writer(file_writer);
+        .with_writer(file_writer)
+        .with_filter(FilterFn::new(|meta| meta.target() != AUDIT_TARGET));
+    let audit = tracing_subscriber::fmt::layer()
+        .with_timer(LocalTime)
+        .with_target(false)
+        .with_ansi(false)
+        .with_writer(audit_writer)
+        .with_filter(FilterFn::new(|meta| meta.target() == AUDIT_TARGET));
     tracing_subscriber::registry()
         .with(filter)
         .with(console)
         .with(file)
+        .with(audit)
         .init();
     Ok(())
 }
 
-fn prune_application_logs(dir: &Path, max_age: std::time::Duration, max_bytes: u64) {
+fn prune_application_logs(
+    dir: &Path,
+    prefix: &str,
+    max_age: std::time::Duration,
+    max_bytes: u64,
+) {
     let now = std::time::SystemTime::now();
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
@@ -383,7 +431,7 @@ fn prune_application_logs(dir: &Path, max_age: std::time::Duration, max_bytes: u
         .filter_map(|entry| {
             let name = entry.file_name();
             let name = name.to_string_lossy();
-            if !name.starts_with("ntrend.log.") {
+            if !name.starts_with(prefix) {
                 return None;
             }
             let metadata = entry.metadata().ok()?;

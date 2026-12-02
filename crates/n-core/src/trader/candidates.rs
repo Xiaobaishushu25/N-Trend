@@ -897,7 +897,8 @@ impl Strategy for CandidateStrategy {
             next_quote: true,
             terminal_rejections: true,
             complete_15m: true,
-            entry_timeout_seconds: None,
+            // 撤单重试与出场重报节奏统一 3 秒；入场等待是 entry_wait_seconds，不受此约束。
+            cancel_retry_seconds: Some(3),
         }
     }
     fn check_entry(

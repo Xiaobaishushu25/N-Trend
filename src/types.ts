@@ -1022,8 +1022,10 @@ export interface ExecutionConfig {
   default_small_volume: number
   daily_loss_limit_r: number
   order_wait_seconds?: number
-  slippage_ticks?: number
-  max_slippage_ticks?: number
+  entry_offset_ticks?: number
+  exit_offset_ticks?: number
+  max_chase_ticks?: number
+  entry_wait_seconds?: number
   max_exit_slippage_ticks?: number
   min_entry_risk_ticks?: number
   filter_long_s1_wick?: boolean
@@ -1126,6 +1128,59 @@ export interface TraderInstanceCatalog {
   default_instance_id: string
   instances: TraderInstanceRow[]
   modules: { strategies: { id: string; version: string }[]; exit_policies: string[]; sizing_policies: string[]; presets?: { label: string; definition: StrategyDefinition }[] }
+}
+
+/** 实例专属 CTP 桥接的行情健康（来自 /market/health）。 */
+export interface MarketBridgeHealth {
+  port: number
+  stream_id: string
+  connected: boolean
+  logged_in: boolean
+  last_tick_at: number
+  secs_since_tick: number | null
+  latest_seq_id: number
+  seq_advancing: boolean
+  seq_delta_60s: number
+  subscribed_count: number
+  sampled_age: number
+  observed: boolean
+  /** 该桥接是否就是当前执行行情流的供数方；false 时只作参考，不参与判定。 */
+  is_feed: boolean
+}
+
+/**
+ * 实例级行情状态。
+ * ok/lagging/stalled/silent/disconnected 是交易时段内的真实判定，
+ * closed/paused/idle 是灰态，避免在休市或空订阅时误报。
+ */
+export type MarketFeedLevel = 'ok' | 'lagging' | 'stalled' | 'silent' | 'disconnected' | 'closed' | 'paused' | 'idle'
+
+export interface MarketFeedRow {
+  instance_id: string
+  quote_source: 'ctp' | 'tianqin'
+  paused: boolean
+  contracts: number
+  port: number | null
+  /** 本实例桥接是否为当前执行行情流的供数方（天勤实例恒为 false）。 */
+  bridge_is_feed: boolean
+  level: MarketFeedLevel
+  label: string
+  session_open: boolean
+  last_quote_at: number
+  secs_since_quote: number | null
+  quotes_last_minute: number
+  last_instrument: string
+  bridge: MarketBridgeHealth | null
+}
+
+export interface MarketHealthResponse {
+  server_time: number
+  session_open: boolean
+  ok_seconds: number
+  lag_seconds: number
+  /** 全局执行行情流实际使用的源；多实例时可能不是该实例自己的桥接。 */
+  route: { source: string; port: number | null; stream_id: string; since: number } | null
+  instances: MarketFeedRow[]
 }
 export interface SimnowLoginInput {
   broker_id?: string

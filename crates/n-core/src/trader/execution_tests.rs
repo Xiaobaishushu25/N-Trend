@@ -561,6 +561,18 @@ impl Drop for Counter {
 async fn ready(engine: &ExecutionEngine, orders: Vec<Value>, trades: Vec<Value>) {
     ready_with_funds(engine, orders, trades, 50000.0, 0.0).await;
 }
+/// 资金时间戳：墙钟保证同一测试内多次 `ready` 之间严格递增（资金恢复判定依赖它前进），
+/// 但必须落回引擎时钟窗口——ReplayClock 固定在测试起点，墙钟一旦跨秒就会比引擎时钟
+/// 快 ~1s，被 `EntryFunds::fresh` 的 `(-1, 60]` 当成未来数据拒收，导致偶发不报单。
+fn funds_updated_at(engine: &ExecutionEngine) -> f64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let clock = engine.now_utc().timestamp() as f64;
+    let wall = chrono::Utc::now().timestamp_micros() as f64 / 1_000_000.0;
+    let bump = SEQ.fetch_add(1, Ordering::Relaxed) as f64 * 1e-6;
+    wall.min(clock + 0.9) + bump
+}
+
 async fn ready_with_funds(
     engine: &ExecutionEngine,
     orders: Vec<Value>,
@@ -572,11 +584,13 @@ async fn ready_with_funds(
         .reconcile_entry_age("PB0", &["2026-10-16 10:00:00".into()])
         .await
         .unwrap();
+    // 资金时间戳必须落在引擎时钟的窗口内，同时保证多次调用严格递增。
+    let funds_updated_at = funds_updated_at(engine);
     engine
         .reconcile(&json!({"bridge_online":true,"health": {
         "ready":true,"logged_in":true,"sync_pending":false,"trading_day":"20261016",
         "broker_id":"fake","user_id":"offline-test"
-    }, "account":{"available":available,"curr_margin":margin,"updated_at":chrono::Utc::now().timestamp_micros() as f64 / 1000000.0},
+    }, "account":{"available":available,"curr_margin":margin,"updated_at":funds_updated_at},
        "orders":orders,"trades":trades,"broker_positions":[]}))
         .await
         .unwrap();
@@ -1154,6 +1168,269 @@ async fn cancel_pending_keeps_unknown_exposure_without_starving_other_conditions
         assert_eq!(o.phase, OrderPhase::Unknown);
         assert!(o.note.contains("撤单未确认"));
     }
+}
+
+/// `drive` 的候选循环与 `close_reservation` 都改读这份汇总；二者口径必须与
+/// 逐候选扫描全部委托的旧实现逐值相等，且委托一改就要重算。
+#[test]
+fn condition_progress_aggregates_once_and_invalidates_on_order_change() {
+    let order = |reference: &str,
+                 condition: &str,
+                 reason: Option<&str>,
+                 phase: OrderPhase,
+                 filled: i32| ExecutionOrder {
+        origin: Default::default(),
+        request: OrderInsertRequest {
+            instrument_id: "pb2611".to_string(),
+            exchange_id: Some("SHFE".to_string()),
+            direction: "buy".to_string(),
+            offset: if reason.is_some() {
+                "close_today"
+            } else {
+                "open"
+            }
+            .to_string(),
+            price: 1000.0,
+            volume: 5,
+            order_ref: Some(reference.to_string()),
+        },
+        condition_id: condition.to_string(),
+        reason: reason.map(str::to_string),
+        phase,
+        reported_filled: filled,
+        filled,
+        submitted_at: 1,
+        entry_fill_notional: 0.,
+        action_at: 1,
+        trading_day: "20261124".to_string(),
+        note: String::new(),
+        cancel_attempts: 0,
+        funds_at_submit: None,
+        entry_rules: None,
+        execution_assessment: None,
+    };
+
+    let mut orders = super::execution_store::Orders::default();
+    orders.insert("1".into(), order("1", "c1", None, OrderPhase::Working, 2));
+    orders.insert(
+        "2".into(),
+        order("2", "c1", None, OrderPhase::Terminal, 1),
+    );
+    orders.insert(
+        "3".into(),
+        order("3", "c1", Some("stop"), OrderPhase::Working, 4),
+    );
+    orders.insert("4".into(), order("4", "c2", None, OrderPhase::Working, 3));
+
+    let progress = orders.condition_progress();
+    for id in ["c1", "c2"] {
+        let scanned: i32 = orders
+            .values()
+            .filter(|o| o.condition_id == id && o.reason.is_none())
+            .map(|o| o.filled)
+            .sum();
+        assert_eq!(
+            progress[id].open_filled, scanned,
+            "{id} 的入场成交量必须与逐委托扫描一致"
+        );
+    }
+    assert_eq!(progress["c1"].open_filled, 3);
+    assert_eq!(progress["c2"].open_filled, 3);
+    let reserved: i32 = orders
+        .values()
+        .filter(|o| o.condition_id == "c1" && o.reason.is_some())
+        .fold(0, |qty, o| qty.saturating_add(o.reserved_quantity()));
+    assert_eq!(reserved, 1);
+    assert_eq!(progress["c1"].exit_reserved, reserved);
+
+    // 委托变更必须让缓存失效：否则 drive 会拿旧成交量计算剩余手数与平仓保留量。
+    orders.get_mut("1").unwrap().filled = 5;
+    let refreshed = orders.condition_progress();
+    assert!(!Arc::ptr_eq(&progress, &refreshed));
+    assert_eq!(refreshed["c1"].open_filled, 6);
+    assert_eq!(refreshed["c1"].exit_reserved, 1);
+}
+
+/// 条件索引必须复现旧 sort 的顺序，并且只在条件数量变化时重建。
+#[test]
+fn condition_order_index_rebuilds_on_insert_and_keeps_sort_key_order() {
+    let condition = |id: &str, warning_bar_ts: &str, signal_id: &str| ConditionOrder {
+        frozen: None,
+        origin: TradeOrigin {
+            signal_id: signal_id.to_string(),
+            ..Default::default()
+        },
+        id: id.to_string(),
+        event_id: None,
+        symbol: "PB0".into(),
+        instrument_id: "pb2611".into(),
+        direction: "up".into(),
+        tier: PositionTier::Small,
+        entry_price: 15000.0,
+        stop_price: 14900.0,
+        target_price: 15200.0,
+        risk: 100.0,
+        score: 3.0,
+        volume: 1,
+        warning_bar_ts: warning_bar_ts.into(),
+        trigger_ts: None,
+        bars_waited: 0,
+        max_wait_bars: 10,
+        state: ConditionState::Pending,
+        created_at: 1000,
+        note: String::new(),
+    };
+
+    let mut state = ExecutionState::default();
+    // 故意乱序插入，验证索引自己排
+    state
+        .conditions
+        .insert("c".into(), condition("c", "2026-12-02 10:15:00", "s2"));
+    state
+        .conditions
+        .insert("a".into(), condition("a", "2026-12-02 10:00:00", "s1"));
+    state
+        .conditions
+        .insert("b".into(), condition("b", "2026-12-02 10:00:00", "s1"));
+
+    let order = state.condition_order();
+    assert_eq!(
+        order.iter().map(String::as_str).collect::<Vec<_>>(),
+        vec!["a", "b", "c"],
+        "同一 warning/signal 内按 id 升序"
+    );
+    let cached = state.condition_order();
+    assert!(Arc::ptr_eq(&order, &cached), "未变化时不应重建");
+
+    state
+        .conditions
+        .insert("d".into(), condition("d", "2026-12-02 09:45:00", "s0"));
+    let rebuilt = state.condition_order();
+    assert!(!Arc::ptr_eq(&order, &rebuilt), "新增条件必须重建");
+    assert_eq!(
+        rebuilt.iter().map(String::as_str).collect::<Vec<_>>(),
+        vec!["d", "a", "b", "c"]
+    );
+}
+
+/// drive 候选必须复现旧 `sort_by_key((!closes, warning, signal, id))` 的顺序：
+/// 有平仓任务的排最前，其余保持条件索引顺序；非候选不得混入。
+#[test]
+fn drive_candidates_put_closing_tasks_first_and_keep_index_order() {
+    let condition = |id: &str, warning_bar_ts: &str, signal_id: &str, state: ConditionState| {
+        ConditionOrder {
+            frozen: None,
+            origin: TradeOrigin {
+                signal_id: signal_id.to_string(),
+                ..Default::default()
+            },
+            id: id.to_string(),
+            event_id: None,
+            symbol: "PB0".into(),
+            instrument_id: "pb2611".into(),
+            direction: "up".into(),
+            tier: PositionTier::Small,
+            entry_price: 15000.0,
+            stop_price: 14900.0,
+            target_price: 15200.0,
+            risk: 100.0,
+            score: 3.0,
+            volume: 1,
+            warning_bar_ts: warning_bar_ts.into(),
+            trigger_ts: None,
+            bars_waited: 0,
+            max_wait_bars: 10,
+            state,
+            created_at: 1000,
+            note: String::new(),
+        }
+    };
+
+    let mut state = ExecutionState::default();
+    state.conditions.insert(
+        "b".into(),
+        condition("b", "2026-12-02 10:00:00", "s1", ConditionState::Pending),
+    );
+    state.conditions.insert(
+        "a".into(),
+        condition("a", "2026-12-02 10:00:00", "s1", ConditionState::Pending),
+    );
+    state.conditions.insert(
+        "d".into(),
+        condition("d", "2026-12-02 09:45:00", "s0", ConditionState::Pending),
+    );
+    state.conditions.insert(
+        "z".into(),
+        condition("z", "2026-12-02 10:30:00", "s9", ConditionState::Pending),
+    );
+    state.conditions.insert(
+        "r".into(),
+        condition("r", "2026-12-02 10:45:00", "s9", ConditionState::Working),
+    );
+    state.conditions.insert(
+        "t".into(),
+        condition("t", "2026-12-02 11:00:00", "s9", ConditionState::Canceled),
+    );
+
+    state.authorized_entries.insert("a".into()); // 已授权，等待报单
+    state.closes.insert(
+        "b".into(),
+        CloseTask {
+            reason: "stop".into(),
+            target: 1,
+            filled: 0,
+            reference: 1.0,
+            attempts: 0,
+            all: false,
+            note: None,
+        },
+    );
+    let mut rejected: HashSet<String> = HashSet::new();
+    rejected.insert("r".into()); // 未被终止的拒绝单：仍要进候选
+    rejected.insert("t".into()); // 已终止：不能再进候选
+
+    assert_eq!(
+        state.drive_candidates(&rejected),
+        vec![
+            "b".to_string(), // 平仓任务优先
+            "a".to_string(), // 授权单，按索引序
+            "r".to_string(), // 拒绝单（非终态）
+        ],
+        "z 未授权、t 已终止，都不应进入候选"
+    );
+}
+
+/// 合约号本来就大写时走零分配快路径，小写输入仍要能命中。
+#[test]
+fn quote_lookup_matches_uppercase_cache_without_allocating_for_uppercase_keys() {
+    let quote = |instrument_id: &str| ExecutionQuote {
+        instrument_id: instrument_id.into(),
+        exchange_id: "SHFE".into(),
+        underlying_symbol: String::new(),
+        last: 1000.0,
+        bid: 999.0,
+        ask: 1001.0,
+        tick: 1.0,
+        lower: 500.0,
+        upper: 2000.0,
+        timestamp: 100,
+    };
+
+    let mut state = ExecutionState::default();
+    state.quotes.insert("PB2611".into(), quote("PB2611"));
+    assert!(state.quote_for("PB2611").is_some());
+    assert!(state.quote_for("pb2611").is_some());
+    assert!(state.quote_for("PB2612").is_none());
+
+    state.quote_sequences.insert("PB2611".into(), 7);
+    assert_eq!(state.quote_sequence("PB2611"), 7);
+    assert_eq!(state.quote_sequence("pb2611"), 7);
+    assert_eq!(state.quote_sequence("XX0"), 0);
+
+    let observed: HashSet<String> = ["PB2611".to_string()].into_iter().collect();
+    assert!(ExecutionState::observed_contains(&observed, "PB2611"));
+    assert!(ExecutionState::observed_contains(&observed, "pb2611"));
+    assert!(!ExecutionState::observed_contains(&observed, "PB2612"));
 }
 
 #[tokio::test]
@@ -2062,7 +2339,10 @@ async fn unknown_close_reconciliation_requires_journal_broker_and_position_proof
         .unwrap());
     let state = engine.state.lock().await;
     assert_eq!(state.orders[&reference].phase, OrderPhase::Rejected);
-    assert_eq!(state.close_reservation(&id), 0);
+    assert_eq!(
+        ExecutionState::close_reservation(&state.orders.condition_progress(), &id),
+        0
+    );
     assert!(state.orders[&reference].note.contains("确认原报单未到柜台"));
 }
 

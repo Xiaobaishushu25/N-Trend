@@ -417,6 +417,11 @@ fn trace_kline_response(
         let price_gap_pct = (current.open - previous.close).abs() / previous.close.abs().max(1.0);
         let hold_change_pct = (current.hold - previous.hold).abs() / previous.hold.abs().max(1.0);
         if price_gap_pct >= 0.05 || hold_change_pct >= 0.20 {
+            // 历史 K 线每次重取都会重扫一遍，同一根老异动会反复命中；
+            // 只有首次看到 (symbol, ts) 时才打印，避免 88% 的重复行。
+            if anomaly_reported(symbol, &current.datetime) {
+                continue;
+            }
             tracing::info!(
                 target: "market_trace",
                 layer = "rust_tq_client",
@@ -435,6 +440,22 @@ fn trace_kline_response(
             );
         }
     }
+}
+
+/// 同一根 K 线的异动只上报一次；返回 true 表示已报过。
+fn anomaly_reported(symbol: &str, ts: &str) -> bool {
+    const MAX_KEYS: usize = 20_000;
+    static SEEN: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+        std::sync::OnceLock::new();
+    let seen = SEEN.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+    let mut guard = match seen.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    if guard.len() >= MAX_KEYS {
+        guard.clear();
+    }
+    !guard.insert(format!("{symbol}|{ts}"))
 }
 
 impl MarketDataSource for TqBridgeClient {

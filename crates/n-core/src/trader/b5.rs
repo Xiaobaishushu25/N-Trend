@@ -366,7 +366,7 @@ impl Strategy for B5 {
             next_quote: true,
             terminal_rejections: true,
             complete_15m: true,
-            entry_timeout_seconds: None,
+            cancel_retry_seconds: Some(3),
         }
     }
     fn subscriptions(&self) -> Vec<MarketSubscription> {

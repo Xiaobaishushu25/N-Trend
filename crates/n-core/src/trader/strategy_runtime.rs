@@ -384,8 +384,10 @@ impl ExecutionEngine {
                 && c.default_large_volume > 0
                 && c.default_small_volume > 0
                 && c.order_wait_seconds <= 3600
-                && c.slippage_ticks <= 100
-                && c.max_slippage_ticks <= 10000
+                && c.entry_offset_ticks <= 100
+                && c.exit_offset_ticks <= 100
+                && c.max_chase_ticks <= 10000
+                && (1..=3600).contains(&c.entry_wait_seconds)
                 && c.max_exit_slippage_ticks <= 10000,
             "执行参数无效"
         );
@@ -533,10 +535,10 @@ impl ExecutionEngine {
             "策略变更备注最多240字"
         );
         let constraints = self.registry.strategy(&d)?.entry_constraints();
-        if let Some(timeout) = constraints.entry_timeout_seconds {
+        if let Some(wait) = constraints.cancel_retry_seconds {
             anyhow::ensure!(
-                cfg.order_wait_seconds == timeout,
-                "策略入场超时必须为{timeout}秒"
+                cfg.order_wait_seconds == wait,
+                "策略撤单重试间隔必须为{wait}秒"
             );
         }
         if constraints.terminal_rejections {
@@ -1342,10 +1344,10 @@ impl ExecutionEngine {
         self.registry.validate(&definition)?;
         Self::validate_config(&cfg)?;
         let constraints = self.registry.strategy(&definition)?.entry_constraints();
-        if let Some(timeout) = constraints.entry_timeout_seconds {
+        if let Some(wait) = constraints.cancel_retry_seconds {
             anyhow::ensure!(
-                cfg.order_wait_seconds == timeout,
-                "策略入场超时必须为{timeout}秒"
+                cfg.order_wait_seconds == wait,
+                "策略撤单重试间隔必须为{wait}秒"
             );
         }
         if constraints.terminal_rejections {

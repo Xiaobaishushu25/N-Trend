@@ -286,10 +286,7 @@ impl Strategy for P4Strategy {
     }
 
     fn entry_constraints(&self) -> EntryConstraints {
-        EntryConstraints {
-            entry_timeout_seconds: Some(3),
-            ..self.base.entry_constraints()
-        }
+        self.base.entry_constraints()
     }
 
     fn check_entry(

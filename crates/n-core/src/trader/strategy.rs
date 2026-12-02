@@ -174,7 +174,10 @@ pub struct EntryConstraints {
     pub next_quote: bool,
     pub terminal_rejections: bool,
     pub complete_15m: bool,
-    pub entry_timeout_seconds: Option<u64>,
+    /// Pins `ExecutionConfig::order_wait_seconds`: the cancel-retry and exit
+    /// reprice cadence. Entry holding time is `entry_wait_seconds` and is not
+    /// constrained per strategy.
+    pub cancel_retry_seconds: Option<u64>,
 }
 pub enum EntryDecision {
     Allow,

@@ -13,6 +13,50 @@ pub(super) fn max_entry_price_deviation(risk: f64, tick: f64) -> f64 {
     (risk * 0.2).max(2.0 * tick)
 }
 
+/// Entry limit and the market dislocation at which the entry is abandoned.
+///
+/// The submitted limit is the tightest of three prices: the touch plus the
+/// configured entry offset, the configured chase cap relative to the planned
+/// entry, and the risk-based 0.2R guard. `chase_ticks == 0` is a real setting
+/// meaning "no extra cap": it collapses onto the 0.2R guard rather than being a
+/// deprecated branch, so legacy conditions keep their previous behaviour.
+pub(super) fn entry_price_limits(
+    entry: f64,
+    risk: f64,
+    tick: f64,
+    buy: bool,
+    opposite: f64,
+    offset_ticks: u32,
+    chase_ticks: u32,
+) -> (f64, f64) {
+    let sign = if buy { 1.0 } else { -1.0 };
+    let risk_guard = max_entry_price_deviation(risk, tick);
+    let cap = if chase_ticks == 0 {
+        risk_guard
+    } else {
+        (chase_ticks as f64 * tick).min(risk_guard)
+    };
+    let give_up = entry + sign * risk_guard;
+    let ceiling = entry + sign * cap;
+    let touch = opposite + sign * offset_ticks as f64 * tick;
+    let limit = if buy {
+        touch.min(ceiling)
+    } else {
+        touch.max(ceiling)
+    };
+    let limit = if tick.is_finite() && tick > 0.0 {
+        // Never round through the ceiling: buys floor, sells ceil.
+        if buy {
+            (limit / tick).floor() * tick
+        } else {
+            (limit / tick).ceil() * tick
+        }
+    } else {
+        limit
+    };
+    (limit, give_up)
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ExecutionQuote {
     pub instrument_id: String,
@@ -260,4 +304,45 @@ pub struct UpdateEvent {
 pub struct UpdatesResponse {
     pub events: Vec<UpdateEvent>,
     pub last_id: u64,
+}
+
+#[cfg(test)]
+mod price_limit_tests {
+    use super::entry_price_limits;
+
+    #[test]
+    fn entry_limit_uses_touch_offset_chase_cap_and_risk_guard() {
+        // entry 3363, risk 20.785 → 0.2R = 4.157 (rounded prices are tick based)
+        let (limit, give_up) = entry_price_limits(3363., 20.785, 1., true, 3364., 0, 2);
+        assert_eq!(limit, 3364.); // touch entry+1, cap entry+2 → touch wins
+        assert!((give_up - 3367.157).abs() < 1e-9);
+
+        let (limit, _) = entry_price_limits(3363., 20.785, 1., true, 3364., 1, 2);
+        assert_eq!(limit, 3365.); // touch entry+2 equals the cap
+
+        let (limit, _) = entry_price_limits(3363., 20.785, 1., true, 3366., 0, 2);
+        assert_eq!(limit, 3365.); // market gapped, cap binds
+
+        let (limit, _) = entry_price_limits(3363., 20.785, 1., true, 3364., 1, 1);
+        assert_eq!(limit, 3364.); // one-tick cap absorbs the one-tick offset
+
+        let (limit, _) = entry_price_limits(3363., 20.785, 1., true, 3364., 1, 0);
+        assert_eq!(limit, 3365.); // no cap: only the 0.2R guard applies
+
+        let (limit, _) = entry_price_limits(3363., 20.785, 1., true, 3364., 10, 20);
+        assert_eq!(limit, 3367.); // still limited by the risk guard
+    }
+
+    #[test]
+    fn short_entry_mirrors_the_same_bounds() {
+        let (limit, give_up) = entry_price_limits(3363., 20.785, 1., false, 3362., 0, 2);
+        assert_eq!(limit, 3362.);
+        assert!((give_up - 3358.843).abs() < 1e-9);
+
+        let (limit, _) = entry_price_limits(3363., 20.785, 1., false, 3362., 1, 2);
+        assert_eq!(limit, 3361.);
+
+        let (limit, _) = entry_price_limits(3363., 20.785, 1., false, 3360., 0, 2);
+        assert_eq!(limit, 3361.);
+    }
 }

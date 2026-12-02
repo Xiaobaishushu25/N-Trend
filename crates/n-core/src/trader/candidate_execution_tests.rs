@@ -19,7 +19,7 @@ fn parameters() -> Parameters {
 fn config() -> ExecutionConfig {
     ExecutionConfig {
         mode: ExecutionMode::FullAuto,
-        slippage_ticks: 0,
+        exit_offset_ticks: 0,
         default_large_volume: 9,
         default_small_volume: 7,
         ..Default::default()

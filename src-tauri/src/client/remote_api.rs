@@ -1339,6 +1339,7 @@ impl RemoteApiClient {
                 ),
             ),
             "action" => (Method::POST, format!("trader/instances/{id}/actions")),
+            "market" => (Method::GET, "trader/instances/market".into()),
             "retracement_shadow" => (Method::GET, "trader/retracement-shadow".into()),
             "comparison" => (
                 Method::GET,

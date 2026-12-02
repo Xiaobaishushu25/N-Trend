@@ -321,7 +321,7 @@ async fn parameter_changes_freeze_pending_orders_and_survive_restart() {
         .await
         .unwrap();
     let mut next = config();
-    next.slippage_ticks = 7;
+    next.exit_offset_ticks = 7;
     e.update_config(next.clone()).await.unwrap();
     let new = e.definition().await;
     e.register_plan(plan("new"), new.clone(), next)
@@ -332,7 +332,7 @@ async fn parameter_changes_freeze_pending_orders_and_survive_restart() {
         .iter()
         .find(|c| c.origin.signal_id == "old")
         .unwrap();
-    assert_eq!(old.frozen.as_ref().unwrap().execution.slippage_ticks, 2);
+    assert_eq!(old.frozen.as_ref().unwrap().execution.exit_offset_ticks, 2);
     assert_eq!(old.origin.strategy_version, d.revision);
     assert_ne!(d.revision, new.revision);
     drop(e);
@@ -343,7 +343,7 @@ async fn parameter_changes_freeze_pending_orders_and_survive_restart() {
     );
     e.registry = registry();
     e.bind("a", "a").await.unwrap();
-    assert_eq!(e.get_config().await.slippage_ticks, 7);
+    assert_eq!(e.get_config().await.exit_offset_ticks, 7);
     assert_eq!(e.list_conditions().await.len(), 2);
 }
 

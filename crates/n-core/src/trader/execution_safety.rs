@@ -167,11 +167,14 @@ impl ExecutionState {
         }
     }
 
-    pub(super) fn close_reservation(&self, id: &str) -> i32 {
-        self.orders
-            .values()
-            .filter(|o| o.condition_id == id && o.reason.is_some())
-            .fold(0i32, |qty, o| qty.saturating_add(o.reserved_quantity()))
+    /// 平仓单的未成交保留量。数据取自 `Orders::condition_progress` 的聚合快照：
+    /// drive 的候选循环里必须传入同一份快照，不能在这里重新取缓存——循环内报单会
+    /// 让缓存失效，重新取就等于每个候选再扫一遍全部委托。
+    pub(super) fn close_reservation(
+        progress: &HashMap<String, super::OrderProgress>,
+        id: &str,
+    ) -> i32 {
+        progress.get(id).map_or(0, |progress| progress.exit_reserved)
     }
 }
 

@@ -489,10 +489,17 @@ pub struct ExecutionConfig {
     pub daily_loss_limit_r: f64,
     #[serde(default = "default_wait")]
     pub order_wait_seconds: u64,
-    #[serde(default = "default_slippage")]
-    pub slippage_ticks: u32,
-    #[serde(default = "default_max_slippage")]
-    pub max_slippage_ticks: u32,
+    #[serde(default)]
+    pub entry_offset_ticks: u32,
+    /// 出场在对手价上的让价 tick 数（旧字段 slippage_ticks）。
+    #[serde(default = "default_slippage", alias = "slippage_ticks")]
+    pub exit_offset_ticks: u32,
+    /// 相对信号入场价的最大追价 tick 数；0 表示只受 0.2R 保护。
+    #[serde(default)]
+    pub max_chase_ticks: u32,
+    /// 入场挂单最长等待秒数；到期撤单结束，不向上重报。
+    #[serde(default = "default_wait")]
+    pub entry_wait_seconds: u64,
     #[serde(default)]
     pub max_exit_slippage_ticks: u32,
     /// Reject new entries whose structural stop is too narrow for trading costs.
@@ -513,8 +520,10 @@ impl Default for ExecutionConfig {
             default_small_volume: 1,
             daily_loss_limit_r: 3.0,
             order_wait_seconds: default_wait(),
-            slippage_ticks: default_slippage(),
-            max_slippage_ticks: default_max_slippage(),
+            entry_offset_ticks: 0,
+            exit_offset_ticks: default_slippage(),
+            max_chase_ticks: 0,
+            entry_wait_seconds: default_wait(),
             max_exit_slippage_ticks: 0,
             min_entry_risk_ticks: default_min_entry_risk_ticks(),
             filter_long_s1_wick: false,
@@ -532,9 +541,6 @@ fn default_min_entry_risk_ticks() -> u32 {
 }
 fn default_slippage() -> u32 {
     2
-}
-fn default_max_slippage() -> u32 {
-    20
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
@@ -672,9 +678,40 @@ fn trade_report_day(trade: &TraderTradeRecord) -> &str {
 #[derive(Clone, Copy, Default)]
 struct OrderProgress {
     open_filled: i32,
+    exit_reserved: i32,
     entry_unsettled: bool,
     any_unsettled: bool,
     any_working: bool,
+}
+
+impl execution_store::Orders {
+    /// 按 condition 汇总委托进度，一次全表扫描后缓存。
+    ///
+    /// 任何委托写入（`insert`/`get_mut`）都会使缓存失效，所以同一轮 `drive`
+    /// 里成百上千个候选反复取用只付一次扫描的代价，而不是每个候选各扫一遍全部委托。
+    pub(super) fn condition_progress(&self) -> Arc<HashMap<String, OrderProgress>> {
+        self.progress
+            .get_or_init(|| {
+                let mut progress = HashMap::<String, OrderProgress>::new();
+                for order in self.values() {
+                    let p = match progress.get_mut(&order.condition_id) {
+                        Some(known) => known,
+                        None => progress.entry(order.condition_id.clone()).or_default(),
+                    };
+                    let unsettled = !order.settled();
+                    p.any_unsettled |= unsettled;
+                    p.any_working |= order.phase == OrderPhase::Working;
+                    if order.reason.is_none() {
+                        p.open_filled += order.filled;
+                        p.entry_unsettled |= unsettled;
+                    } else {
+                        p.exit_reserved = p.exit_reserved.saturating_add(order.reserved_quantity());
+                    }
+                }
+                Arc::new(progress)
+            })
+            .clone()
+    }
 }
 
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
@@ -801,6 +838,12 @@ struct ExecutionState {
     paused: bool,
     strategy_error: Option<String>,
     conditions: SharedState<HashMap<String, ConditionOrder>>,
+    /// 条件 id 的确定性顺序缓存（warning_bar_ts, signal_id, id）。
+    ///
+    /// 条件注册后只增不删，且这三个排序键从不改写，所以它只在条件数量变化时重建；
+    /// 常态下每批只做一次 Arc 克隆，不再对上千条条件排序。
+    #[serde(skip)]
+    condition_order: Arc<Vec<String>>,
     positions: SharedState<HashMap<String, ManagedPosition>>,
     history: SharedState<Vec<TradeRecord>>,
     execution_incidents: SharedState<Vec<ExecutionIncident>>,
@@ -882,6 +925,96 @@ struct ExecutionState {
 }
 
 impl ExecutionState {
+    /// 条件 id 的确定性顺序：`(warning_bar_ts, origin.signal_id, id)`。
+    ///
+    /// `drive` 与报价观察都要按这个顺序处理候选（先到期的先处理、结果可复现）。
+    /// 条件是只增不删的注册表，且这三个键在注册后不再改写，所以缓存只在数量变化时
+    /// 重建；常态返回 Arc 克隆，调用方在遍历时仍可 `&mut self`。
+    fn condition_order(&mut self) -> Arc<Vec<String>> {
+        if self.condition_order.len() != self.conditions.len() {
+            let mut rows: Vec<&ConditionOrder> = self.conditions.values().collect();
+            rows.sort_by(|a, b| {
+                (&a.warning_bar_ts, &a.origin.signal_id, a.id.as_str()).cmp(&(
+                    &b.warning_bar_ts,
+                    &b.origin.signal_id,
+                    b.id.as_str(),
+                ))
+            });
+            self.condition_order = Arc::new(rows.into_iter().map(|c| c.id.clone()).collect());
+        }
+        self.condition_order.clone()
+    }
+
+    /// 盘口按大写合约号索引。合约号本身就是大写时直接命中，
+    /// 只有确实含小写字母才退化成一次大写转换（避免每候选每 tick 分配 String）。
+    fn quote_for(&self, instrument_id: &str) -> Option<&ExecutionQuote> {
+        if let Some(quote) = self.quotes.get(instrument_id) {
+            return Some(quote);
+        }
+        if instrument_id.bytes().any(|b| b.is_ascii_lowercase()) {
+            return self.quotes.get(&instrument_id.to_uppercase());
+        }
+        None
+    }
+
+    /// 与 `quote_for` 同一套大小写规则，取该合约的行情序号。
+    fn quote_sequence(&self, instrument_id: &str) -> u64 {
+        if let Some(sequence) = self.quote_sequences.get(instrument_id) {
+            return *sequence;
+        }
+        if instrument_id.bytes().any(|b| b.is_ascii_lowercase()) {
+            return self
+                .quote_sequences
+                .get(&instrument_id.to_uppercase())
+                .copied()
+                .unwrap_or(0);
+        }
+        0
+    }
+
+    /// `drive` 的候选：有平仓任务的排最前，其余按条件索引的
+    /// `(warning_bar_ts, signal_id, id)` 顺序。等价于旧的
+    /// `filter + sort_by_key((!closes, warning, signal, id))`，但不再每批排序。
+    fn drive_candidates(&mut self, rejected_entries: &HashSet<String>) -> Vec<String> {
+        let order = self.condition_order();
+        let mut pending = Vec::new();
+        let mut closing = Vec::new();
+        for id in order.iter() {
+            let Some(condition) = self.conditions.get(id) else {
+                continue;
+            };
+            let is_close = self.closes.contains_key(id);
+            let candidate = is_close
+                || self.authorized_entries.contains(id)
+                || (!matches!(
+                    condition.state,
+                    ConditionState::Rejected
+                        | ConditionState::Canceled
+                        | ConditionState::Expired
+                        | ConditionState::Invalidated
+                ) && rejected_entries.contains(id));
+            if !candidate {
+                continue;
+            }
+            if is_close {
+                closing.push(id.clone());
+            } else {
+                pending.push(id.clone());
+            }
+        }
+        closing.append(&mut pending);
+        closing
+    }
+
+    /// `observed` 存的是大写合约号；小写输入只有在确实含小写字母时才转换。
+    fn observed_contains(observed: &HashSet<String>, instrument_id: &str) -> bool {
+        if observed.contains(instrument_id) {
+            return true;
+        }
+        instrument_id.bytes().any(|b| b.is_ascii_lowercase())
+            && observed.contains(&instrument_id.to_uppercase())
+    }
+
     fn compact_quote_gaps(&mut self) -> bool {
         if self.quote_gaps.len() < 2 {
             return false;
@@ -3118,27 +3251,7 @@ impl ExecutionEngine {
         durable_changed |= self.recheck_filled_sizing(s);
         durable_changed |= self.complete_partial_exits(s);
         // A terminal order may precede its trade callbacks: wait for every reported fill.
-        let progress = s
-            .orders
-            .progress
-            .get_or_init(|| {
-                let mut progress = HashMap::<String, OrderProgress>::new();
-                for order in s.orders.values() {
-                    let p = match progress.get_mut(&order.condition_id) {
-                        Some(known) => known,
-                        None => progress.entry(order.condition_id.clone()).or_default(),
-                    };
-                    let unsettled = !order.settled();
-                    p.any_unsettled |= unsettled;
-                    p.any_working |= order.phase == OrderPhase::Working;
-                    if order.reason.is_none() {
-                        p.open_filled += order.filled;
-                        p.entry_unsettled |= unsettled;
-                    }
-                }
-                Arc::new(progress)
-            })
-            .clone();
+        let progress = s.orders.condition_progress();
         let mut condition_updates = Vec::new();
         for (id, condition) in &s.conditions {
             let p = progress.get(id.as_str()).copied().unwrap_or_default();
@@ -3674,54 +3787,58 @@ impl ExecutionEngine {
         // Normal quote batches commit ordinary observations at batch end.
         // A counter update has no such batch, so save any changes here.
         s.quote_observations_dirty |= slots_changed || comparison_changed;
-        let mut candidate_ids: Vec<String> = s
-            .conditions
-            .values()
-            .filter(|c| {
-                matches!(
-                    c.state,
-                    ConditionState::Pending
-                        | ConditionState::WaitingConfirm
-                        | ConditionState::Triggered
-                        | ConditionState::Working
-                        | ConditionState::PartFilled
-                        | ConditionState::Unknown
-                ) || s.authorized_entries.contains(&c.id)
-                    || s.positions
-                        .get(&c.id)
-                        .is_some_and(|p| !p.is_closed || p.volume > 0)
-                    || s.is_entry_exposed(&c.id)
-            })
-            .map(|c| c.id.clone())
-            .collect();
-        candidate_ids.sort_by(|a, b| {
-            let ca = &s.conditions[a];
-            let cb = &s.conditions[b];
-            (&ca.warning_bar_ts, &ca.origin.signal_id, &ca.id).cmp(&(
-                &cb.warning_bar_ts,
-                &cb.origin.signal_id,
-                &cb.id,
-            ))
-        });
-        for cond_id in candidate_ids {
-            let Some(cond) = s.conditions.get(&cond_id).cloned() else {
+        // 候选按条件索引的既有顺序产出，和旧的「全量收集 + 排序」等价，
+        // 但不再每笔行情对上千条条件排序（旧实现每次比较还要两次 HashMap 查找）。
+        let order = s.condition_order();
+        let mut candidate_ids = Vec::new();
+        for id in order.iter() {
+            let Some(condition) = s.conditions.get(id) else {
                 continue;
             };
-            let strategy = cond
-                .frozen
-                .as_ref()
-                .and_then(|f| self.registry.shared_strategy(&f.definition).ok());
-            let constraints = strategy
-                .as_ref()
-                .map(|p| p.entry_constraints())
-                .unwrap_or_default();
-            if cond.frozen.as_ref().is_some_and(|f| {
-                f.plan
-                    .expires_at
-                    .is_some_and(|t| self.now_utc().timestamp() > t)
-            }) {
-                s.quote_observations_dirty |= s.abort_entry(&cond.id, "plan_expired");
-                if let Some(c) = s.conditions.get_mut(&cond.id).filter(|c| {
+            if matches!(
+                condition.state,
+                ConditionState::Pending
+                    | ConditionState::WaitingConfirm
+                    | ConditionState::Triggered
+                    | ConditionState::Working
+                    | ConditionState::PartFilled
+                    | ConditionState::Unknown
+            ) || s.authorized_entries.contains(id)
+                || s.positions
+                    .get(id)
+                    .is_some_and(|p| !p.is_closed || p.volume > 0)
+                || s.is_entry_exposed(id)
+            {
+                candidate_ids.push(id.clone());
+            }
+        }
+        for cond_id in candidate_ids {
+            // 策略、约束、计划是否过期、本批是否有该合约的新盘口都先借用判定，
+            // 只有确实要进入撮合逻辑的候选才克隆一次 ConditionOrder。
+            let (strategy, constraints, expired, new_quote, state) = {
+                let Some(condition) = s.conditions.get(&cond_id) else {
+                    continue;
+                };
+                let strategy = condition
+                    .frozen
+                    .as_ref()
+                    .and_then(|f| self.registry.shared_strategy(&f.definition).ok());
+                let constraints = strategy
+                    .as_ref()
+                    .map(|p| p.entry_constraints())
+                    .unwrap_or_default();
+                let expired = condition.frozen.as_ref().is_some_and(|f| {
+                    f.plan
+                        .expires_at
+                        .is_some_and(|t| self.now_utc().timestamp() > t)
+                });
+                let new_quote =
+                    ExecutionState::observed_contains(&observed, &condition.instrument_id);
+                (strategy, constraints, expired, new_quote, condition.state)
+            };
+            if expired {
+                s.quote_observations_dirty |= s.abort_entry(&cond_id, "plan_expired");
+                if let Some(c) = s.conditions.get_mut(&cond_id).filter(|c| {
                     matches!(
                         c.state,
                         ConditionState::Pending
@@ -3733,24 +3850,19 @@ impl ExecutionEngine {
                     must_persist = true;
                 }
             }
-            let new_quote = observed
-                .iter()
-                .any(|inst| inst.eq_ignore_ascii_case(&cond.instrument_id));
             if !new_quote
                 && !counter_recheck
-                && !s.authorized_entries.contains(&cond.id)
-                && (cond.state != ConditionState::Pending || constraints.next_quote)
+                && !s.authorized_entries.contains(&cond_id)
+                && (state != ConditionState::Pending || constraints.next_quote)
             {
                 continue;
             }
-            let Some(q) = s
-                .quotes
-                .get(&cond.instrument_id.to_uppercase())
-                .cloned()
-                .filter(|q| {
-                    q.valid_at(now) && q.instrument_id.eq_ignore_ascii_case(&cond.instrument_id)
-                })
-            else {
+            let Some(cond) = s.conditions.get(&cond_id).cloned() else {
+                continue;
+            };
+            let Some(q) = s.quote_for(&cond.instrument_id).cloned().filter(|q| {
+                q.valid_at(now) && q.instrument_id.eq_ignore_ascii_case(&cond.instrument_id)
+            }) else {
                 continue;
             };
             let mode = cond
@@ -3822,7 +3934,49 @@ impl ExecutionEngine {
                             }
                         }
                         let frozen = cond.frozen.as_ref().unwrap();
-                        let proposed = if cond.direction == "up" { q.ask } else { q.bid };
+                        let buy = cond.direction == "up";
+                        let opposite = if buy { q.ask } else { q.bid };
+                        let opposite = if opposite.is_finite() && opposite > 0.0 {
+                            opposite
+                        } else {
+                            q.last
+                        };
+                        let (proposed, give_up) = entry_price_limits(
+                            cond.entry_price,
+                            cond.risk,
+                            q.tick,
+                            buy,
+                            opposite,
+                            frozen.execution.entry_offset_ticks,
+                            frozen.execution.max_chase_ticks,
+                        );
+                        let overshot = if buy {
+                            opposite > give_up + 1e-6
+                        } else {
+                            opposite < give_up - 1e-6
+                        };
+                        if overshot {
+                            if let Some(o) = s.conditions.get_mut(&cond.id) {
+                                if o.trigger_ts.is_none() {
+                                    o.trigger_ts = Some(
+                                        self.now_local()
+                                            .format("%Y-%m-%d %H:%M:%S")
+                                            .to_string(),
+                                    );
+                                }
+                            }
+                            self.reject_strategy_entry_at_price(
+                                s,
+                                &cond,
+                                "unfilled",
+                                EntryPriceCheckPhase::TriggerQuote,
+                                &q,
+                                opposite,
+                            );
+                            must_persist = true;
+                            continue;
+                        }
+                        let proposed = proposed.clamp(q.lower, q.upper);
                         match strategy.as_ref().unwrap().check_entry(
                             &frozen.plan,
                             &q,
@@ -3872,11 +4026,7 @@ impl ExecutionEngine {
                         s.symbol_slots.insert(cond.symbol.clone(), cond.id.clone());
                     }
                     if constraints.next_quote {
-                        let seq = s
-                            .quote_sequences
-                            .get(&cond.instrument_id.to_uppercase())
-                            .copied()
-                            .unwrap_or(0);
+                        let seq = s.quote_sequence(&cond.instrument_id);
                         s.entry_trigger_sequences.insert(cond.id.clone(), seq);
                     }
                     let o = s.conditions.get_mut(&cond.id).unwrap();
@@ -4259,7 +4409,7 @@ impl ExecutionEngine {
                     .unwrap_or(&cfg);
                 let deadline = o
                     .submitted_at
-                    .saturating_add(frozen_cfg.order_wait_seconds.max(1) as i64);
+                    .saturating_add(frozen_cfg.entry_wait_seconds.max(1) as i64);
                 (now >= deadline).then(|| {
                     (
                         o.condition_id.clone(),
@@ -4316,7 +4466,7 @@ impl ExecutionEngine {
                             q.order_price_at(
                                 o.request.direction == "buy",
                                 o.request.price,
-                                frozen_cfg.slippage_ticks,
+                                frozen_cfg.exit_offset_ticks,
                                 0,
                                 now,
                             )
@@ -4351,33 +4501,11 @@ impl ExecutionEngine {
         }
         let mut entry_state_changed = Self::refresh_entry_funding_waits(&mut s);
         let rejections = s.rejected_submission_state();
-        let rejected_entries = &rejections.entries;
-        let mut drive_candidate_ids: Vec<String> = s
-            .conditions
-            .values()
-            .filter(|c| {
-                s.closes.contains_key(&c.id)
-                    || s.authorized_entries.contains(&c.id)
-                    || (!matches!(
-                        c.state,
-                        ConditionState::Rejected
-                            | ConditionState::Canceled
-                            | ConditionState::Expired
-                            | ConditionState::Invalidated
-                    ) && rejected_entries.contains(&c.id))
-            })
-            .map(|c| c.id.clone())
-            .collect();
-        drive_candidate_ids.sort_by_key(|id| {
-            let o = &s.conditions[id];
-            (
-                !s.closes.contains_key(&o.id),
-                o.warning_bar_ts.clone(),
-                o.origin.signal_id.clone(),
-                o.id.clone(),
-            )
-        });
+        let drive_candidate_ids = s.drive_candidates(&rejections.entries);
         let mut candidate = None;
+        // 每个 condition 的成交/保留汇总只算一次。候选数可以上千、委托可以上万，
+        // 在循环里逐候选扫描全部委托会让单轮退化成 O(候选 × 委托)。
+        let progress = s.orders.condition_progress();
         for cond_id in drive_candidate_ids {
             let Some(cond) = s.conditions.get(&cond_id).cloned() else {
                 continue;
@@ -4393,7 +4521,7 @@ impl ExecutionEngine {
                 .unwrap_or_default();
             if constraints.terminal_rejections
                 && !s.closes.contains_key(&cond.id)
-                && rejected_entries.contains(&cond.id)
+                && rejections.entries.contains(&cond.id)
             {
                 let recorded = cond.state == ConditionState::Rejected
                     && s.entry_stopped(&cond.id)
@@ -4411,25 +4539,24 @@ impl ExecutionEngine {
                 continue;
             }
             let Some(q) = s
-                .quotes
-                .get(&cond.instrument_id.to_uppercase())
+                .quote_for(&cond.instrument_id)
                 .cloned()
                 .filter(|q| q.valid_at(self.now_utc().timestamp()))
             else {
                 continue;
             };
-            let filled: i32 = s
-                .orders
-                .values()
-                .filter(|o| o.condition_id == cond.id && o.reason.is_none())
-                .map(|o| o.filled)
-                .sum();
+            let filled = progress
+                .get(&cond.id)
+                .map_or(0, |progress| progress.open_filled);
             let exit = s.closes.get(&cond.id).cloned();
             let (mut qty, reason, reference, attempts) = if let Some(task) = &exit {
                 (
                     (task.target - task.filled)
                         .min(s.positions.get(&cond.id).map(|p| p.volume).unwrap_or(0))
-                        .saturating_sub(s.close_reservation(&cond.id)),
+                        .saturating_sub(ExecutionState::close_reservation(
+                            progress.as_ref(),
+                            &cond.id,
+                        )),
                     Some(task.reason.clone()),
                     task.reference,
                     task.attempts,
@@ -4451,11 +4578,7 @@ impl ExecutionEngine {
                     continue;
                 }
                 if constraints.next_quote {
-                    let sequence = s
-                        .quote_sequences
-                        .get(&cond.instrument_id.to_uppercase())
-                        .copied()
-                        .unwrap_or(0);
+                    let sequence = s.quote_sequence(&cond.instrument_id);
                     if s.entry_trigger_sequences
                         .get(&cond.id)
                         .is_none_or(|trigger| sequence <= *trigger)
@@ -4494,21 +4617,30 @@ impl ExecutionEngine {
             } else {
                 cond.direction != "up"
             };
-            let max_ticks = if reason.is_some() {
-                cfg.max_exit_slippage_ticks
+            let submitted_price = if reason.is_some() {
+                let ticks = cfg.exit_offset_ticks.saturating_add(attempts).min(20);
+                q.order_price_at(buy, reference, ticks, cfg.max_exit_slippage_ticks, now)
             } else {
-                // 入场最大允许滑点：max(止损空间 * 0.2, 2 * tick)
-                let max_entry_slippage = max_entry_price_deviation(cond.risk, q.tick);
+                // 统一入场限价：盘口对手价 + 入场穿价，再受最大追价与 0.2R 双重上限约束。
                 let market_price = if buy { q.ask } else { q.bid };
                 let market_price = if market_price.is_finite() && market_price > 0.0 {
                     market_price
                 } else {
                     q.last
                 };
+                let (limit, give_up) = entry_price_limits(
+                    cond.entry_price,
+                    cond.risk,
+                    q.tick,
+                    buy,
+                    market_price,
+                    cfg.entry_offset_ticks,
+                    cfg.max_chase_ticks,
+                );
                 let overshot = if buy {
-                    market_price > cond.entry_price + max_entry_slippage + 1e-6
+                    market_price > give_up + 1e-6
                 } else {
-                    market_price < cond.entry_price - max_entry_slippage - 1e-6
+                    market_price < give_up - 1e-6
                 };
                 if overshot {
                     if constraints.terminal_rejections {
@@ -4524,24 +4656,18 @@ impl ExecutionEngine {
                         continue;
                     }
                     let limit_desc = if buy { "上限" } else { "下限" };
-                    let max_p = if buy {
-                        cond.entry_price + max_entry_slippage
-                    } else {
-                        cond.entry_price - max_entry_slippage
-                    };
                     entry_state_changed |= Self::set_entry_note(
                         &mut s,
                         &cond.id,
                         format!(
-                            "盘口{market_price:.1}超入场滑点限制({limit_desc}{max_p:.1})，暂缓报单"
+                            "盘口{market_price:.1}超入场滑点限制({limit_desc}{give_up:.1})，暂缓报单"
                         ),
                     );
                     continue;
                 }
-                (max_entry_slippage / q.tick).round() as u32
+                Some(limit.clamp(q.lower, q.upper))
             };
-            let ticks = cfg.slippage_ticks.saturating_add(attempts).min(20);
-            let Some(price) = q.order_price_at(buy, reference, ticks, max_ticks, now) else {
+            let Some(price) = submitted_price else {
                 continue;
             };
             if rejections

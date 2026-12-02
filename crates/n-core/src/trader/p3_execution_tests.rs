@@ -112,7 +112,7 @@ async fn ordinary_timeout_keeps_confirmed_p4_fill() {
         serde_json::from_value(json!({"roundtrip_fixed_yuan_per_lot":6.})).unwrap(),
     );
     let mut cfg = e.get_config().await;
-    cfg.slippage_ticks = 0;
+    cfg.exit_offset_ticks = 0;
     e.configure_strategy(p4::definition(parameters), cfg)
         .await
         .unwrap();
@@ -227,7 +227,7 @@ async fn engine(counter: &Counter, mode: ExitMode) -> ExecutionEngine {
     let mut e = counter.engine(ExecutionMode::FullAuto, 2);
     e.registry = registry();
     let mut cfg = e.get_config().await;
-    cfg.slippage_ticks = 0;
+    cfg.exit_offset_ticks = 0;
     e.configure_strategy(p3::definition(parameters(mode)), cfg)
         .await
         .unwrap();
@@ -270,15 +270,11 @@ async fn opened(counter: &Counter, e: &ExecutionEngine, short: bool) -> (String,
 async fn p3_chase_rejection_keeps_the_checked_price_and_never_submits() {
     for short in [false, true] {
         let sign = if short { -1.0 } else { 1.0 };
-        for (phase, trigger_first, last_offset) in [
-            ("trigger_quote", false, 4.0),
-            ("pre_submit_quote", true, 4.0),
-            ("proposed_limit", true, 3.0),
-        ] {
+        for (phase, trigger_first) in [("trigger_quote", false), ("pre_submit_quote", true)] {
             let counter = Counter::new();
             let e = engine(&counter, ExitMode::HybridS1).await;
             let mut cfg = e.get_config().await;
-            cfg.slippage_ticks = 1;
+            cfg.entry_offset_ticks = 1;
             e.update_config(cfg).await.unwrap();
             send(&e, signal("chase-limit", short, 22.5, 60.0)).await;
             let id = e.list_conditions().await[0].id.clone();
@@ -289,7 +285,8 @@ async fn p3_chase_rejection_keeps_the_checked_price_and_never_submits() {
                     ConditionState::Triggered
                 );
             }
-            quote(&e, 1000.0 + sign * last_offset).await;
+            // ask = entry + 5 > 0.2R (4.5) → the market has run too far.
+            quote(&e, 1000.0 + sign * 4.0).await;
             let condition = &e.list_conditions().await[0];
             assert_eq!(condition.state, ConditionState::Rejected);
             assert_eq!(condition.note, "unfilled");
@@ -299,21 +296,13 @@ async fn p3_chase_rejection_keeps_the_checked_price_and_never_submits() {
             assert_eq!(audit["phase"], phase);
             assert_eq!(audit["side"], if short { "sell" } else { "buy" });
             let book_side = if short { "bid" } else { "ask" };
-            let price_source = if phase == "proposed_limit" {
-                "limit"
-            } else {
-                book_side
-            };
-            assert_eq!(audit["price_source"], price_source);
+            assert_eq!(audit["price_source"], book_side);
             assert_eq!(audit["reference_price"], 1000.0);
             assert_eq!(audit["checked_price"], 1000.0 + sign * 5.0);
             assert_eq!(audit["limit_price"], 1000.0 + sign * 4.5);
             assert_eq!(audit["max_deviation"], 4.5);
             assert_eq!(audit["excess"], 0.5);
-            assert_eq!(
-                audit["quote"][book_side],
-                1000.0 + sign * (last_offset + 1.0)
-            );
+            assert_eq!(audit["quote"][book_side], 1000.0 + sign * 5.0);
             assert!(audit["quote_sequence"].as_u64().unwrap() > 0);
 
             quote(&e, 1000.0).await;
@@ -325,6 +314,31 @@ async fn p3_chase_rejection_keeps_the_checked_price_and_never_submits() {
                 decision
             );
         }
+    }
+}
+
+#[tokio::test]
+async fn p3_entry_limit_honours_entry_offset_and_chase_cap() {
+    // signal entry 1000, stop 980, 0.2R = 4 ticks; quote() sets ask = last + 1.
+    for (ask_offset, expected) in [(1.0, 1001.0), (2.0, 1002.0), (3.0, 1002.0)] {
+        let counter = Counter::new();
+        let e = engine(&counter, ExitMode::FixedS1).await;
+        let mut cfg = e.get_config().await;
+        cfg.entry_offset_ticks = 0;
+        cfg.max_chase_ticks = 2;
+        cfg.entry_wait_seconds = 30;
+        e.update_config(cfg).await.unwrap();
+
+        send(&e, signal("chase-cap", false, 20., 60.)).await;
+        quote(&e, 1000.).await;
+        assert_eq!(
+            e.list_conditions().await[0].state,
+            ConditionState::Triggered
+        );
+        age(&e).await;
+        quote(&e, 999. + ask_offset).await;
+        let open = counter.inserts()[0].clone();
+        assert_eq!(open["price"], expected);
     }
 }
 
@@ -801,7 +815,7 @@ async fn p3_v4_executes_one_lot_and_compares_two_lot_and_far_s1_without_shadow_o
         let mut params = parameters(ExitMode::FixedS1);
         params.min_net_rr = 0.1;
         let mut cfg = e.get_config().await;
-        cfg.slippage_ticks = 0;
+        cfg.exit_offset_ticks = 0;
         e.configure_strategy(p3::definition_v4(params), cfg)
             .await
             .unwrap();
@@ -930,7 +944,7 @@ async fn p3_v4_soft_no_follow_follows_live_five_bucket_decision_and_uses_next_qu
         let clock = Arc::new(ReplayClock::new(at));
         e.clock = clock.clone();
         let mut cfg = e.get_config().await;
-        cfg.slippage_ticks = 0;
+        cfg.exit_offset_ticks = 0;
         e.configure_strategy(p3::definition_v4(parameters(ExitMode::FixedS1)), cfg)
             .await
             .unwrap();
@@ -1503,7 +1517,7 @@ async fn p3_paper_s1_account_balance_matches_gross_less_actual_fees() {
         BrokerClient::Paper(paper.clone()),
         ExecutionConfig {
             mode: ExecutionMode::FullAuto,
-            slippage_ticks: 0,
+            exit_offset_ticks: 0,
             ..Default::default()
         },
         Some(counter.directory.join("trader_config.json")),

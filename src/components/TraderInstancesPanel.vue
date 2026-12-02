@@ -6,6 +6,7 @@ import { useLiveTraderStore } from '../stores/liveTrader'
 import type { CtpConnectionSettings, ExecutionConfig, LiveTraderSnapshot, StrategyDefinition, TraderInstanceRow } from '../types'
 import SimnowLoginFields from './SimnowLoginFields.vue'
 import { emptySimnowLogin, ctpConnectionLabel } from '../utils/simnow'
+import { formatAge, formatClock, liveAge, marketState, marketTooltip } from '../utils/marketFeed'
 import { openContextMenu } from '../utils/contextMenu'
 import { confirmAction } from '../utils/confirm'
 
@@ -30,6 +31,38 @@ function formatErrorMessage(e: unknown): string {
 
 const trader = useLiveTraderStore()
 const selected = computed(() => trader.instanceCatalog?.instances.find(r => r.instance.id === trader.selectedInstanceId))
+
+// ── 实例级行情健康：配置的源 ≠ 行情在流动，必须看"最后一笔行情距今多久" ──
+const selectedMarketRow = computed(() => trader.marketHealth?.instances.find(r => r.instance_id === selected.value?.instance.id) || null)
+const selectedMarketAge = computed(() => liveAge(selectedMarketRow.value, trader.marketHealthAt, trader.now))
+const selectedMarket = computed(() => marketState(
+  selectedMarketRow.value,
+  selectedMarketAge.value,
+  trader.marketHealth?.ok_seconds,
+  trader.marketHealth?.lag_seconds,
+))
+const selectedMarketTip = computed(() => marketTooltip(selectedMarketRow.value, selectedMarketAge.value, trader.marketHealth))
+const marketRouteHint = computed(() => {
+  const route = trader.marketHealth?.route
+  const own = selectedMarketRow.value?.port
+  if (!route?.port || !own || route.port === own) return ''
+  return `全局执行行情流由 ${route.port} 供数`
+})
+/** 标签页上的小圆点：一眼看出哪个实例的行情停了。 */
+const marketByInstance = computed(() => {
+  const map = new Map<string, { tone: string; label: string; tip: string }>()
+  for (const row of trader.instanceCatalog?.instances || []) {
+    const feed = trader.marketHealth?.instances.find(r => r.instance_id === row.instance.id) || null
+    const age = liveAge(feed, trader.marketHealthAt, trader.now)
+    const state = marketState(feed, age, trader.marketHealth?.ok_seconds, trader.marketHealth?.lag_seconds)
+    map.set(row.instance.id, {
+      tone: state.tone,
+      label: state.label,
+      tip: `${marketTooltip(feed, age, trader.marketHealth)}`,
+    })
+  }
+  return map
+})
 const dialog = ref<'create' | 'configure' | 'login' | 'rename' | 'delete' | null>(null)
 const busy = ref(false)
 const error = ref('')
@@ -220,7 +253,7 @@ function applyPreset(id: string) {
   }
   strategy.value = JSON.parse(JSON.stringify(preset.definition)) as StrategyDefinition
   parameters.value = JSON.stringify(strategy.value.parameters, null, 2)
-  if (config.value) Object.assign(config.value, { min_entry_risk_ticks: 10, default_large_volume: 1, default_small_volume: 1, slippage_ticks: 0, ...(['n_p3_v1', 'n_p4_v1'].includes(preset.definition.strategy_id) ? { order_wait_seconds: 3 } : {}) })
+  if (config.value) Object.assign(config.value, { min_entry_risk_ticks: 10, default_large_volume: 1, default_small_volume: 1, entry_offset_ticks: 0, exit_offset_ticks: 0, max_chase_ticks: 0, entry_wait_seconds: 3, order_wait_seconds: 3 })
 }
 
 const hasFeeProfile = computed(() => {
@@ -342,9 +375,16 @@ async function verifyCtpConnection(instanceId: string, timeoutMs = 30000): Promi
 function openConfigure() {
   strategyChangeNote.value = ''
   if (!selected.value) return
+  const saved = { ...(selected.value.config ?? {}) } as ExecutionConfig & { slippage_ticks?: number }
+  const exitOffset = saved.exit_offset_ticks ?? saved.slippage_ticks ?? 2
+  delete saved.slippage_ticks
   config.value = {
     quote_source: 'ctp',
-    ...selected.value.config,
+    entry_offset_ticks: 0,
+    max_chase_ticks: 0,
+    entry_wait_seconds: 3,
+    ...saved,
+    exit_offset_ticks: exitOffset,
   }
   if (!config.value.quote_source) {
     config.value.quote_source = 'ctp'
@@ -377,7 +417,7 @@ async function create() {
       account.config = { initial_balance: balance.value, contracts: mapping }
     }
     const preset = presets.value.find(p => presetKey(p) === createPreset.value || p.definition.strategy_id === createPreset.value)
-    const candidateConfig: ExecutionConfig = { mode: 'SemiAuto', max_risk_percent: 1, daily_loss_limit_r: 3, default_large_volume: 1, default_small_volume: 1, order_wait_seconds: 3, slippage_ticks: 0, max_slippage_ticks: 20, max_exit_slippage_ticks: 0, min_entry_risk_ticks: 10, quote_source: 'ctp' }
+    const candidateConfig: ExecutionConfig = { mode: 'SemiAuto', max_risk_percent: 1, daily_loss_limit_r: 3, default_large_volume: 1, default_small_volume: 1, order_wait_seconds: 3, entry_offset_ticks: 0, exit_offset_ticks: 0, max_chase_ticks: 0, entry_wait_seconds: 3, max_exit_slippage_ticks: 0, min_entry_risk_ticks: 10, quote_source: 'ctp' }
     if (creatingSimnow) dialogStatus.value = '正在创建暂停实例，并等待柜台验证账号、密码和认证码…'
     const result = await api.traderInstanceRequest<{ instance_id: string }>('create', undefined, { name: name.value, ...(creatingSimnow ? { simnow: { ...simnow.value } } : { account }), copy_from: copyFrom.value,
       ...(preset ? { strategy: preset.definition, config: candidateConfig } : {}) })
@@ -682,6 +722,13 @@ watch(
                 }"
               />
 
+              <!-- 行情状态点：配置的行情源正确不等于行情在推送 -->
+              <span
+                class="tab-market-dot"
+                :class="`is-${marketByInstance.get(row.instance.id)?.tone || 'idle'}`"
+                :title="marketByInstance.get(row.instance.id)?.tip || '尚未取得行情观测'"
+              />
+
               <!-- 实例名称与账号 -->
               <span class="tab-name" :title="`${row.instance.name} · ${moduleLabel(row.strategy.strategy_id)} V${row.strategy.code_version}`">{{ row.instance.name }}</span>
               <span class="tab-user font-num">
@@ -859,6 +906,17 @@ watch(
               {{ selected?.config?.quote_source === 'ctp' ? 'CTP极速行情' : '天勤行情' }}
             </span>
 
+            <!-- 行情健康徽章：真正回答"现在还有没有行情" -->
+            <span
+              class="badge-market"
+              :class="`is-${selectedMarket.tone}`"
+              :title="selectedMarketTip"
+              role="status"
+            >
+              <span class="market-dot" />
+              {{ selectedMarket.label }}
+            </span>
+
             <!-- CTP 快速登录/认证配置 -->
             <button
               type="button"
@@ -905,6 +963,50 @@ watch(
             </button>
           </div>
         </div>
+      </div>
+
+      <!-- 实例级行情观测条：配置的行情源只是"选择"，这里展示"数据是否真的在流动" -->
+      <div
+        v-if="selected"
+        class="market-strip"
+        :class="`is-${selectedMarket.tone}`"
+        :title="selectedMarketTip"
+        role="status"
+      >
+        <span class="market-dot" />
+        <strong class="market-strip-label">{{ selectedMarket.label }}</strong>
+        <template v-if="selectedMarketRow">
+          <span class="market-strip-sep">|</span>
+          <span>最后行情 <b class="font-num">{{ formatClock(selectedMarketRow.last_quote_at) }}</b></span>
+          <span v-if="selectedMarketRow.last_instrument" class="market-strip-dim">（{{ selectedMarketRow.last_instrument }}）</span>
+          <span class="market-strip-sep">|</span>
+          <span>近 1 分钟 <b class="font-num">{{ selectedMarketRow.quotes_last_minute }}</b> 笔</span>
+          <span class="market-strip-sep">|</span>
+          <span>订阅 <b class="font-num">{{ selectedMarketRow.contracts }}</b> 合约</span>
+        </template>
+        <template v-if="selectedMarketRow?.bridge">
+          <span class="market-strip-sep">|</span>
+          <span>
+            序列 <b class="font-num">{{ selectedMarketRow.bridge.latest_seq_id }}</b>
+            <span class="market-strip-seq" :class="selectedMarketRow.bridge.seq_advancing ? 'is-up' : 'is-flat'">
+              {{ selectedMarketRow.bridge.seq_advancing ? '↑' : '→' }}
+            </span>
+            （1 分钟 +{{ selectedMarketRow.bridge.seq_delta_60s }}）
+          </span>
+          <span class="market-strip-sep">|</span>
+          <span>
+            桥接 <b class="font-num">{{ selectedMarketRow.bridge.port }}</b>
+            <span v-if="!selectedMarketRow.bridge_is_feed" class="market-strip-dim">·仅参考</span>
+          </span>
+          <span class="market-strip-sep">|</span>
+          <span>桥接 tick {{ formatAge(selectedMarketRow.bridge.secs_since_tick) }}前</span>
+        </template>
+        <template v-else-if="selectedMarketRow?.port">
+          <span class="market-strip-sep">|</span>
+          <span class="market-strip-dim">桥接 {{ selectedMarketRow.port }}（未采到行情健康）</span>
+        </template>
+        <span v-if="marketRouteHint" class="market-strip-warn">{{ marketRouteHint }}</span>
+        <span v-if="trader.marketHealthError" class="market-strip-warn">观测中断：{{ trader.marketHealthError }}</span>
       </div>
 
       <!-- 实例消息反馈横条（仅挂靠当前实例自身的操作提示） -->
@@ -1253,8 +1355,27 @@ watch(
                 </div>
 
                 <div class="form-row">
-                  <label class="form-label">报单偏移滑点 (tick)</label>
-                  <input v-model.number="config.slippage_ticks" type="number" min="0" max="100" class="form-input" required>
+                  <label class="form-label">入场穿价 (tick)</label>
+                  <input v-model.number="config.entry_offset_ticks" type="number" min="0" max="100" class="form-input">
+                  <span class="field-hint">在卖一/买一价上多让几个 tick 报单；设置最大追价后通常会被上限吸收。0=按对手价报单。</span>
+                </div>
+
+                <div class="form-row">
+                  <label class="form-label">最大追价 (tick)</label>
+                  <input v-model.number="config.max_chase_ticks" type="number" min="0" max="10000" class="form-input">
+                  <span class="field-hint">相对信号计划入场价最多偏离几个 tick，超过时挂在限价上等回踩、不再上追；0=不额外限制，仅受 0.2R 保护。</span>
+                </div>
+
+                <div class="form-row">
+                  <label class="form-label">入场挂单等待 (秒)</label>
+                  <input v-model.number="config.entry_wait_seconds" type="number" min="1" max="3600" class="form-input">
+                  <span class="field-hint">入场单最长挂单时间，到期未成交即撤单结束、不向上重报。默认 3 秒；需要挂单等回踩时建议 30 秒。</span>
+                </div>
+
+                <div class="form-row">
+                  <label class="form-label">出场穿价 (tick)</label>
+                  <input v-model.number="config.exit_offset_ticks" type="number" min="0" max="100" class="form-input">
+                  <span class="field-hint">平仓时向盘口内穿价的 tick 数，越大越容易成交，但成交价更差。</span>
                 </div>
 
                 <div class="form-row">
@@ -1772,6 +1893,129 @@ watch(
 .badge-quote-source.is-tq {
   background: #f1f5f9;
   color: #475569;
+}
+
+/* 行情健康：绿=持续推送，黄=延迟，红=停更/断开，灰=休市或暂停 */
+.badge-market {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 600;
+  border: 1px solid transparent;
+  cursor: help;
+  white-space: nowrap;
+}
+.badge-market.is-ok {
+  background: #dcfce7;
+  color: #15803d;
+  border-color: #86efac;
+}
+.badge-market.is-warn {
+  background: #fef3c7;
+  color: #b45309;
+  border-color: #fcd34d;
+}
+.badge-market.is-bad {
+  background: #fee2e2;
+  color: #b91c1c;
+  border-color: #fca5a5;
+}
+.badge-market.is-idle {
+  background: #f1f5f9;
+  color: #64748b;
+  border-color: #e2e8f0;
+}
+.market-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+  flex-shrink: 0;
+}
+.tab-market-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+.tab-market-dot.is-ok {
+  background: #16a34a;
+}
+.tab-market-dot.is-warn {
+  background: #f59e0b;
+}
+.tab-market-dot.is-bad {
+  background: #ef4444;
+  animation: market-pulse 1.4s ease-in-out infinite;
+}
+.tab-market-dot.is-idle {
+  background: #cbd5e1;
+}
+@keyframes market-pulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.3;
+  }
+}
+.market-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: 6px;
+  padding: 4px 10px;
+  border-radius: 6px;
+  font-size: 11.5px;
+  line-height: 1.7;
+  border: 1px solid transparent;
+  cursor: help;
+}
+.market-strip.is-ok {
+  background: #f0fdf4;
+  color: #166534;
+  border-color: #bbf7d0;
+}
+.market-strip.is-warn {
+  background: #fffbeb;
+  color: #92400e;
+  border-color: #fde68a;
+}
+.market-strip.is-bad {
+  background: #fef2f2;
+  color: #991b1b;
+  border-color: #fecaca;
+}
+.market-strip.is-idle {
+  background: #f8fafc;
+  color: #64748b;
+  border-color: #e2e8f0;
+}
+.market-strip-label {
+  font-weight: 600;
+}
+.market-strip-sep {
+  opacity: 0.35;
+}
+.market-strip-dim {
+  opacity: 0.75;
+}
+.market-strip-seq.is-up {
+  color: #16a34a;
+  font-weight: 700;
+}
+.market-strip-seq.is-flat {
+  color: #ef4444;
+  font-weight: 700;
+}
+.market-strip-warn {
+  color: #b91c1c;
+  font-weight: 600;
 }
 
 /* 按钮基础风格 */

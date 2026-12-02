@@ -445,6 +445,10 @@ async fn proposed_limit_reduces_two_lots_to_one_in_both_directions() {
         let mut r = registry();
         r.register_sizing("budget-test", Arc::new(Budget));
         let e = setup(&counter, "budget-test", "protect_only_v1", r).await;
+        // 入场穿价独立成字段后，显式给 2 tick，等价于改造前的 slippage_ticks=2。
+        let mut cfg = e.get_config().await;
+        cfg.entry_offset_ticks = 2;
+        e.update_config(cfg).await.unwrap();
         let id = e
             .register_plan(
                 plan("budget", direction, stop),
@@ -469,7 +473,7 @@ async fn actual_entry_cash_survives_replay_and_excess_risk_latches_full_exit() {
     r.register_sizing("budget-test", Arc::new(Budget));
     let mut e = setup(&counter, "budget-test", "protect_only_v1", r.clone()).await;
     let mut cfg = e.get_config().await;
-    cfg.slippage_ticks = 0;
+    cfg.exit_offset_ticks = 0;
     e.configure_strategy(definition("budget-test", "protect_only_v1"), cfg.clone())
         .await
         .unwrap();
@@ -658,6 +662,42 @@ async fn stop_reserves_working_profit_order_and_immediately_closes_the_unreserve
     assert_eq!(e.get_trade_history().await.len(), 2);
     assert_eq!(counter.inserts().len(), 3);
     assert_eq!(transitions.load(Ordering::Relaxed), 0); // full stop preempted the partial transition
+}
+
+#[tokio::test]
+async fn entry_wait_seconds_applies_to_every_strategy() {
+    let counter = Counter::new();
+    let e = setup(&counter, "fixed_v1", "protect_only_v1", registry()).await;
+    let mut cfg = e.get_config().await;
+    cfg.entry_wait_seconds = 10;
+    e.update_config(cfg).await.unwrap();
+    let id = e
+        .register_plan(
+            plan("wait", Direction::Long, 990.),
+            e.definition().await,
+            e.get_config().await,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    quote(&e, 1000.).await;
+    assert_eq!(counter.inserts().len(), 1);
+    {
+        let mut s = e.state.lock().await;
+        s.orders.values_mut().next().unwrap().submitted_at -= 4; // 4s < 10s
+    }
+    e.drive().await.unwrap();
+    assert!(!e.state.lock().await.entry_stopped(&id));
+    {
+        let mut s = e.state.lock().await;
+        s.orders.values_mut().next().unwrap().submitted_at -= 11; // 15s > 10s
+    }
+    e.drive().await.unwrap();
+    assert!(e.state.lock().await.entry_stopped(&id));
+    assert_eq!(
+        counter.requests.lock().unwrap().last().unwrap().0,
+        "/order/cancel"
+    );
 }
 
 #[tokio::test]

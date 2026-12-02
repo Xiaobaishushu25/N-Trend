@@ -12,6 +12,7 @@ use n_core::service::{RefreshStats, ScanResult};
 use n_core::trader::instances::QuoteBatch;
 use n_core::trader::model::{ExecutionQuote, ReceivedExecutionQuote};
 use n_protocol::NewNotificationHistoryItem;
+use std::fmt::Write as _;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -793,6 +794,30 @@ async fn resolve_quote_source(quote_ctx: &ServerContext) -> n_core::trader::Quot
     }
 }
 
+/// 记录当前全局执行行情流实际使用的源与端口。
+///
+/// 多实例共用一个执行行情流：某个实例选 CTP 时，真正供数的可能是另一个实例的桥接，
+/// 界面必须能同时看到"配置的源"和"实际供数的桥接"。
+async fn record_quote_route(
+    ctx: &ServerContext,
+    source: &n_core::trader::QuoteSource,
+    port: Option<u16>,
+    stream_id: &str,
+) {
+    let source = match source {
+        n_core::trader::QuoteSource::Ctp => "ctp",
+        n_core::trader::QuoteSource::Tianqin => "tianqin",
+    };
+    ctx.market_watch
+        .set_route(serde_json::json!({
+            "source": source,
+            "port": port,
+            "stream_id": stream_id,
+            "since": chrono::Utc::now().timestamp(),
+        }))
+        .await;
+}
+
 async fn prioritized_ctp_ports(quote_ctx: &ServerContext) -> Vec<u16> {
     let mut candidates = Vec::new();
     if let Some(manager) = quote_ctx.instances.get() {
@@ -1016,6 +1041,121 @@ impl RepeatLimiter {
     }
 }
 
+/// 热路径的分钟摘要：把每秒数条的心跳折叠成每分钟一行。
+///
+/// 只改打印频率，不改可见性：rounds/avg/max 都在一行里，单次超过硬阈值的
+/// 样本仍由调用方立刻 WARN。正常运行时这条日志每分钟只有一行，出问题时
+/// max 会先跳起来。
+struct Heartbeat {
+    window: Duration,
+    started: Instant,
+    rounds: u64,
+    samples: Vec<(&'static str, u128, u128)>, // (指标名, 累计, 最大)
+}
+
+impl Heartbeat {
+    fn new(window: Duration) -> Self {
+        Self {
+            window,
+            started: Instant::now(),
+            rounds: 0,
+            samples: Vec::new(),
+        }
+    }
+
+    fn observe(&mut self, name: &'static str, ms: u128) {
+        match self.samples.iter_mut().find(|(key, _, _)| *key == name) {
+            Some((_, total, max)) => {
+                *total += ms;
+                *max = (*max).max(ms);
+            }
+            None => self.samples.push((name, ms, ms)),
+        }
+    }
+
+    fn finish_round(&mut self) {
+        self.rounds += 1;
+    }
+
+    /// 到窗口边界返回 (轮次数, 渲染好的指标串)，否则返回 None。
+    fn drain(&mut self) -> Option<(u64, String)> {
+        if self.started.elapsed() < self.window {
+            return None;
+        }
+        if self.rounds == 0 {
+            self.started = Instant::now();
+            self.samples.clear();
+            return None;
+        }
+        let rounds = self.rounds;
+        let mut text = String::new();
+        for (name, total, max) in self.samples.drain(..) {
+            let avg = total as f64 / rounds as f64;
+            let _ = write!(text, " {name}_avg={avg:.1} {name}_max={max}");
+        }
+        self.started = Instant::now();
+        self.rounds = 0;
+        Some((rounds, text))
+    }
+}
+
+/// SSE 连接摘要：单条连接日志已被 RepeatLimiter 折叠，重建风暴只能靠计数发现。
+///
+/// connects / connect_failures 一分钟内双双为个位数属正常；上百次即为风暴。
+struct SseDigest {
+    started: Instant,
+    connects: u64,
+    connect_failures: u64,
+    stream_errors: u64,
+    subscribed_contracts: u64,
+    gap_resets: u64,
+}
+
+impl SseDigest {
+    fn new() -> Self {
+        Self {
+            started: Instant::now(),
+            connects: 0,
+            connect_failures: 0,
+            stream_errors: 0,
+            subscribed_contracts: 0,
+            gap_resets: 0,
+        }
+    }
+
+    fn idle(&self) -> bool {
+        self.connects == 0
+            && self.connect_failures == 0
+            && self.stream_errors == 0
+            && self.subscribed_contracts == 0
+            && self.gap_resets == 0
+    }
+
+    /// 到窗口边界且有活动时返回 (是否风暴, 一行摘要)。
+    fn drain_if_due(&mut self) -> Option<(bool, String)> {
+        if self.started.elapsed() < Duration::from_secs(60) || self.idle() {
+            return None;
+        }
+        let storm = self.connects + self.connect_failures >= 10;
+        let text = format!(
+            "[SSE_DIGEST] window=60s connects={} connect_failures={} stream_errors={} \
+             subscribed_contracts={} gap_resets={}",
+            self.connects,
+            self.connect_failures,
+            self.stream_errors,
+            self.subscribed_contracts,
+            self.gap_resets
+        );
+        self.connects = 0;
+        self.connect_failures = 0;
+        self.stream_errors = 0;
+        self.subscribed_contracts = 0;
+        self.gap_resets = 0;
+        self.started = Instant::now();
+        Some((storm, text))
+    }
+}
+
 fn spawn_execution(ctx: Arc<ServerContext>) {
     let worker = ctx.clone();
     tokio::spawn(async move {
@@ -1028,9 +1168,18 @@ fn spawn_execution(ctx: Arc<ServerContext>) {
         let Some(mut rx) = r.quote_rx.lock().await.take() else {
             return;
         };
+        let mut heartbeat = Heartbeat::new(Duration::from_secs(60));
+        let mut slow_batches = 0u64;
+        let mut slow_log = RepeatLimiter::new(Duration::from_secs(60));
         while let Some(events) = rx.recv().await {
             let events = drain_quote_batches(&mut rx, events);
             let batch_quotes = events.events.len();
+            if let Some(first) = events.events.first() {
+                worker
+                    .market_watch
+                    .record_quotes("default", &first.quote.instrument_id, batch_quotes)
+                    .await;
+            }
             let processing_started = Instant::now();
             if worker
                 .is_shutting_down
@@ -1045,14 +1194,33 @@ fn spawn_execution(ctx: Arc<ServerContext>) {
             if let Err(e) = apply_execution_quote_batch(&r.engine, events).await {
                 tracing::warn!("默认实例行情推进失败: {e}");
             }
-            if processing_started.elapsed() >= Duration::from_millis(250) {
-                tracing::warn!(
-                    instance_id = "default",
-                    batch_quotes,
-                    processing_ms = processing_started.elapsed().as_millis(),
-                    quote_queue_batches = rx.len(),
-                    "实例行情处理较慢"
+            let processing_ms = processing_started.elapsed().as_millis();
+            heartbeat.observe("processing_ms", processing_ms);
+            if processing_ms >= 250 {
+                slow_batches = slow_batches.saturating_add(1);
+            }
+            heartbeat.finish_round();
+            // 250ms~2s 只进分钟摘要；单批超过 2s 属于真异常，立即告警。
+            if processing_ms >= 2000 {
+                if let Some(suppressed) = slow_log.allow("default") {
+                    tracing::warn!(
+                        instance_id = "default",
+                        batch_quotes,
+                        processing_ms,
+                        quote_queue_batches = rx.len(),
+                        suppressed,
+                        "实例行情处理严重超时"
+                    );
+                }
+            }
+            if let Some((rounds, text)) = heartbeat.drain() {
+                tracing::info!(
+                    "[EXEC_DIGEST] window=60s rounds={} slow_batches={}{}",
+                    rounds,
+                    slow_batches,
+                    text
                 );
+                slow_batches = 0;
             }
         }
     });
@@ -1072,9 +1240,12 @@ fn spawn_execution(ctx: Arc<ServerContext>) {
             n_core::trader::CtpMarketEventStream,
         )> = None;
         let mut ctp_subscribed = std::collections::HashSet::<String>::new();
+        // 上一次写入观测的行情流标识，避免事件流稳定时反复刷新路由快照。
+        let mut routed_stream = String::new();
         let mut stream_backoff = StreamBackoff::new(Duration::from_millis(500), Duration::from_secs(30));
         let mut stream_connect_log = RepeatLimiter::new(Duration::from_secs(60));
         let mut stream_error_log = RepeatLimiter::new(Duration::from_secs(30));
+        let mut sse_digest = SseDigest::new();
 
         loop {
             if quote_ctx
@@ -1082,6 +1253,15 @@ fn spawn_execution(ctx: Arc<ServerContext>) {
                 .load(std::sync::atomic::Ordering::Relaxed)
             {
                 break;
+            }
+            // 连接风暴只能靠计数发现：单条连接日志已被 RepeatLimiter 折叠。
+            if let Some((storm, line)) = sse_digest.drain_if_due() {
+                if storm {
+                    tracing::warn!("{line} 事件流重建过频");
+                    tracing::warn!(target: "audit", "{line}");
+                } else {
+                    tracing::info!("{line}");
+                }
             }
             let plan = collect_ctp_subscriptions(&quote_ctx, &mut continuous_cache).await;
             if plan.raw_codes.is_empty() {
@@ -1095,6 +1275,7 @@ fn spawn_execution(ctx: Arc<ServerContext>) {
 
             if active_source != Some(quote_source) {
                 tracing::info!(?quote_source, "执行行情源已切换，重置事件流游标");
+                tracing::info!(target: "audit", source = ?quote_source, "执行行情源切换");
                 if active_source.is_some() {
                     handle_shadow_quote_gap(&quote_ctx, last_complete_poll).await;
                 }
@@ -1105,6 +1286,7 @@ fn spawn_execution(ctx: Arc<ServerContext>) {
                 stream_id.clear();
                 cursor = 0;
                 ctp_disconnected = false;
+                record_quote_route(&quote_ctx, &quote_source, None, "").await;
             }
 
             match quote_source {
@@ -1150,6 +1332,16 @@ fn spawn_execution(ctx: Arc<ServerContext>) {
                             }
                             stream_id = id.into();
                             cursor = next;
+                            if routed_stream != stream_id {
+                                routed_stream = stream_id.clone();
+                                record_quote_route(
+                                    &quote_ctx,
+                                    &n_core::trader::QuoteSource::Tianqin,
+                                    None,
+                                    &stream_id,
+                                )
+                                .await;
+                            }
                             handle_market_recovered(&quote_ctx).await;
 
                             let events: Vec<_> = events
@@ -1236,6 +1428,7 @@ fn spawn_execution(ctx: Arc<ServerContext>) {
                                 for c in &missing {
                                     ctp_subscribed.insert(c.to_uppercase());
                                 }
+                                sse_digest.subscribed_contracts += missing.len() as u64;
                             }
                         }
                         let restarted = !stream_id.is_empty() && health.stream_id != stream_id;
@@ -1258,6 +1451,7 @@ fn spawn_execution(ctx: Arc<ServerContext>) {
                             (!restarted && !stream_id.is_empty() && cursor > 0).then_some(cursor);
                         match ctp.market_event_stream(&health.stream_id, after_id).await {
                             Ok(stream) => {
+                                sse_digest.connects += 1;
                                 let log_key = format!("{port}:{}", health.stream_id);
                                 if let Some(suppressed) = stream_connect_log.allow(&log_key) {
                                     tracing::info!(
@@ -1276,9 +1470,17 @@ fn spawn_execution(ctx: Arc<ServerContext>) {
                                 active_port = Some(port);
                                 ctp_disconnected = false;
                                 handle_market_recovered(&quote_ctx).await;
+                                record_quote_route(
+                                    &quote_ctx,
+                                    &n_core::trader::QuoteSource::Ctp,
+                                    Some(port),
+                                    &stream_id,
+                                )
+                                .await;
                                 ctp_stream = Some((port, ctp, stream));
                             }
                             Err(e) => {
+                                sse_digest.connect_failures += 1;
                                 if n_core::scheduler::is_trading_time(&Local::now()) {
                                     handle_market_poll_failed(&quote_ctx).await;
                                 }
@@ -1428,6 +1630,7 @@ fn spawn_execution(ctx: Arc<ServerContext>) {
                                             }
                                         }
                                         if reset_stream {
+                                            sse_digest.gap_resets += 1;
                                             ctp_stream = None;
                                             ctp_subscribed.clear();
                                             if reset_cursor {
@@ -1447,6 +1650,7 @@ fn spawn_execution(ctx: Arc<ServerContext>) {
                                         }
                                     }
                                     Err(e) => {
+                                        sse_digest.stream_errors += 1;
                                         let delay = stream_backoff.next();
                                         if let Some(suppressed) = stream_error_log.allow(&format!("{port}:{e}")) {
                                             tracing::warn!(
@@ -2358,6 +2562,9 @@ fn spawn_quote_detectors(
     let entry_ctx = ctx.clone();
     tokio::spawn(async move {
         let ctx = entry_ctx;
+        let mut heartbeat = Heartbeat::new(Duration::from_secs(60));
+        let mut hits_in_window = 0u64;
+        let mut hard_log = RepeatLimiter::new(Duration::from_secs(60));
         while let Some((received_at, snapshots)) = entry_rx.recv().await {
             if ctx
                 .is_shutting_down
@@ -2375,6 +2582,7 @@ fn spawn_quote_detectors(
                 .map_err(|error| tracing::warn!("入场检测失败: {error:#}"))
             {
                 if !hits.is_empty() {
+                    hits_in_window += hits.len() as u64;
                     let seq = ctx.next_event_seq();
                     ctx.realtime_hub
                         .broadcast(
@@ -2386,14 +2594,30 @@ fn spawn_quote_detectors(
                 }
             }
 
-            tracing::info!(
-                queue_ms,
-                entry_ms = stage.elapsed().as_millis(),
-                "入场检测完成"
-            );
+            let entry_ms = stage.elapsed().as_millis();
+            heartbeat.observe("queue_ms", queue_ms);
+            heartbeat.observe("entry_ms", entry_ms);
+            heartbeat.finish_round();
+            // 常态只进分钟摘要；单轮超过 2 秒说明已经卡住，必须立刻看见。
+            if entry_ms >= 2000 {
+                if let Some(suppressed) = hard_log.allow("entry") {
+                    tracing::warn!(entry_ms, queue_ms, suppressed, "入场检测单轮严重超时");
+                }
+            }
+            if let Some((rounds, text)) = heartbeat.drain() {
+                tracing::info!(
+                    "[ENTRY_DIGEST] window=60s rounds={} hits={}{}",
+                    rounds,
+                    hits_in_window,
+                    text
+                );
+                hits_in_window = 0;
+            }
         }
     });
     tokio::spawn(async move {
+        let mut heartbeat = Heartbeat::new(Duration::from_secs(60));
+        let mut hard_log = RepeatLimiter::new(Duration::from_secs(60));
         while slow_rx.changed().await.is_ok() {
             if ctx
                 .is_shutting_down
@@ -2464,13 +2688,26 @@ fn spawn_quote_detectors(
                 Err(error) => tracing::warn!("临时未收盘推演轮询失败: {error:#}"),
                 _ => {}
             }
-            tracing::info!(
-                queue_ms,
-                manual_ms,
-                preclose_ms,
-                candidate_ms = stage.elapsed().as_millis(),
-                "行情后台检测完成"
-            );
+            let candidate_ms = stage.elapsed().as_millis();
+            heartbeat.observe("queue_ms", queue_ms);
+            heartbeat.observe("manual_ms", manual_ms);
+            heartbeat.observe("preclose_ms", preclose_ms);
+            heartbeat.observe("candidate_ms", candidate_ms);
+            heartbeat.finish_round();
+            if candidate_ms >= 3000 {
+                if let Some(suppressed) = hard_log.allow("slow") {
+                    tracing::warn!(
+                        candidate_ms,
+                        manual_ms,
+                        preclose_ms,
+                        suppressed,
+                        "后台行情检测单轮严重超时"
+                    );
+                }
+            }
+            if let Some((rounds, text)) = heartbeat.drain() {
+                tracing::info!("[SLOW_DIGEST] window=60s rounds={}{}", rounds, text);
+            }
         }
     });
     (entry_tx, slow_tx)
@@ -2479,6 +2716,8 @@ fn spawn_quote_detectors(
 fn spawn_quote_poller(ctx: Arc<ServerContext>) {
     let (entry_tx, slow_tx) = spawn_quote_detectors(ctx.clone());
     tokio::spawn(async move {
+        let mut heartbeat = Heartbeat::new(Duration::from_secs(60));
+        let mut hard_log = RepeatLimiter::new(Duration::from_secs(60));
         let mut period =
             Duration::from_millis(ctx.services.config().await.quote.poll_interval_ms.max(100));
         let mut ticker = tokio::time::interval(period);
@@ -2546,12 +2785,26 @@ fn spawn_quote_poller(ctx: Arc<ServerContext>) {
                         )
                         .await;
 
-                    tracing::info!(
-                        fetch_ms,
-                        cycle_ms = cycle_started.elapsed().as_millis(),
-                        interval_ms,
-                        "行情采集与推送完成"
-                    );
+                    let cycle_ms = cycle_started.elapsed().as_millis();
+                    heartbeat.observe("fetch_ms", fetch_ms);
+                    heartbeat.observe("cycle_ms", cycle_ms);
+                    heartbeat.observe("interval_ms", interval_ms as u128);
+                    heartbeat.finish_round();
+                    // 单轮超过 3 秒说明轮询已经跟不上配置间隔，立刻告警。
+                    if cycle_ms >= 3000 {
+                        if let Some(suppressed) = hard_log.allow("quote") {
+                            tracing::warn!(
+                                fetch_ms,
+                                cycle_ms,
+                                interval_ms,
+                                suppressed,
+                                "行情采集单轮严重超时"
+                            );
+                        }
+                    }
+                    if let Some((rounds, text)) = heartbeat.drain() {
+                        tracing::info!("[QUOTE_DIGEST] window=60s rounds={}{}", rounds, text);
+                    }
                     for bar in updated_bars {
                         let sym = bar.symbol.clone();
                         let tf = bar.timeframe.clone();
@@ -2801,6 +3054,50 @@ fn spawn_tq_warmup(ctx: Arc<ServerContext>) {
 #[cfg(test)]
 mod quote_delivery_tests {
     use super::*;
+
+    #[test]
+    fn heartbeat_collapses_rounds_into_one_line() {
+        let mut heartbeat = Heartbeat::new(Duration::from_millis(0));
+        heartbeat.observe("entry_ms", 10);
+        heartbeat.observe("entry_ms", 30);
+        heartbeat.finish_round();
+        heartbeat.observe("entry_ms", 50);
+        heartbeat.finish_round();
+
+        let (rounds, text) = heartbeat.drain().expect("窗口到期后应输出一行");
+        assert_eq!(rounds, 2);
+        // 两轮分别是 40ms 与 50ms：avg 按轮次摊平，max 保留最慢那次。
+        assert!(text.contains("entry_ms_avg=45.0"), "{text}");
+        assert!(text.contains("entry_ms_max=50"), "{text}");
+        // 清零后没有新样本就不再输出。
+        assert!(heartbeat.drain().is_none());
+    }
+
+    #[test]
+    fn sse_digest_flags_reconnect_storm_with_counts() {
+        let mut digest = SseDigest::new();
+        digest.connects = 12;
+        digest.subscribed_contracts = 312;
+        digest.started = Instant::now() - Duration::from_secs(61);
+
+        let (storm, line) = digest.drain_if_due().expect("窗口到期后应输出摘要");
+        assert!(storm, "12 次建连/分钟属于重建风暴");
+        assert!(line.contains("connects=12"), "{line}");
+        assert!(line.contains("subscribed_contracts=312"), "{line}");
+        // 摘要输出后计数归零，空闲窗口不再刷。
+        assert!(digest.drain_if_due().is_none());
+    }
+
+    #[test]
+    fn sse_digest_stays_quiet_on_healthy_reconnect() {
+        let mut digest = SseDigest::new();
+        digest.connects = 2;
+        digest.started = Instant::now() - Duration::from_secs(61);
+
+        let (storm, line) = digest.drain_if_due().expect("有活动就应输出");
+        assert!(!storm);
+        assert!(line.contains("connects=2"), "{line}");
+    }
 
     fn registration_engine() -> Arc<n_core::trader::ExecutionEngine> {
         Arc::new(n_core::trader::ExecutionEngine::new(

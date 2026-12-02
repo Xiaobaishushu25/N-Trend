@@ -24,8 +24,10 @@ except ImportError:
     mdapi = None
 
 # Configure logging
+# 默认 INFO。现场复现疑难问题时用 NTREND_BRIDGE_LOG_LEVEL=DEBUG 启动，
+# 即可恢复逐条单合约回调，不必改代码。
 logging.basicConfig(
-    level=logging.INFO,
+    level=os.environ.get("NTREND_BRIDGE_LOG_LEVEL", "INFO").upper(),
     format="%(asctime)s [%(levelname)s] [CtpTrader] %(message)s",
     datefmt="%Y-%m-%d %H:%M:%S",
 )
@@ -1164,6 +1166,191 @@ class CtpTraderManager(tdapi.CThostFtdcTraderSpi):
             return {"success": False, "msg": f"撤单指令失败 (错误码: {res})"}
 
 
+# ── 日志折叠与订阅风暴计数 ──
+#
+# 背景：单合约订阅成功回调与 HTTP 访问日志在正常运行时也是高频的，逐条输出会
+# 淹没 journald；但"订阅量本身异常"又是排查柜台限流/重复订阅的唯一证据。
+# 因此这里按两条规则处理：
+#   1. 只折叠"成功且高频"的读路径，写路径（报单/撤单/结算）与任何 4xx/5xx 逐条保留；
+#   2. 被折叠的量不丢弃，按分钟汇总成一行带 count，风暴仍能从汇总里看出来。
+
+# 每分钟请求数低于该阈值时不做折叠，保持逐条可读。
+ACCESS_AGGREGATE_MIN_COUNT = 30
+# 逐条保留的写路径：单笔委托必须可追溯，不能折叠。
+ACCESS_ALWAYS_VERBOSE = frozenset({
+    "/order/insert", "/order/cancel", "/settlement/query",
+})
+# 每分钟下发合约条目数超过 max(订阅数*比率, 下限) 即判定为订阅风暴。
+SUB_CHURN_WARN_RATIO = 3.0
+SUB_CHURN_WARN_MIN_CONTRACTS = 60
+
+
+class HttpAccessAggregator:
+    """把高频成功访问折叠成每分钟一行；异常与低频访问保持逐条。"""
+
+    def __init__(self, window_secs: float = 60.0):
+        self.window_secs = window_secs
+        self._lock = threading.Lock()
+        self._buckets: Dict[str, Dict[str, float]] = {}
+        self._started = time.time()
+        self._flusher: Optional[threading.Thread] = None
+
+    def observe(self, path: str, status: int, elapsed_ms: float = 0.0) -> None:
+        with self._lock:
+            bucket = self._buckets.setdefault(
+                path, {"count": 0.0, "errors": 0.0, "total_ms": 0.0, "max_ms": 0.0}
+            )
+            bucket["count"] += 1
+            if status >= 400:
+                bucket["errors"] += 1
+            bucket["total_ms"] += elapsed_ms
+            bucket["max_ms"] = max(bucket["max_ms"], elapsed_ms)
+            start_flusher = self._flusher is None
+            if start_flusher:
+                self._flusher = threading.Thread(
+                    target=self._run, name="ctp-access-flush", daemon=True
+                )
+        if start_flusher:
+            self._flusher.start()
+
+    def _run(self) -> None:
+        while True:
+            time.sleep(self.window_secs)
+            self.flush()
+
+    def flush(self, now: Optional[float] = None) -> None:
+        now = time.time() if now is None else now
+        with self._lock:
+            if now - self._started < self.window_secs:
+                return
+            buckets, self._buckets = self._buckets, {}
+            self._started = now
+        for path, bucket in sorted(buckets.items()):
+            count = int(bucket["count"])
+            errors = int(bucket["errors"])
+            if count < ACCESS_AGGREGATE_MIN_COUNT:
+                logger.info("HTTP %s count=%d errors=%d", path, count, errors)
+                continue
+            logger.info(
+                "HTTP_SUMMARY path=%s count=%d errors=%d avg_ms=%.1f max_ms=%.0f",
+                path,
+                count,
+                errors,
+                bucket["total_ms"] / count,
+                bucket["max_ms"],
+            )
+
+
+class SubscriptionChurn:
+    """按分钟统计真正发往 CTP 的订阅量。
+
+    单合约回调已降为 DEBUG，若再没有这个计数器，重复订阅在日志里就彻底不可见了。
+    这里分别记录"实际下发"与"被幂等跳过"，用来区分两种完全不同的故障：
+    上游重复调用（skipped 涨）和桥接真的重复下发（sent 涨）。
+
+    告警必须自带量级：只写"远超"没法判断严重程度，因此阈值、倍数、每秒速率
+    和进程累计下发量都直接写在同一条日志里。
+    """
+
+    def __init__(self, window_secs: float = 60.0):
+        self.window_secs = window_secs
+        self._lock = threading.Lock()
+        self.total_batches = 0
+        self.total_sent = 0
+        self.total_callbacks = 0
+        self._reset(time.time())
+
+    def _reset(self, now: float) -> None:
+        self._started = now
+        self.batches = 0
+        self.sent = 0
+        self.skipped = 0
+        self.callbacks = 0
+        self._callback_symbols: set = set()
+
+    def observe_request(self, sent: int, skipped: int = 0) -> None:
+        if not sent and not skipped:
+            return
+        with self._lock:
+            if sent:
+                self.batches += 1
+                self.sent += sent
+                self.total_batches += 1
+                self.total_sent += sent
+            self.skipped += skipped
+
+    def observe_callback(self, instrument: str) -> None:
+        with self._lock:
+            self.callbacks += 1
+            self.total_callbacks += 1
+            if instrument:
+                self._callback_symbols.add(str(instrument).upper())
+
+    def tick(
+        self, subscribed: int = 0, now: Optional[float] = None
+    ) -> Optional[tuple]:
+        """到窗口边界时返回 (level, message)，否则返回 None。"""
+        now = time.time() if now is None else now
+        with self._lock:
+            if now - self._started < self.window_secs:
+                return None
+            batches, sent, skipped = self.batches, self.sent, self.skipped
+            callbacks = self.callbacks
+            unique = len(self._callback_symbols)
+            total_batches, total_sent = self.total_batches, self.total_sent
+            self._reset(now)
+        if not (batches or callbacks or skipped):
+            return None
+        baseline = max(int(subscribed), 1)
+        ratio = sent / baseline
+        rate = sent / max(self.window_secs, 1.0)
+        threshold = max(
+            SUB_CHURN_WARN_MIN_CONTRACTS, int(baseline * SUB_CHURN_WARN_RATIO)
+        )
+        window = int(self.window_secs)
+        details = (
+            f"window={window}s batches={batches} sent={sent} skipped={skipped} "
+            f"callbacks={callbacks} unique_contracts={unique} "
+            f"subscribed={baseline} ratio={ratio:.1f} rate={rate:.1f}/s "
+            f"total_sent={total_sent} total_batches={total_batches}"
+        )
+        if sent < threshold:
+            return ("INFO", f"[SUB_CHURN] {details}")
+        # 告警正文必须能直接读出量级：多少条、每秒多少、是订阅集合的几倍、超阈值多少。
+        headline = (
+            f"{window}s 内下发 {sent} 条合约（{rate:.1f} 条/秒），"
+            f"为当前订阅集合({baseline} 个)的 {ratio:.1f} 倍，"
+            f"超阈值 {threshold} 条共 {sent - threshold} 条"
+        )
+        return (
+            "WARNING",
+            f"[SUB_CHURN] 订阅风暴：{headline} | batches={batches} sent={sent} "
+            f"skipped={skipped} callbacks={callbacks} unique_contracts={unique} "
+            f"subscribed={baseline} total_sent={total_sent} "
+            f"total_batches={total_batches}",
+        )
+
+
+HTTP_ACCESS = HttpAccessAggregator()
+SUB_CHURN = SubscriptionChurn()
+
+
+def _sub_churn_reporter() -> None:
+    """每分钟把订阅量写一行；只在有订阅活动时输出。"""
+    while True:
+        time.sleep(1.0)
+        manager = g_md_mgr
+        subscribed = len(manager.subscribed_symbols) if manager else 0
+        result = SUB_CHURN.tick(subscribed)
+        if result is None:
+            continue
+        level, message = result
+        if level == "WARNING":
+            logger.warning(message)
+        else:
+            logger.info(message)
+
+
 # ── CTP Market Data Manager ──
 
 class CtpMdManager(mdapi.CThostFtdcMdSpi if mdapi else object):
@@ -1253,9 +1440,12 @@ class CtpMdManager(mdapi.CThostFtdcMdSpi if mdapi else object):
                 logger.info(f"[行情重连] 自动恢复订阅 {len(symbols_list)} 个合约: {symbols_list}")
                 encoded = [s.encode("utf-8") for s in symbols_list]
                 self.api.SubscribeMarketData(encoded, len(encoded))
+                # 重连恢复同样是一次真实下发，必须计入订阅量，否则风暴会漏报。
+                SUB_CHURN.observe_request(len(symbols_list))
 
     def OnRspSubMarketData(self, pSpecificInstrument, pRspInfo, nRequestID, bIsLast):
         inst = getattr(pSpecificInstrument, "InstrumentID", "") if pSpecificInstrument else ""
+        SUB_CHURN.observe_callback(inst)
         if pRspInfo and pRspInfo.ErrorID != 0:
             logger.warning(f"[行情订阅] 订阅合约 {inst} 失败 ({pRspInfo.ErrorID}): {pRspInfo.ErrorMsg}")
         else:
@@ -1364,10 +1554,12 @@ class CtpMdManager(mdapi.CThostFtdcMdSpi if mdapi else object):
         with self.lock:
             existing = {s.upper() for s in self.subscribed_symbols}
             symbols_to_sub = []
+            skipped = 0
             for raw in symbols:
                 symbol = str(raw).strip()
                 key = symbol.upper()
                 if not symbol or key in existing:
+                    skipped += 1
                     continue
                 existing.add(key)
                 symbols_to_sub.append(symbol)
@@ -1376,6 +1568,7 @@ class CtpMdManager(mdapi.CThostFtdcMdSpi if mdapi else object):
             # periodic position reconciliation, trade callback and Rust SSE
             # reconnect path are all allowed to repeat their desired set.
             if not symbols_to_sub:
+                SUB_CHURN.observe_request(0, skipped)
                 return True
             for s in symbols_to_sub:
                 self.subscribed_symbols.add(s)
@@ -1384,6 +1577,7 @@ class CtpMdManager(mdapi.CThostFtdcMdSpi if mdapi else object):
             if self.is_logged_in and self.api:
                 encoded = [s.encode("utf-8") for s in symbols_to_sub]
                 ret = self.api.SubscribeMarketData(encoded, len(encoded))
+                SUB_CHURN.observe_request(len(symbols_to_sub), skipped)
                 logger.info(f"[行情订阅] 订阅合约 {symbols_to_sub}，返回码: {ret}")
                 if ret != 0:
                     # The SDK rejected the request synchronously. Keep these
@@ -1462,12 +1656,21 @@ g_md_mgr: Optional[CtpMdManager] = None
 
 class CtpHttpHandler(http.server.BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
-        # Health probes run every few seconds and previously dominated the CTP
-        # sidecar log. Failures are logged by the handler itself.
+        # 探活折叠、正常读写按分钟汇总；任何 4xx/5xx 与写路径仍然逐条留证。
         path = urllib.parse.urlparse(getattr(self, "path", "")).path
+        try:
+            status = int(args[1]) if len(args) > 1 else 0
+        except (TypeError, ValueError):
+            status = 0
+        if status >= 400:
+            logger.warning("HTTP %s -> %s", path or "-", fmt % args)
+            return
         if path in ("/health", "/market/health"):
             return
-        logger.info("HTTP %s - %s", path or "-", fmt % args)
+        if path in ACCESS_ALWAYS_VERBOSE or logger.isEnabledFor(logging.DEBUG):
+            logger.info("HTTP %s - %s", path or "-", fmt % args)
+            return
+        HTTP_ACCESS.observe(path or "-", status)
 
     def _send_json(self, status_code: int, data: Any):
         body = json.dumps(data, ensure_ascii=False).encode("utf-8")
@@ -1891,6 +2094,11 @@ def main():
         md_api.Init()
     elif not mdapi:
         logger.warning("openctp_ctp.thostmduserapi is not available; CTP market data disabled")
+
+    if g_md_mgr:
+        threading.Thread(
+            target=_sub_churn_reporter, name="ctp-sub-churn", daemon=True
+        ).start()
 
     # Start HTTP Server
     socketserver.ThreadingTCPServer.allow_reuse_address = True

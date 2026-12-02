@@ -61,7 +61,7 @@ async fn unknown_group_occupancy_survives_executor_restart_and_rejects_third_tri
     );
     let config = ExecutionConfig {
         mode: ExecutionMode::FullAuto,
-        slippage_ticks: 0,
+        exit_offset_ticks: 0,
         ..Default::default()
     };
     let path = root.join("trader_config.json");

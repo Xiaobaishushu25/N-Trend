@@ -913,6 +913,11 @@ async fn run_account(ctx: Arc<ServerContext>, r: Arc<InstanceRuntime>) {
         let quotes = quotes.map(|events| crate::runtime::drain_quote_batches(&mut rx, events));
         let batch_quotes = quotes.as_ref().map_or(0, |batch| batch.events.len());
         total_quotes = total_quotes.saturating_add(batch_quotes as u64);
+        if let Some(first) = quotes.as_ref().and_then(|batch| batch.events.first()) {
+            ctx.market_watch
+                .record_quotes(&r.definition.id, &first.quote.instrument_id, batch_quotes)
+                .await;
+        }
         let mut cycle = AccountCycleTimings {
             batch_quotes,
             waiting_batches_at_start,
@@ -1039,8 +1044,13 @@ async fn run_account(ctx: Arc<ServerContext>, r: Arc<InstanceRuntime>) {
             "last_processing_ms":cycle.elapsed.as_millis() as u64,
             "history_errors":history_errors.iter().map(|(key,error)|
                 json!({"symbol":key.0,"timeframe":key.1,"error":error})).collect::<Vec<_>>()});
+        let cycle_elapsed = cycle.elapsed;
         slow_cycles.observe(cycle);
-        if last_slow_report.elapsed() >= Duration::from_secs(5) {
+        // 分钟窗口汇总，避免每 5 秒一条慢告警；单轮超过 2 秒仍立即报，不等到窗口结束。
+        if cycle_elapsed >= Duration::from_secs(2) {
+            slow_cycles.report(&r.definition.id);
+            last_slow_report = Instant::now();
+        } else if last_slow_report.elapsed() >= Duration::from_secs(60) {
             slow_cycles.report(&r.definition.id);
             last_slow_report = Instant::now();
         }
@@ -1056,6 +1066,14 @@ pub fn dispatch_live_trade_emails(
     if events.fills.is_empty() && events.closes.is_empty() {
         return;
     }
+    // 审计台账：成交与平仓属于必须可追溯的状态变更，与邮件开关无关。
+    tracing::info!(
+        target: "audit",
+        instance = %instance_name,
+        fills = events.fills.len(),
+        closes = events.closes.len(),
+        "成交回报"
+    );
     let ctx = ctx.clone();
     let inst_name = instance_name.to_string();
     tokio::spawn(async move {

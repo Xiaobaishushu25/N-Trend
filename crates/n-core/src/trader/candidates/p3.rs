@@ -151,10 +151,7 @@ impl Strategy for P3Strategy {
         self.base.event_state_scope(event)
     }
     fn entry_constraints(&self) -> EntryConstraints {
-        EntryConstraints {
-            entry_timeout_seconds: Some(3),
-            ..self.base.entry_constraints()
-        }
+        self.base.entry_constraints()
     }
     fn check_entry(
         &self,

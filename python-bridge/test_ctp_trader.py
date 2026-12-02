@@ -587,6 +587,62 @@ class MarketDataTests(unittest.TestCase):
         self.assertEqual(self.md.api.subscribed, ["rb2501", "rb2501"])
         self.assertIn("rb2501", self.md.subscribed_symbols)
 
+    def test_sub_churn_separates_sent_from_skipped(self):
+        churn = bridge.SubscriptionChurn(window_secs=60)
+        # 上游重复调用但被幂等挡住：sent 不动，只有 skipped 增长。
+        for _ in range(50):
+            churn.observe_request(0, skipped=26)
+
+        level, message = churn.tick(26, now=churn._started + 61)
+        self.assertEqual(level, "INFO")
+        self.assertIn("sent=0", message)
+        self.assertIn("skipped=1300", message)
+
+    def test_sub_churn_warns_when_full_set_is_resent(self):
+        churn = bridge.SubscriptionChurn(window_secs=60)
+        # 重连风暴：87 次重连，每次把 26 个合约全量重发。
+        for _ in range(87):
+            churn.observe_request(26)
+        for _ in range(2262):
+            churn.observe_callback("rb2501")
+
+        self.assertIsNone(churn.tick(26, now=churn._started + 30))
+        level, message = churn.tick(26, now=churn._started + 61)
+        self.assertEqual(level, "WARNING")
+        # 告警必须自带量级：只有"远超"无法判断严重程度。
+        self.assertIn("订阅风暴", message)
+        self.assertIn("60s 内下发 2262 条合约", message)
+        self.assertIn("37.7 条/秒", message)
+        self.assertIn("为当前订阅集合(26 个)的 87.0 倍", message)
+        self.assertIn("超阈值 78 条共 2184 条", message)
+        self.assertIn("batches=87", message)
+        self.assertIn("sent=2262", message)
+        self.assertIn("unique_contracts=1", message)
+        self.assertIn("total_sent=2262", message)
+        self.assertIn("total_batches=87", message)
+        self.assertNotIn("远超", message)
+
+        # 累计量跨窗口不清零，便于回答"从启动到现在一共下了多少条"。
+        churn.observe_request(26)
+        level, message = churn.tick(26, now=churn._started + 130)
+        self.assertIn("sent=26", message)
+        self.assertIn("total_sent=2288", message)
+        # 窗口归零后没有活动就不再输出
+        self.assertIsNone(churn.tick(26, now=churn._started + 200))
+
+    def test_http_access_aggregator_keeps_count_and_slowest(self):
+        aggregator = bridge.HttpAccessAggregator(window_secs=60)
+        for _ in range(40):
+            aggregator.observe("/events", 200, 5.0)
+        aggregator.observe("/events", 200, 900.0)
+
+        with self.assertLogs("CtpTrader", level="INFO") as captured:
+            aggregator.flush(now=aggregator._started + 61)
+
+        text = "\n".join(captured.output)
+        self.assertIn("/events count=41", text)
+        self.assertIn("max_ms=900", text)
+
     def test_http_market_endpoints(self):
         bridge.g_md_mgr = self.md
         server = socketserver.ThreadingTCPServer(("127.0.0.1", 0), bridge.CtpHttpHandler)

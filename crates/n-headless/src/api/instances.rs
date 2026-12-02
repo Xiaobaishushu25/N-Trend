@@ -9,7 +9,7 @@ use axum::{
 };
 use n_core::trader::{
     broker::BrokerClient, instances::*, strategy::*, AssessmentTargetKind, EvaluationStatus,
-    ExecutionClass, ExecutionConfig,
+    ExecutionClass, ExecutionConfig, QuoteSource,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -31,6 +31,47 @@ pub async fn list(
     _: AuthDevice,
 ) -> Json<ApiResponse<Value>> {
     response(async { Ok(manager(&ctx)?.list().await) }.await)
+}
+/// 实例级行情健康：配置的行情源 + 实际是否在持续收到行情。
+pub async fn market_health(
+    State(ctx): State<Arc<ServerContext>>,
+    _: AuthDevice,
+) -> Json<ApiResponse<Value>> {
+    response(
+        async {
+            let m = manager(&ctx)?;
+            let mut metas = Vec::new();
+            for r in m.all().await {
+                let config = r.engine.get_config().await;
+                let mut contracts: std::collections::BTreeSet<String> = r
+                    .engine
+                    .requested_contracts()
+                    .await
+                    .into_iter()
+                    .map(|c| c.to_uppercase())
+                    .collect();
+                for sub in r.engine.market_subscriptions().await {
+                    contracts.insert(sub.symbol.to_uppercase());
+                }
+                let port = match &r.account.kind {
+                    AccountKind::Ctp { port, .. } => Some(*port),
+                    AccountKind::Paper { .. } => None,
+                };
+                metas.push(crate::market_watch::InstanceMeta {
+                    id: r.definition.id.clone(),
+                    quote_source: match config.quote_source {
+                        QuoteSource::Ctp => "ctp".into(),
+                        QuoteSource::Tianqin => "tianqin".into(),
+                    },
+                    paused: r.engine.paused().await,
+                    contracts: contracts.len(),
+                    port,
+                });
+            }
+            Ok(ctx.market_watch.view(metas).await)
+        }
+        .await,
+    )
 }
 #[derive(Deserialize)]
 pub struct Create {

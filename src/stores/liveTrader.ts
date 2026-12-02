@@ -138,6 +138,13 @@ export const useLiveTraderStore = defineStore('liveTrader', {
     snapshotSource: '' as string,
     lastRecoveryAt: 0,
     now: Date.now(),
+    marketHealth: null as import('../types').MarketHealthResponse | null,
+    marketHealthAt: 0,
+    marketHealthError: '',
+    marketHealthLoading: false,
+    marketHealthUnsupported: false,
+    lastMarketFetchAt: 0,
+    marketWasTrading: null as boolean | null,
     quotes: {} as Record<string, { price: number; receivedAt: number }>,
   }),
 
@@ -422,6 +429,8 @@ export const useLiveTraderStore = defineStore('liveTrader', {
     async loadAll() {
       this.loading = true
       this.errorMsg = null
+      // 重连时重新探测行情观测接口，避免升级服务端后仍停留在"不支持"状态。
+      this.marketHealthUnsupported = false
       const savedMode = localStorage.getItem('ntrend_trader_mode') as 'MonitorOnly' | 'SemiAuto' | 'FullAuto' | null
       if (savedMode && ['MonitorOnly', 'SemiAuto', 'FullAuto'].includes(savedMode)) {
         if (!this.config) {
@@ -437,6 +446,7 @@ export const useLiveTraderStore = defineStore('liveTrader', {
         }
       }
       await this.loadInstances()
+      await this.loadMarketHealth()
       await this.refresh()
       this.loading = false
     },
@@ -466,6 +476,31 @@ export const useLiveTraderStore = defineStore('liveTrader', {
         // Keep the selected instance and its routing on transient errors.
       } finally {
         this.instancesLoading = false
+      }
+    },
+    async loadMarketHealth() {
+      if (typeof api.traderInstanceRequest !== 'function') return
+      // 一个请求没回来就不再叠加：慢网络下不能越积越多。
+      if (this.marketHealthLoading || this.marketHealthUnsupported) return
+      this.marketHealthLoading = true
+      try {
+        const data = await api.traderInstanceRequest<import('../types').MarketHealthResponse>('market')
+        if (!data || !Array.isArray(data.instances)) return
+        this.marketHealth = data
+        this.marketHealthAt = Date.now()
+        this.marketHealthError = ''
+      } catch (e: any) {
+        // 行情健康是辅助观测：失败时保留上一次数据，并在面板上标注"观测中断"。
+        const message = typeof e === 'string' ? e : e?.message || String(e)
+        if (/\b404\b|UPGRADE_REQUIRED|版本不匹配|INVALID_OPERATION|not found/i.test(message)) {
+          // 旧服务端不支持该接口：停止轮询，避免每 2 秒一次无效请求。
+          this.marketHealthUnsupported = true
+          this.marketHealthError = '服务端尚未提供行情观测接口，需升级服务端'
+        } else {
+          this.marketHealthError = message
+        }
+      } finally {
+        this.marketHealthLoading = false
       }
     },
     async selectInstance(id: string) {
@@ -683,7 +718,13 @@ export const useLiveTraderStore = defineStore('liveTrader', {
         }))
         await add(listen('trader-resync-needed', () => { void this.refresh() }))
         await add(listen<string>('connection-status-changed', ({ payload }) => {
-          if (payload === 'connected') void this.loadInstances()
+          if (payload === 'connected') {
+            // 重连后服务端可能已升级：重新探测行情观测接口。
+            this.marketHealthUnsupported = false
+            this.lastMarketFetchAt = 0
+            void this.loadInstances()
+            void this.loadMarketHealth()
+          }
           if (payload !== 'connected' && this.snapshotSource !== 'local') {
             this.lastPushAt = 0
             this.bridgeOnline = false
@@ -710,9 +751,22 @@ export const useLiveTraderStore = defineStore('liveTrader', {
       if (generation !== this.realtimeGeneration) return
       this.pollTimer = setInterval(() => {
         this.now = Date.now()
+        const isTrading = isMarketTradingWindow(new Date(this.now))
+        // 开盘/收盘切换时立刻补一次：否则休市的 30 秒低频会让界面在上一次
+        // 响应里的 session_open=false 上多停留半分钟，误显示"休市"。
+        if (this.marketWasTrading !== null && this.marketWasTrading !== isTrading) {
+          this.lastMarketFetchAt = 0
+        }
+        this.marketWasTrading = isTrading
+        // 行情健康：交易时段 5 秒一次，休市 30 秒一次。
+        // 界面上的"距今几秒"由本地时钟逐秒推进，所以降频不会让红黄绿判定变迟钝，
+        // 只是"近一分钟笔数/序列号"的采样粒度变粗。
+        if (this.now - this.lastMarketFetchAt >= (isTrading ? 5000 : 30000)) {
+          this.lastMarketFetchAt = this.now
+          void this.loadMarketHealth()
+        }
         // Healthy streams send a heartbeat every 15 s. Only recover via HTTP when stale.
         // When there is an error or the trader data is not yet synchronized, retry more actively (5s).
-        const isTrading = isMarketTradingWindow(new Date(this.now))
         const hasError = Boolean(this.errorMsg) || !this.bridgeOnline || !this.account
         const staleTimeout = !isTrading ? 60000 : hasError ? 5000 : 45000
         const minInterval = !isTrading ? 60000 : hasError ? 5000 : 15000
