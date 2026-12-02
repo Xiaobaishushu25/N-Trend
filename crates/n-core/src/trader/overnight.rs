@@ -843,6 +843,7 @@ mod tests {
             order_insert_ts: None,
             is_manual: false,
             user_note: None,
+            execution_assessment: None,
         };
 
         let quote = ExecutionQuote {

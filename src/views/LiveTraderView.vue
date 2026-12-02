@@ -73,7 +73,8 @@ import {
   originRevisionKey, strategyLabel, strategyOverview, strategyRevisionKey, unassignedStrategy, versionTradeStats,
 } from '../utils/traderStrategyVersions'
 import type { LiveConditionOrder, LiveTradeRecord, OpenReviewChartPayload, PositionCloseProgress,
-  ReviewSignalDetail, StrategyOriginFields, StrategyRevision } from '../types'
+  ReviewSignalDetail, StrategyOriginFields, StrategyRevision, ExecutionClass, EvaluationStatus,
+  ExecutionOrder, LiveManagedPosition } from '../types'
 
 const trader = useLiveTraderStore()
 const selectedInstance = computed(() => trader.instanceCatalog?.instances.find(r => r.instance.id === trader.selectedInstanceId))
@@ -82,6 +83,9 @@ const isSimNow = computed(() => trader.tradingEnvironment === 'simnow' || trader
 const executionLabel = computed(() => isSimNow.value ? 'SimNow ' : isPaper.value ? '模拟' : '实盘')
 const feeSourceLabel = computed(() => isSimNow.value ? '模拟结算' : '柜台实收')
 const realizedFees = computed(() => trader.realizedTradeFees)
+const strategyFees = computed(() => trader.strategyStatistics?.fee_reconciliation || {
+  confirmed_count: 0, total_count: 0, commission_cents: null, net_pnl_cents: null,
+})
 const realizedNetComplete = computed(() => realizedFees.value.confirmed_count > 0 &&
   realizedFees.value.confirmed_count === realizedFees.value.total_count)
 
@@ -256,6 +260,8 @@ function onFilterDateChange() {
 function clearHistoryFilters() {
   trader.filterDate = ''
   trader.filterReason = ''
+  trader.filterEvaluation = ''
+  trader.filterIncident = ''
   historyVersion.value = null
   historyPage.value = 1
 }
@@ -270,6 +276,10 @@ watch(() => trader.filterReason, () => {
 })
 
 watch(() => trader.filterDate, () => {
+  historyPage.value = 1
+})
+
+watch([() => trader.filterEvaluation, () => trader.filterIncident], () => {
   historyPage.value = 1
 })
 
@@ -331,6 +341,40 @@ const exitReasonOptions = [
   { label: '⏳ 60根Bar超时出场', value: 'time_exit' },
   { label: '🏁 原形态目标S1', value: 'target_s1' },
 ]
+
+const executionClassOptions: Array<{ label: string; value: ExecutionClass }> = [
+  { label: '正常执行', value: 'normal' },
+  { label: '手动干预', value: 'manual_intervention' },
+  { label: '基础设施事故', value: 'infrastructure_incident' },
+  { label: '柜台核销', value: 'broker_reconciliation' },
+  { label: '待复核', value: 'unreviewed' },
+]
+const evaluationOptions: Array<{ label: string; value: EvaluationStatus }> = [
+  { label: '纳入策略评估', value: 'included' },
+  { label: '排除策略评估', value: 'excluded' },
+]
+const evaluationFilterOptions = [
+  { label: '全部评估状态', value: '' },
+  ...evaluationOptions,
+]
+const incidentFilterOptions = computed(() => [
+  { label: '全部事故', value: '' },
+  ...trader.executionIncidents.map(incident => ({ label: incident.title, value: incident.id })),
+])
+
+function inferredExecutionClass(rec: LiveTradeRecord): ExecutionClass {
+  if (rec.execution_assessment?.execution_class) return rec.execution_assessment.execution_class
+  if (rec.id.startsWith('sync_broker:') || rec.exit_reason === 'reconciled_broker') return 'broker_reconciliation'
+  if (rec.is_manual || rec.exit_reason === 'external_manual' || rec.exit_reason.startsWith('manual')) return 'manual_intervention'
+  return 'normal'
+}
+
+function assessmentBadge(item?: { execution_assessment?: { execution_class: ExecutionClass; evaluation_status: EvaluationStatus } | null }) {
+  const executionClass = item?.execution_assessment?.execution_class || 'normal'
+  const row = executionClassOptions.find(option => option.value === executionClass)
+  const type = executionClass === 'normal' ? 'success' : executionClass === 'unreviewed' ? 'warning' : 'error'
+  return { text: row?.label || executionClass, type: type as 'success' | 'warning' | 'error' }
+}
 
 const CHINESE_FUTURES_NAMES: Record<string, string> = {
   pb: '沪铅',
@@ -439,12 +483,21 @@ const showEditNoteModal = ref(false)
 const editNoteTarget = ref<LiveTradeRecord | null>(null)
 const editNoteReason = ref('manual')
 const editNoteContent = ref('')
+const editExecutionClass = ref<ExecutionClass>('normal')
+const editEvaluationStatus = ref<EvaluationStatus>('included')
+const editIncidentId = ref<string | null>(null)
+const editAssessmentNote = ref('')
 const editNoteSubmitting = ref(false)
 
 function openEditNoteModal(rec: LiveTradeRecord) {
   editNoteTarget.value = rec
   editNoteReason.value = rec.exit_reason || 'manual'
   editNoteContent.value = rec.user_note || ''
+  editExecutionClass.value = inferredExecutionClass(rec)
+  editEvaluationStatus.value = rec.execution_assessment?.evaluation_status ||
+    (inferredExecutionClass(rec) === 'normal' ? 'included' : 'excluded')
+  editIncidentId.value = rec.execution_assessment?.incident_id || null
+  editAssessmentNote.value = rec.execution_assessment?.note || ''
   showEditNoteModal.value = true
 }
 
@@ -452,10 +505,159 @@ async function handleConfirmEditNote() {
   if (!editNoteTarget.value) return
   editNoteSubmitting.value = true
   try {
+    if (editExecutionClass.value === 'infrastructure_incident' && !editIncidentId.value) {
+      notify.error('基础设施事故必须选择事故记录')
+      return
+    }
     await trader.updateTradeRecord(editNoteTarget.value.id, editNoteContent.value, editNoteReason.value)
+    await trader.updateExecutionAssessment(
+      'trade', editNoteTarget.value.id, editExecutionClass.value, editEvaluationStatus.value,
+      editExecutionClass.value === 'infrastructure_incident' ? editIncidentId.value || undefined : undefined,
+      editAssessmentNote.value,
+    )
     showEditNoteModal.value = false
   } finally {
     editNoteSubmitting.value = false
+  }
+}
+
+const showIncidentModal = ref(false)
+const incidentTitle = ref('SimNow 服务异常')
+const incidentStartedAt = ref('')
+const incidentEndedAt = ref('')
+const incidentNote = ref('')
+const incidentSubmitting = ref(false)
+const incidentOrderCandidates = ref<ExecutionOrder[]>([])
+const incidentPositionCandidates = ref<LiveManagedPosition[]>([])
+const incidentTradeCandidates = ref<LiveTradeRecord[]>([])
+const selectedIncidentOrderRefs = ref<string[]>([])
+const selectedIncidentPositionIds = ref<string[]>([])
+const selectedIncidentTradeIds = ref<string[]>([])
+
+function parseLifecycleTime(value?: string | null): number | null {
+  if (!value) return null
+  const normalized = /^\d{8} \d{2}:\d{2}:\d{2}$/.test(value)
+    ? `${value.slice(0, 4)}-${value.slice(4, 6)}-${value.slice(6, 8)}T${value.slice(9)}`
+    : value.replace(' ', 'T')
+  const millis = Date.parse(normalized)
+  return Number.isFinite(millis) ? Math.floor(millis / 1000) : null
+}
+
+function incidentWindow(): { start: number; end: number } | null {
+  const start = Math.floor(Date.parse(incidentStartedAt.value) / 1000)
+  const end = Math.floor(Date.parse(incidentEndedAt.value) / 1000)
+  if (!Number.isFinite(start) || !Number.isFinite(end) || start > end) return null
+  return { start, end }
+}
+
+async function loadIncidentOrderCandidates() {
+  if (!trader.instancesSupported) return []
+  const rows: ExecutionOrder[] = []
+  for (let page = 1; page <= 100; page++) {
+    const result = await api.traderInstanceRequest<{ items: ExecutionOrder[]; total: number }>(
+      'orders', trader.selectedInstanceId, { page, page_size: 100 },
+    )
+    rows.push(...result.items)
+    if (rows.length >= result.total || result.items.length === 0) break
+  }
+  return rows
+}
+
+async function previewIncidentTargets() {
+  const window = incidentWindow()
+  if (!window) {
+    notify.error('请填写有效的事故开始和结束时间')
+    return
+  }
+  incidentSubmitting.value = true
+  try {
+    incidentOrderCandidates.value = await loadIncidentOrderCandidates()
+    selectedIncidentOrderRefs.value = incidentOrderCandidates.value
+      .filter(order => order.action_at >= window.start && order.action_at <= window.end && !order.execution_assessment?.incident_id)
+      .map(order => order.request.order_ref)
+    incidentPositionCandidates.value = trader.managedPositions
+      .filter(position => !position.is_closed && position.volume > 0 &&
+        (parseLifecycleTime(position.open_ts) ?? Number.MAX_SAFE_INTEGER) <= window.end &&
+        !position.execution_assessment?.incident_id)
+    selectedIncidentPositionIds.value = incidentPositionCandidates.value.map(position => position.id)
+    incidentTradeCandidates.value = trader.history
+      .filter(trade => (parseLifecycleTime(trade.open_ts) ?? Number.MAX_SAFE_INTEGER) <= window.end &&
+        (parseLifecycleTime(trade.exit_ts) ?? Number.MIN_SAFE_INTEGER) >= window.start &&
+        !trade.execution_assessment?.incident_id)
+    selectedIncidentTradeIds.value = incidentTradeCandidates.value.map(trade => trade.id)
+  } finally {
+    incidentSubmitting.value = false
+  }
+}
+
+function toggleTarget(list: string[], value: string, checked: boolean) {
+  const index = list.indexOf(value)
+  if (checked && index < 0) list.push(value)
+  if (!checked && index >= 0) list.splice(index, 1)
+}
+
+async function submitExecutionIncident() {
+  const window = incidentWindow()
+  if (!window || !incidentTitle.value.trim()) {
+    notify.error('请填写事故标题和有效时间范围')
+    return
+  }
+  incidentSubmitting.value = true
+  try {
+    await trader.createExecutionIncident({
+      title: incidentTitle.value.trim(), started_at: window.start, ended_at: window.end,
+      note: incidentNote.value.trim() || undefined,
+      order_refs: [...selectedIncidentOrderRefs.value],
+      position_ids: [...selectedIncidentPositionIds.value],
+      trade_ids: [...selectedIncidentTradeIds.value],
+    })
+    showIncidentModal.value = false
+  } finally {
+    incidentSubmitting.value = false
+  }
+}
+
+const showAssessmentModal = ref(false)
+const assessmentTarget = ref<{ kind: 'order' | 'position'; id: string; label: string } | null>(null)
+const targetExecutionClass = ref<ExecutionClass>('normal')
+const targetEvaluationStatus = ref<EvaluationStatus>('included')
+const targetIncidentId = ref<string | null>(null)
+const targetAssessmentNote = ref('')
+const assessmentSubmitting = ref(false)
+
+function openAssessmentModal(
+  kind: 'order' | 'position',
+  item: { execution_assessment?: import('../types').ExecutionAssessment | null; is_manual?: boolean | null },
+  id: string,
+  label: string,
+) {
+  assessmentTarget.value = { kind, id, label }
+  targetExecutionClass.value = item.execution_assessment?.execution_class ||
+    (item.is_manual ? 'manual_intervention' : 'normal')
+  targetEvaluationStatus.value = item.execution_assessment?.evaluation_status ||
+    (targetExecutionClass.value === 'normal' ? 'included' : 'excluded')
+  targetIncidentId.value = item.execution_assessment?.incident_id || null
+  targetAssessmentNote.value = item.execution_assessment?.note || ''
+  showAssessmentModal.value = true
+}
+
+async function submitTargetAssessment() {
+  if (!assessmentTarget.value) return
+  if (targetExecutionClass.value === 'infrastructure_incident' && !targetIncidentId.value) {
+    notify.error('基础设施事故必须选择事故记录')
+    return
+  }
+  assessmentSubmitting.value = true
+  try {
+    await trader.updateExecutionAssessment(
+      assessmentTarget.value.kind, assessmentTarget.value.id,
+      targetExecutionClass.value, targetEvaluationStatus.value,
+      targetExecutionClass.value === 'infrastructure_incident' ? targetIncidentId.value || undefined : undefined,
+      targetAssessmentNote.value,
+    )
+    showAssessmentModal.value = false
+  } finally {
+    assessmentSubmitting.value = false
   }
 }
 
@@ -1311,6 +1513,44 @@ function getSlippageInfo(fillPrice: number, plannedPrice?: number | null, direct
           <span class="kpi-sub">获利金额/亏损金额</span>
         </div>
       </div>
+      <div class="live-kpi-bar strategy-kpi-bar">
+        <div class="kpi-box">
+          <span class="kpi-name">策略有效样本</span>
+          <span class="kpi-num font-num">{{ trader.strategyStatistics?.total_trades || 0 }} <span class="unit">笔</span></span>
+          <span class="kpi-sub">排除 {{ trader.executionQualitySummary?.excluded_count || 0 }} 笔 · 待复核 {{ trader.executionQualitySummary?.unreviewed_count || 0 }} 笔</span>
+        </div>
+        <div class="kpi-divider" />
+        <div class="kpi-box">
+          <span class="kpi-name">策略有效胜率</span>
+          <span class="kpi-num font-num" :class="(trader.strategyStatistics?.win_rate_pct || 0) >= 50 ? 'is-up' : 'is-down'">
+            {{ (trader.strategyStatistics?.win_rate_pct || 0).toFixed(1) }}%
+          </span>
+          <span class="kpi-sub">{{ trader.strategyStatistics?.win_trades || 0 }}胜 / {{ trader.strategyStatistics?.loss_trades || 0 }}负</span>
+        </div>
+        <div class="kpi-divider" />
+        <div class="kpi-box">
+          <span class="kpi-name">策略样本盈亏</span>
+          <span class="kpi-num font-num" :class="(trader.strategyStatistics?.total_pnl || 0) >= 0 ? 'is-up' : 'is-down'">
+            {{ formatPnlAmount(trader.strategyStatistics?.total_pnl || 0, { decimals: 2 }) }}
+          </span>
+          <span class="kpi-sub" v-if="!isPaper">已对账净盈亏 {{ netMoney(strategyFees.net_pnl_cents) }} · {{ strategyFees.confirmed_count }}/{{ strategyFees.total_count }} 笔</span>
+          <span class="kpi-sub">事故实际影响 {{ formatPnlAmount(trader.executionQualitySummary?.incident_pnl || 0, { decimals: 2 }) }}</span>
+        </div>
+        <div class="kpi-divider" />
+        <div class="kpi-box">
+          <span class="kpi-name">策略累计 R</span>
+          <span class="kpi-num font-num" :class="(trader.strategyStatistics?.total_r || 0) >= 0 ? 'is-up' : 'is-down'">
+            {{ formatRMultiple(trader.strategyStatistics?.total_r || 0) }}
+          </span>
+          <span class="kpi-sub">单笔期望 {{ (trader.strategyStatistics?.avg_r || 0).toFixed(2) }}R</span>
+        </div>
+        <div class="kpi-divider" />
+        <div class="kpi-box">
+          <span class="kpi-name">策略盈亏因子</span>
+          <span class="kpi-num font-num">{{ (trader.strategyStatistics?.profit_factor || 0).toFixed(2) }}</span>
+          <span class="kpi-sub">仅统计纳入评估样本</span>
+        </div>
+      </div>
     </header>
 
     <!-- 4. 核心工作区分组标签页 -->
@@ -1393,6 +1633,11 @@ function getSlippageInfo(fillPrice: number, plannedPrice?: number | null, direct
         />
         <n-select v-model:value="historyVersion" :options="revisionOptions" clearable size="small"
           placeholder="全部策略版本" aria-label="按策略版本筛选平仓" style="width: 215px" />
+        <n-select v-model:value="trader.filterEvaluation" :options="evaluationFilterOptions" size="small"
+          placeholder="全部评估状态" style="width: 160px" />
+        <n-select v-model:value="trader.filterIncident" :options="incidentFilterOptions" size="small"
+          placeholder="全部事故" style="width: 190px" />
+        <n-button size="small" type="warning" secondary @click="showIncidentModal = true">登记执行事故</n-button>
       </div>
     </div>
 
@@ -1469,6 +1714,14 @@ function getSlippageInfo(fillPrice: number, plannedPrice?: number | null, direct
                 <span v-if="trader.resolveScore(pos.managed)" class="score-badge">
                   评分 {{ trader.resolveScore(pos.managed)?.toFixed(2) }}
                 </span>
+                <n-tag v-if="pos.managed?.execution_assessment" size="small"
+                  :type="assessmentBadge(pos.managed).type">
+                  {{ assessmentBadge(pos.managed).text }}
+                </n-tag>
+                <n-button v-if="pos.managed" size="tiny" text type="primary"
+                  @click="openAssessmentModal('position', pos.managed, pos.managed.id, pos.instrument_id)">
+                  修改归因
+                </n-button>
               </div>
 
               <div class="head-right">
@@ -1861,6 +2114,13 @@ function getSlippageInfo(fillPrice: number, plannedPrice?: number | null, direct
                 <n-tag size="small">
                   {{ orderLabel(order.phase) }}
                 </n-tag>
+                <n-tag v-if="order.execution_assessment" size="small" :type="assessmentBadge(order).type">
+                  {{ assessmentBadge(order).text }}
+                </n-tag>
+                <n-button size="tiny" text type="primary"
+                  @click="openAssessmentModal('order', order, order.request.order_ref, order.request.instrument_id)">
+                  修改归因
+                </n-button>
               </div>
               <div class="cond-body">
                 <div>委托 {{ order.request.volume }} 手 @ {{ fmtPrice(order.request.price) }} · 柜台成交 {{ order.filled }} 手</div>
@@ -1919,6 +2179,9 @@ function getSlippageInfo(fillPrice: number, plannedPrice?: number | null, direct
                   :type="exitReasonBadge(rec.exit_reason).type"
                 >
                   {{ exitReasonBadge(rec.exit_reason).text }}
+                </n-tag>
+                <n-tag size="small" :type="assessmentBadge(rec).type">
+                  {{ assessmentBadge(rec).text }} · {{ rec.execution_assessment?.evaluation_status === 'excluded' ? '不计评估' : '计入评估' }}
                 </n-tag>
                 <!-- 关联预警信号标签 (点击直达主窗口K线复盘打点) -->
                 <n-tag
@@ -2260,6 +2523,35 @@ function getSlippageInfo(fillPrice: number, plannedPrice?: number | null, direct
         </div>
 
         <div class="form-row">
+          <label class="form-lbl">执行归因：</label>
+          <div class="form-field">
+            <n-select v-model:value="editExecutionClass" :options="executionClassOptions" size="small" />
+          </div>
+        </div>
+
+        <div class="form-row">
+          <label class="form-lbl">策略评估：</label>
+          <div class="form-field">
+            <n-select v-model:value="editEvaluationStatus" :options="evaluationOptions" size="small" />
+          </div>
+        </div>
+
+        <div v-if="editExecutionClass === 'infrastructure_incident'" class="form-row">
+          <label class="form-lbl">关联事故：</label>
+          <div class="form-field">
+            <n-select v-model:value="editIncidentId" :options="incidentFilterOptions.filter(option => option.value)"
+              size="small" placeholder="请选择事故记录" />
+          </div>
+        </div>
+
+        <div class="form-row">
+          <label class="form-lbl">归因说明：</label>
+          <div class="form-field">
+            <n-input v-model:value="editAssessmentNote" placeholder="说明为何纳入或排除策略评估" />
+          </div>
+        </div>
+
+        <div class="form-row">
           <label class="form-lbl">复盘说明：</label>
           <div class="form-field">
             <n-input
@@ -2280,6 +2572,97 @@ function getSlippageInfo(fillPrice: number, plannedPrice?: number | null, direct
           >
             保存说明
           </n-button>
+        </div>
+      </div>
+    </n-modal>
+
+    <n-modal v-model:show="showIncidentModal" preset="card" title="登记执行事故"
+      style="width: 760px; max-width: 94vw;" :bordered="false" size="medium">
+      <div class="manual-close-form">
+        <div class="form-row">
+          <label class="form-lbl">事故标题：</label>
+          <div class="form-field"><n-input v-model:value="incidentTitle" placeholder="例如：SimNow 夜盘服务异常" /></div>
+        </div>
+        <div class="form-row">
+          <label class="form-lbl">开始时间：</label>
+          <div class="form-field"><input v-model="incidentStartedAt" class="native-datetime" type="datetime-local" /></div>
+        </div>
+        <div class="form-row">
+          <label class="form-lbl">结束时间：</label>
+          <div class="form-field"><input v-model="incidentEndedAt" class="native-datetime" type="datetime-local" /></div>
+        </div>
+        <div class="form-row">
+          <label class="form-lbl">事故说明：</label>
+          <div class="form-field"><n-input v-model:value="incidentNote" type="textarea" :rows="2"
+            placeholder="记录柜台、网络或服务器异常现象" /></div>
+        </div>
+        <div class="modal-actions incident-preview-actions">
+          <n-button :loading="incidentSubmitting" @click="previewIncidentTargets">按时间预选受影响记录</n-button>
+          <span class="text-muted">最终只修改下面明确勾选的记录。</span>
+        </div>
+        <div class="incident-targets">
+          <section>
+            <strong>在手持仓（{{ selectedIncidentPositionIds.length }}）</strong>
+            <label v-for="position in incidentPositionCandidates" :key="position.id" class="incident-target-row">
+              <input type="checkbox" :checked="selectedIncidentPositionIds.includes(position.id)"
+                @change="toggleTarget(selectedIncidentPositionIds, position.id, ($event.target as HTMLInputElement).checked)" />
+              {{ position.instrument_id }} · {{ position.volume }}手 · {{ formatTradeDateTime(position.open_ts) }}
+            </label>
+          </section>
+          <section>
+            <strong>平仓成交（{{ selectedIncidentTradeIds.length }}）</strong>
+            <label v-for="trade in incidentTradeCandidates" :key="trade.id" class="incident-target-row">
+              <input type="checkbox" :checked="selectedIncidentTradeIds.includes(trade.id)"
+                @change="toggleTarget(selectedIncidentTradeIds, trade.id, ($event.target as HTMLInputElement).checked)" />
+              {{ trade.instrument_id }} · {{ trade.volume }}手 · {{ formatTradeDateTime(trade.exit_ts) }} · {{ formatPnlAmount(getTradeRecordPnl(trade), { decimals: 2 }) }}
+            </label>
+          </section>
+          <section>
+            <strong>执行委托（{{ selectedIncidentOrderRefs.length }}）</strong>
+            <label v-for="order in incidentOrderCandidates.filter(row =>
+              row.action_at >= (incidentWindow()?.start || Number.MAX_SAFE_INTEGER) &&
+              row.action_at <= (incidentWindow()?.end || Number.MIN_SAFE_INTEGER) && !row.execution_assessment?.incident_id)"
+              :key="order.request.order_ref" class="incident-target-row">
+              <input type="checkbox" :checked="selectedIncidentOrderRefs.includes(order.request.order_ref)"
+                @change="toggleTarget(selectedIncidentOrderRefs, order.request.order_ref, ($event.target as HTMLInputElement).checked)" />
+              {{ order.request.instrument_id }} · {{ order.request.order_ref }} · {{ formatOrderActionTime(order.action_at) }}
+            </label>
+          </section>
+        </div>
+        <div class="modal-actions">
+          <n-button @click="showIncidentModal = false">取消</n-button>
+          <n-button type="warning" :loading="incidentSubmitting" @click="submitExecutionIncident">确认归档并排除评估</n-button>
+        </div>
+      </div>
+    </n-modal>
+
+    <n-modal v-model:show="showAssessmentModal" preset="card" title="修改执行归因"
+      style="width: 500px; max-width: 92vw;" :bordered="false" size="medium">
+      <div v-if="assessmentTarget" class="manual-close-form">
+        <div class="modal-info-bar">
+          <span class="info-name">{{ assessmentTarget.label }}</span>
+          <span class="info-code">{{ assessmentTarget.kind }} · {{ assessmentTarget.id }}</span>
+        </div>
+        <div class="form-row">
+          <label class="form-lbl">执行归因：</label>
+          <div class="form-field"><n-select v-model:value="targetExecutionClass" :options="executionClassOptions" /></div>
+        </div>
+        <div class="form-row">
+          <label class="form-lbl">策略评估：</label>
+          <div class="form-field"><n-select v-model:value="targetEvaluationStatus" :options="evaluationOptions" /></div>
+        </div>
+        <div v-if="targetExecutionClass === 'infrastructure_incident'" class="form-row">
+          <label class="form-lbl">关联事故：</label>
+          <div class="form-field"><n-select v-model:value="targetIncidentId"
+            :options="incidentFilterOptions.filter(option => option.value)" placeholder="请选择事故记录" /></div>
+        </div>
+        <div class="form-row">
+          <label class="form-lbl">归因说明：</label>
+          <div class="form-field"><n-input v-model:value="targetAssessmentNote" type="textarea" :rows="2" /></div>
+        </div>
+        <div class="modal-actions">
+          <n-button @click="showAssessmentModal = false">取消</n-button>
+          <n-button type="primary" :loading="assessmentSubmitting" @click="submitTargetAssessment">保存归因</n-button>
         </div>
       </div>
     </n-modal>
@@ -3001,6 +3384,12 @@ function getSlippageInfo(fillPrice: number, plannedPrice?: number | null, direct
   border-radius: 8px;
   padding: 8px 16px;
   box-shadow: 0 1px 3px rgba(0, 0, 0, 0.04);
+}
+
+.strategy-kpi-bar {
+  margin-top: 8px;
+  background: #f8fafc;
+  border-color: #cbd5e1;
 }
 
 .kpi-box {
@@ -4261,5 +4650,45 @@ function getSlippageInfo(fillPrice: number, plannedPrice?: number | null, direct
   justify-content: flex-end;
   gap: 12px;
   margin-top: 10px;
+}
+
+.native-datetime {
+  width: 100%;
+  box-sizing: border-box;
+  border: 1px solid #d1d5db;
+  border-radius: 6px;
+  padding: 7px 10px;
+  color: #334155;
+  background: #fff;
+}
+
+.incident-preview-actions {
+  justify-content: flex-start;
+  align-items: center;
+}
+
+.incident-targets {
+  display: grid;
+  gap: 10px;
+  max-height: 300px;
+  overflow: auto;
+  margin-top: 12px;
+  padding: 10px;
+  border: 1px solid #e2e8f0;
+  border-radius: 8px;
+  background: #f8fafc;
+}
+
+.incident-targets section {
+  display: grid;
+  gap: 5px;
+}
+
+.incident-target-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12px;
+  color: #475569;
 }
 </style>

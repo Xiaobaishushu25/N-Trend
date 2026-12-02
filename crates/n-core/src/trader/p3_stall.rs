@@ -107,7 +107,7 @@ impl P3StallBook {
         if self.0.contains_key(&position.id)
             || frozen.definition.strategy_id != p3::ID
             || frozen.definition.exit_policy != p3::EXIT
-            || position.is_manual
+            || !position.is_strategy_evaluation_included()
             || position.lot1_closed
             || exchange.is_empty()
             || !risk.is_finite()
@@ -375,8 +375,7 @@ impl Observation {
             && h.exit_price > 0.
             && (h.fill_price - self.entry).abs() <= EPSILON
             && h.instrument_id.eq_ignore_ascii_case(&self.instrument)
-            && !h.id.starts_with("sync_broker:")
-            && !h.id.starts_with("manual_close:"))
+            && h.is_strategy_evaluation_included())
         .then(|| self.net_r(h.exit_price))
     }
 

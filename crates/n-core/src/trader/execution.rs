@@ -79,6 +79,124 @@ impl PositionTier {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
+pub enum ExecutionClass {
+    Normal,
+    ManualIntervention,
+    InfrastructureIncident,
+    BrokerReconciliation,
+    Unreviewed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EvaluationStatus {
+    Included,
+    Excluded,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AssessmentActor {
+    System,
+    Operator,
+    LegacyMigration,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ExecutionAssessment {
+    pub execution_class: ExecutionClass,
+    pub evaluation_status: EvaluationStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub incident_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    pub classified_at: i64,
+    pub classified_by: AssessmentActor,
+}
+
+impl ExecutionAssessment {
+    fn new(
+        execution_class: ExecutionClass,
+        evaluation_status: EvaluationStatus,
+        classified_at: i64,
+        classified_by: AssessmentActor,
+    ) -> Self {
+        Self {
+            execution_class,
+            evaluation_status,
+            incident_id: None,
+            note: None,
+            classified_at,
+            classified_by,
+        }
+    }
+
+    fn normal(classified_at: i64, classified_by: AssessmentActor) -> Self {
+        Self::new(
+            ExecutionClass::Normal,
+            EvaluationStatus::Included,
+            classified_at,
+            classified_by,
+        )
+    }
+
+    fn excluded(
+        execution_class: ExecutionClass,
+        classified_at: i64,
+        classified_by: AssessmentActor,
+    ) -> Self {
+        Self::new(
+            execution_class,
+            EvaluationStatus::Excluded,
+            classified_at,
+            classified_by,
+        )
+    }
+
+    pub fn is_included(&self) -> bool {
+        self.evaluation_status == EvaluationStatus::Included
+    }
+
+    fn same_decision(&self, other: &Self) -> bool {
+        self.execution_class == other.execution_class
+            && self.evaluation_status == other.evaluation_status
+            && self.incident_id == other.incident_id
+            && self.note == other.note
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ExecutionIncident {
+    pub id: String,
+    pub title: String,
+    pub started_at: i64,
+    pub ended_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    pub created_at: i64,
+    pub created_by: AssessmentActor,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AssessmentTargetKind {
+    Order,
+    Position,
+    Trade,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ExecutionAssessmentAudit {
+    pub target_kind: AssessmentTargetKind,
+    pub target_id: String,
+    pub before: Option<ExecutionAssessment>,
+    pub after: ExecutionAssessment,
+    pub changed_at: i64,
+    pub changed_by: AssessmentActor,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ConditionState {
     Pending,
     WaitingConfirm,
@@ -209,6 +327,35 @@ pub struct ManagedPosition {
     pub user_note: Option<String>,
     #[serde(default)]
     pub is_manual: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_assessment: Option<ExecutionAssessment>,
+}
+
+impl ManagedPosition {
+    pub fn is_strategy_evaluation_included(&self) -> bool {
+        self.execution_assessment
+            .as_ref()
+            .map(ExecutionAssessment::is_included)
+            .unwrap_or(!self.is_manual)
+    }
+
+    fn assessment_for_close(
+        &self,
+        fallback: ExecutionClass,
+        classified_at: i64,
+    ) -> ExecutionAssessment {
+        if let Some(existing) = self.execution_assessment.as_ref().filter(|assessment| {
+            assessment.execution_class == ExecutionClass::InfrastructureIncident
+        }) {
+            return existing.clone();
+        }
+        match fallback {
+            ExecutionClass::Normal => self.execution_assessment.clone().unwrap_or_else(|| {
+                ExecutionAssessment::normal(classified_at, AssessmentActor::System)
+            }),
+            class => ExecutionAssessment::excluded(class, classified_at, AssessmentActor::System),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -255,6 +402,41 @@ pub struct TradeRecord {
     pub user_note: Option<String>,
     #[serde(default)]
     pub is_manual: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_assessment: Option<ExecutionAssessment>,
+}
+
+impl TradeRecord {
+    pub fn effective_execution_class(&self) -> ExecutionClass {
+        self.execution_assessment
+            .as_ref()
+            .map(|assessment| assessment.execution_class)
+            .unwrap_or_else(|| {
+                if self.id.is_empty() || self.exit_reason.is_empty() {
+                    ExecutionClass::Unreviewed
+                } else if self.id.starts_with("sync_broker:")
+                    || self.exit_reason == "reconciled_broker"
+                {
+                    ExecutionClass::BrokerReconciliation
+                } else if self.is_manual
+                    || self.id.starts_with("manual_close:")
+                    || self.id.starts_with("manual_flatten:")
+                    || self.exit_reason == "external_manual"
+                    || self.exit_reason.starts_with("manual")
+                {
+                    ExecutionClass::ManualIntervention
+                } else {
+                    ExecutionClass::Normal
+                }
+            })
+    }
+
+    pub fn is_strategy_evaluation_included(&self) -> bool {
+        self.execution_assessment
+            .as_ref()
+            .map(ExecutionAssessment::is_included)
+            .unwrap_or_else(|| self.effective_execution_class() == ExecutionClass::Normal)
+    }
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, Default)]
@@ -271,6 +453,16 @@ pub struct TradeStatistics {
     pub exit_reason_breakdown: HashMap<String, usize>,
     #[serde(default)]
     pub total_pnl: f64,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, Default)]
+pub struct ExecutionQualitySummary {
+    pub included_count: usize,
+    pub excluded_count: usize,
+    pub unreviewed_count: usize,
+    pub excluded_pnl: f64,
+    pub incident_pnl: f64,
+    pub by_class: HashMap<String, usize>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -378,6 +570,8 @@ pub struct ExecutionOrder {
     pub funds_at_submit: Option<EntryFunds>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub entry_rules: Option<Box<EntryRuleSnapshot>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_assessment: Option<ExecutionAssessment>,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -609,6 +803,8 @@ struct ExecutionState {
     conditions: SharedState<HashMap<String, ConditionOrder>>,
     positions: SharedState<HashMap<String, ManagedPosition>>,
     history: SharedState<Vec<TradeRecord>>,
+    execution_incidents: SharedState<Vec<ExecutionIncident>>,
+    execution_assessment_audit: SharedState<Vec<ExecutionAssessmentAudit>>,
     orders: execution_store::Orders,
     closes: HashMap<String, CloseTask>,
     seen_trades: SharedState<HashSet<String>>,
@@ -790,6 +986,80 @@ impl ExecutionState {
                 });
                 changed = true;
             }
+        }
+        changed
+    }
+
+    fn migrate_execution_assessments(&mut self) -> bool {
+        let now = chrono::Utc::now().timestamp();
+        let actor = AssessmentActor::LegacyMigration;
+        let mut changed = false;
+
+        let order_refs: Vec<_> = self.orders.keys().cloned().collect();
+        for reference in order_refs {
+            let Some(order) = self.orders.get(&reference) else {
+                continue;
+            };
+            if order.execution_assessment.is_some() {
+                continue;
+            }
+            let assessment = if order
+                .reason
+                .as_deref()
+                .is_some_and(|reason| reason.starts_with("manual"))
+            {
+                ExecutionAssessment::excluded(ExecutionClass::ManualIntervention, now, actor)
+            } else {
+                ExecutionAssessment::normal(now, actor)
+            };
+            self.orders
+                .get_mut(&reference)
+                .unwrap()
+                .execution_assessment = Some(assessment);
+            changed = true;
+        }
+
+        for position in self.positions.values_mut() {
+            if position.execution_assessment.is_none() {
+                position.execution_assessment = Some(if position.is_manual {
+                    ExecutionAssessment::excluded(
+                        ExecutionClass::ManualIntervention,
+                        now,
+                        actor,
+                    )
+                } else {
+                    ExecutionAssessment::normal(now, actor)
+                });
+                changed = true;
+            }
+        }
+
+        for trade in self.history.iter_mut() {
+            if trade.execution_assessment.is_some() {
+                continue;
+            }
+            let assessment = if trade.id.is_empty() || trade.exit_reason.is_empty() {
+                ExecutionAssessment::excluded(ExecutionClass::Unreviewed, now, actor)
+            } else if trade.id.starts_with("sync_broker:")
+                || trade.exit_reason == "reconciled_broker"
+            {
+                ExecutionAssessment::excluded(
+                    ExecutionClass::BrokerReconciliation,
+                    now,
+                    actor,
+                )
+            } else if trade.is_manual
+                || trade.id.starts_with("manual_close:")
+                || trade.id.starts_with("manual_flatten:")
+                || trade.exit_reason == "external_manual"
+                || trade.exit_reason.starts_with("manual")
+            {
+                ExecutionAssessment::excluded(ExecutionClass::ManualIntervention, now, actor)
+            } else {
+                ExecutionAssessment::normal(now, actor)
+            };
+            trade.execution_assessment = Some(assessment);
+            changed = true;
         }
         changed
     }
@@ -1624,7 +1894,22 @@ impl ExecutionEngine {
         Self::trade_statistics(&s.history)
     }
 
+    pub async fn get_strategy_trade_statistics(&self) -> TradeStatistics {
+        let s = self.state.lock().await;
+        Self::trade_statistics_iter(
+            s.history
+                .iter()
+                .filter(|trade| trade.is_strategy_evaluation_included()),
+        )
+    }
+
     fn trade_statistics(history: &[TradeRecord]) -> TradeStatistics {
+        Self::trade_statistics_iter(history)
+    }
+
+    fn trade_statistics_iter<'a>(
+        history: impl IntoIterator<Item = &'a TradeRecord>,
+    ) -> TradeStatistics {
         let mut stats = TradeStatistics::default();
         let (mut wins, mut losses) = (0.0, 0.0);
         for t in history {
@@ -1655,6 +1940,34 @@ impl ExecutionEngine {
         }
         stats.profit_factor = if losses > 0.0 { wins / losses } else { wins };
         stats
+    }
+
+    fn execution_quality_summary(history: &[TradeRecord]) -> ExecutionQualitySummary {
+        let mut summary = ExecutionQualitySummary::default();
+        for trade in history {
+            let class = trade.effective_execution_class();
+            let key = match class {
+                ExecutionClass::Normal => "normal",
+                ExecutionClass::ManualIntervention => "manual_intervention",
+                ExecutionClass::InfrastructureIncident => "infrastructure_incident",
+                ExecutionClass::BrokerReconciliation => "broker_reconciliation",
+                ExecutionClass::Unreviewed => "unreviewed",
+            };
+            *summary.by_class.entry(key.into()).or_default() += 1;
+            if trade.is_strategy_evaluation_included() {
+                summary.included_count += 1;
+            } else {
+                summary.excluded_count += 1;
+                summary.excluded_pnl += trade.realized_pnl_amount;
+            }
+            if class == ExecutionClass::InfrastructureIncident {
+                summary.incident_pnl += trade.realized_pnl_amount;
+            }
+            if class == ExecutionClass::Unreviewed {
+                summary.unreviewed_count += 1;
+            }
+        }
+        summary
     }
 
     pub async fn register_condition(
@@ -2171,6 +2484,10 @@ impl ExecutionEngine {
                             order_insert_ts: pos.order_insert_ts.clone(),
                             user_note: Some("手机/外部平仓".into()),
                             is_manual: true,
+                            execution_assessment: Some(pos.assessment_for_close(
+                                ExecutionClass::ManualIntervention,
+                                self.now_utc().timestamp(),
+                            )),
                         };
                         if pos.is_closed {
                             if let Some(c) = s.conditions.get_mut(&pos_id) {
@@ -2321,6 +2638,14 @@ impl ExecutionEngine {
                         order_insert_ts: order_insert_ts.clone(),
                         user_note: None,
                         is_manual: false,
+                        execution_assessment: Some(
+                            order.execution_assessment.clone().unwrap_or_else(|| {
+                                ExecutionAssessment::normal(
+                                    self.now_utc().timestamp(),
+                                    AssessmentActor::System,
+                                )
+                            }),
+                        ),
                     });
                 if pos.order_insert_ts.is_none() {
                     pos.order_insert_ts = order_insert_ts;
@@ -2508,6 +2833,34 @@ impl ExecutionEngine {
                         .as_deref()
                         .is_some_and(|r| r.starts_with("manual"))
                         || s.closes.get(&cond.id).is_some_and(|t| t.note.is_some()),
+                    execution_assessment: Some(
+                        order
+                            .execution_assessment
+                            .as_ref()
+                            .filter(|assessment| {
+                                assessment.execution_class != ExecutionClass::Normal
+                                    || !assessment.is_included()
+                            })
+                            .cloned()
+                            .unwrap_or_else(|| {
+                                pos.assessment_for_close(
+                                    if order
+                                        .reason
+                                        .as_deref()
+                                        .is_some_and(|reason| reason.starts_with("manual"))
+                                        || s
+                                            .closes
+                                            .get(&cond.id)
+                                            .is_some_and(|task| task.note.is_some())
+                                    {
+                                        ExecutionClass::ManualIntervention
+                                    } else {
+                                        ExecutionClass::Normal
+                                    },
+                                    self.now_utc().timestamp(),
+                                )
+                            }),
+                    ),
                 };
                 if r < 0.0 && fill_day == s.trading_day {
                     s.loss_r -= r * trade.volume as f64;
@@ -4231,6 +4584,18 @@ impl ExecutionEngine {
                 cancel_attempts: 0,
                 funds_at_submit,
                 entry_rules: entry_rules.map(Box::new),
+                execution_assessment: Some(if reason
+                    .as_deref()
+                    .is_some_and(|value| value.starts_with("manual"))
+                {
+                    ExecutionAssessment::excluded(
+                        ExecutionClass::ManualIntervention,
+                        now,
+                        AssessmentActor::System,
+                    )
+                } else {
+                    ExecutionAssessment::normal(now, AssessmentActor::System)
+                }),
             },
         );
         s.record_order_update(&r);

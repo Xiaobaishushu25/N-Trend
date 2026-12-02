@@ -91,6 +91,8 @@ pub struct ExecutionSnapshotCache {
         )>,
     >,
     statistics: Arc<Value>,
+    strategy_statistics: Arc<Value>,
+    execution_quality_summary: Arc<Value>,
     comparison_summary: Option<CachedField<ComparisonSummaryKey>>,
     calendar_health: Option<CachedField<CalendarHealthKey>>,
     strategy_revisions: Option<CachedField<RevisionSource>>,
@@ -225,6 +227,7 @@ impl ExecutionEngine {
             .filter(|projection| projection.belongs_to(s.account.as_deref()))
             .map(|projection| SharedArc(projection.rows.clone()));
         let history = FieldUpdate::capture(&cache.history, &(s.history.clone(), settlement_rows));
+        let execution_incidents = Arc::new(serde_json::to_value(&s.execution_incidents)?);
         let execution_error = s.execution_error().map(str::to_owned);
 
         let comparison_key = ComparisonSummaryKey {
@@ -292,6 +295,7 @@ impl ExecutionEngine {
         drop(s);
 
         fields.insert("execution_error", json!(execution_error));
+        fields.insert_shared("execution_incidents", execution_incidents);
         fields.insert_shared("strategy_comparison", comparison_summary);
         let calendar = match calendar_capture {
             CalendarCapture::Reuse(cached) => cached,
@@ -335,9 +339,15 @@ impl ExecutionEngine {
         let history = history.render(&mut cache.history, |(data, fees)| {
             let mut history = serde_json::to_value(data)?;
             let mut statistics = serde_json::to_value(Self::trade_statistics(data))?;
+            let mut strategy_statistics = serde_json::to_value(Self::trade_statistics_iter(
+                data.iter()
+                    .filter(|trade| trade.is_strategy_evaluation_included()),
+            ))?;
             if let Some(fees) = fees {
                 let mut confirmed = 0;
                 let (mut commission, mut net_pnl) = (0_i64, 0_i64);
+                let mut strategy_confirmed = 0;
+                let (mut strategy_commission, mut strategy_net_pnl) = (0_i64, 0_i64);
                 for (record, json) in data.iter().zip(history.as_array_mut().unwrap()) {
                     if let Some(fee) = fees.0.get(&record.id) {
                         json["fee_reconciliation"] = serde_json::to_value(fee)?;
@@ -345,6 +355,11 @@ impl ExecutionEngine {
                             confirmed += 1;
                             commission += fee.commission_cents.unwrap_or(0);
                             net_pnl += fee.net_pnl_cents.unwrap_or(0);
+                            if record.is_strategy_evaluation_included() {
+                                strategy_confirmed += 1;
+                                strategy_commission += fee.commission_cents.unwrap_or(0);
+                                strategy_net_pnl += fee.net_pnl_cents.unwrap_or(0);
+                            }
                         }
                     }
                 }
@@ -354,12 +369,26 @@ impl ExecutionEngine {
                     "commission_cents": (confirmed > 0).then_some(commission),
                     "net_pnl_cents": (confirmed > 0).then_some(net_pnl),
                 });
+                strategy_statistics["fee_reconciliation"] = json!({
+                    "confirmed_count": strategy_confirmed,
+                    "total_count": data.iter().filter(|trade| trade.is_strategy_evaluation_included()).count(),
+                    "commission_cents": (strategy_confirmed > 0).then_some(strategy_commission),
+                    "net_pnl_cents": (strategy_confirmed > 0).then_some(strategy_net_pnl),
+                });
             }
             cache.statistics = Arc::new(statistics);
+            cache.strategy_statistics = Arc::new(strategy_statistics);
+            cache.execution_quality_summary =
+                Arc::new(serde_json::to_value(Self::execution_quality_summary(data))?);
             Ok(history)
         })?;
         fields.insert_shared("history", history);
         fields.insert_shared("statistics", cache.statistics.clone());
+        fields.insert_shared("strategy_statistics", cache.strategy_statistics.clone());
+        fields.insert_shared(
+            "execution_quality_summary",
+            cache.execution_quality_summary.clone(),
+        );
         if let Some(revisions) = revisions {
             fields.insert_shared(
                 "strategy_revisions",

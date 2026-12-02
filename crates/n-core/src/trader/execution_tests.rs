@@ -64,6 +64,223 @@ async fn historical_orders_are_paged_newest_first_without_changing_archive() {
     assert_eq!(engine.state.lock().await.orders.len(), 4031);
 }
 
+fn assessed_trade(
+    id: &str,
+    condition_id: &str,
+    pnl: f64,
+    assessment: ExecutionAssessment,
+) -> TradeRecord {
+    TradeRecord {
+        origin: TradeOrigin::default(),
+        signal_evidence: None,
+        id: id.into(),
+        condition_order_id: condition_id.into(),
+        symbol: "RB0".into(),
+        instrument_id: "rb2701".into(),
+        direction: "up".into(),
+        tier: PositionTier::Small,
+        volume: 1,
+        fill_price: 100.0,
+        exit_price: 100.0 + pnl,
+        risk: 10.0,
+        initial_stop_price: 90.0,
+        target_price: 110.0,
+        open_ts: "2026-12-01 21:00:00".into(),
+        exit_ts: "2026-12-02 01:00:00".into(),
+        exit_reason: "target_s1".into(),
+        realized_pnl_pts: pnl,
+        realized_pnl_amount: pnl,
+        r_multiple: pnl / 10.0,
+        max_mfe_r: 1.0,
+        max_mae_r: -0.2,
+        bars_held: 5,
+        event_id: None,
+        planned_entry_price: Some(100.0),
+        score: Some(3.0),
+        warning_bar_ts: None,
+        trigger_ts: None,
+        order_insert_ts: None,
+        user_note: None,
+        is_manual: false,
+        execution_assessment: Some(assessment),
+    }
+}
+
+#[test]
+fn strategy_statistics_exclude_incidents_without_changing_account_truth() {
+    let normal = ExecutionAssessment::normal(1, AssessmentActor::System);
+    let mut incident = ExecutionAssessment::excluded(
+        ExecutionClass::InfrastructureIncident,
+        2,
+        AssessmentActor::Operator,
+    );
+    incident.incident_id = Some("incident-1".into());
+    let history = vec![
+        assessed_trade("normal", "position-1", 100.0, normal),
+        assessed_trade("incident", "position-2", -60.0, incident),
+    ];
+
+    let account = ExecutionEngine::trade_statistics(&history);
+    let strategy = ExecutionEngine::trade_statistics_iter(
+        history
+            .iter()
+            .filter(|trade| trade.is_strategy_evaluation_included()),
+    );
+    let quality = ExecutionEngine::execution_quality_summary(&history);
+
+    assert_eq!(account.total_trades, 2);
+    assert_eq!(account.total_pnl, 40.0);
+    assert_eq!(strategy.total_trades, 1);
+    assert_eq!(strategy.total_pnl, 100.0);
+    assert_eq!(quality.excluded_count, 1);
+    assert_eq!(quality.incident_pnl, -60.0);
+}
+
+#[tokio::test]
+async fn incident_batch_is_idempotent_and_marks_open_position_for_inheritance() {
+    let counter = Counter::new();
+    let engine = counter.engine(ExecutionMode::MonitorOnly, 1);
+    let position: ManagedPosition = serde_json::from_value(json!({
+        "id":"position-1","condition_order_id":"position-1","symbol":"RB0",
+        "instrument_id":"rb2701","direction":"up","tier":"small","fill_price":100.0,
+        "initial_stop_price":90.0,"target_price":110.0,"risk":10.0,"volume":1,
+        "open_ts":"2026-12-01 21:00:00","bars_held":1,"max_mfe_r":0.2,"max_mae_r":-0.1,
+        "trailing_grade":0,"current_stop_price":90.0,"lot1_closed":false,"exit_reason":null,
+        "exit_price":null,"is_closed":false,"realized_pnl_pts":null,"r_multiple":null
+    })).unwrap();
+    let order: ExecutionOrder = serde_json::from_value(json!({
+        "request":{"instrument_id":"rb2701","direction":"sell","offset":"close","volume":1,
+            "price":95.0,"order_ref":"order-1"},
+        "condition_id":"position-1","reason":"stop","phase":"Rejected","reported_filled":0,
+        "filled":0,"action_at":1796131800,"trading_day":"20261202","note":"SimNow unavailable"
+    })).unwrap();
+    let trade = assessed_trade(
+        "trade-1",
+        "position-1",
+        -30.0,
+        ExecutionAssessment::normal(1, AssessmentActor::System),
+    );
+    {
+        let mut state = engine.state.lock().await;
+        state.positions.insert("position-1".into(), position);
+        state.orders.insert("order-1".into(), order);
+        state.history.push(trade);
+    }
+
+    let create = || {
+        engine.create_execution_incident(
+            "SimNow 夜盘异常".into(),
+            1796130000,
+            1796151600,
+            Some("柜台无法连接".into()),
+            vec!["order-1".into()],
+            vec!["position-1".into()],
+            vec!["trade-1".into()],
+        )
+    };
+    let first = create().await.unwrap();
+    let second = create().await.unwrap();
+    assert_eq!(first.id, second.id);
+
+    let state = engine.state.lock().await;
+    assert_eq!(state.execution_incidents.len(), 1);
+    assert_eq!(state.execution_assessment_audit.len(), 3);
+    let position = &state.positions["position-1"];
+    let inherited = position.assessment_for_close(ExecutionClass::Normal, 3);
+    assert_eq!(inherited.execution_class, ExecutionClass::InfrastructureIncident);
+    assert_eq!(inherited.incident_id.as_deref(), Some(first.id.as_str()));
+    assert_eq!(
+        state.history[0]
+            .execution_assessment
+            .as_ref()
+            .unwrap()
+            .evaluation_status,
+        EvaluationStatus::Excluded
+    );
+}
+
+#[tokio::test]
+async fn operator_override_changes_only_strategy_eligibility() {
+    let counter = Counter::new();
+    let engine = counter.engine(ExecutionMode::MonitorOnly, 1);
+    let manual = ExecutionAssessment::excluded(
+        ExecutionClass::ManualIntervention,
+        1,
+        AssessmentActor::System,
+    );
+    {
+        let mut state = engine.state.lock().await;
+        state
+            .history
+            .push(assessed_trade("manual-1", "position-1", 25.0, manual));
+    }
+    let account_before = engine.get_trade_statistics().await;
+    assert_eq!(engine.get_strategy_trade_statistics().await.total_trades, 0);
+
+    assert!(engine
+        .update_execution_assessment(
+            AssessmentTargetKind::Trade,
+            "manual-1".into(),
+            ExecutionClass::ManualIntervention,
+            EvaluationStatus::Included,
+            None,
+            Some("复核后确认符合策略计划".into()),
+        )
+        .await
+        .unwrap());
+
+    let account_after = engine.get_trade_statistics().await;
+    let strategy_after = engine.get_strategy_trade_statistics().await;
+    assert_eq!(account_after.total_trades, account_before.total_trades);
+    assert_eq!(account_after.total_pnl, account_before.total_pnl);
+    assert_eq!(strategy_after.total_trades, 1);
+    assert_eq!(strategy_after.total_pnl, 25.0);
+}
+
+#[tokio::test]
+async fn legacy_assessment_is_inferred_persisted_and_survives_restart() {
+    let counter = Counter::new();
+    let engine = counter.engine(ExecutionMode::MonitorOnly, 1);
+    let mut legacy = assessed_trade(
+        "manual_close:legacy:1",
+        "position-1",
+        -10.0,
+        ExecutionAssessment::normal(1, AssessmentActor::System),
+    );
+    legacy.execution_assessment = None;
+    legacy.exit_reason = "external_manual".into();
+    legacy.is_manual = true;
+    {
+        let mut state = engine.state.lock().await;
+        state.history.push(legacy);
+        engine.save(&mut state).unwrap();
+    }
+    drop(engine);
+
+    let engine = counter.engine(ExecutionMode::MonitorOnly, 1);
+    let assessment = engine.state.lock().await.history[0]
+        .execution_assessment
+        .clone()
+        .unwrap();
+    assert_eq!(assessment.execution_class, ExecutionClass::ManualIntervention);
+    assert_eq!(assessment.evaluation_status, EvaluationStatus::Excluded);
+    assert_eq!(assessment.classified_by, AssessmentActor::LegacyMigration);
+    assert!(counter
+        .directory
+        .join("trader_execution.pre-assessment.sqlite3")
+        .exists());
+    drop(engine);
+
+    let engine = counter.engine(ExecutionMode::MonitorOnly, 1);
+    assert_eq!(
+        engine.state.lock().await.history[0]
+            .execution_assessment
+            .as_ref()
+            .unwrap(),
+        &assessment
+    );
+}
+
 #[tokio::test]
 async fn cancelled_order_in_archive_accepts_a_late_fill_after_restart() {
     let counter = Counter::new();
@@ -923,6 +1140,7 @@ async fn cancel_pending_keeps_unknown_exposure_without_starving_other_conditions
                 cancel_attempts: 3,
                 funds_at_submit: None,
                 entry_rules: None,
+                execution_assessment: None,
             },
         );
     }
@@ -2329,6 +2547,7 @@ fn incremental_indices_match_full_table_scan_across_lifecycle() {
             cancel_attempts: 0,
             funds_at_submit: None,
             entry_rules: None,
+            execution_assessment: None,
         },
     );
     state.record_order_update(&order_ref_1);
@@ -2393,6 +2612,7 @@ fn incremental_indices_match_full_table_scan_across_lifecycle() {
             trigger_ts: None,
             order_insert_ts: None,
             is_manual: false,
+            execution_assessment: None,
             user_note: None,
         },
     );
@@ -2427,6 +2647,7 @@ fn incremental_indices_match_full_table_scan_across_lifecycle() {
             cancel_attempts: 0,
             funds_at_submit: None,
             entry_rules: None,
+            execution_assessment: None,
         },
     );
     state.record_order_update(&exit_ref);
@@ -2475,6 +2696,7 @@ fn incremental_indices_match_full_table_scan_across_lifecycle() {
             cancel_attempts: 1,
             funds_at_submit: None,
             entry_rules: None,
+            execution_assessment: None,
         },
     );
     state.record_order_update(&order_ref_2);
@@ -2751,6 +2973,7 @@ async fn quote_context_filters_terminal_history_but_timer_preserves_all() {
 
                 order_insert_ts: Some("2026-11-05 10:05:00".into()),
                 is_manual: false,
+                execution_assessment: None,
                 user_note: None,
             },
         );
@@ -2876,6 +3099,7 @@ async fn quote_context_filters_terminal_history_but_timer_preserves_all() {
                 funds_at_submit: None,
 
                 entry_rules: None,
+                execution_assessment: None,
             },
         );
 
@@ -2940,6 +3164,7 @@ async fn quote_context_filters_terminal_history_but_timer_preserves_all() {
                     funds_at_submit: None,
 
                     entry_rules: None,
+                    execution_assessment: None,
                 },
             );
         }
@@ -3251,6 +3476,7 @@ async fn persistence_failure_protects_memory_and_blocks_new_orders_while_preserv
 
                 order_insert_ts: Some("2026-11-05 10:05:00".into()),
                 is_manual: false,
+                execution_assessment: None,
                 user_note: None,
             },
         );
@@ -3439,6 +3665,7 @@ fn test_night_session_and_external_trade_chronology() {
         order_insert_ts: None,
         user_note: None,
         is_manual: false,
+        execution_assessment: None,
     };
 
     // Trade from Friday night: trade_time 22:59:09, trading_day 20261116
@@ -3550,6 +3777,7 @@ async fn reconcile_produces_fill_and_close_events() {
                 cancel_attempts: 0,
                 funds_at_submit: None,
                 entry_rules: None,
+                execution_assessment: None,
             },
         );
     }
@@ -3618,6 +3846,7 @@ async fn reconcile_produces_fill_and_close_events() {
                 cancel_attempts: 0,
                 funds_at_submit: None,
                 entry_rules: None,
+                execution_assessment: None,
             },
         );
     }

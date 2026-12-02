@@ -7,7 +7,10 @@ use axum::{
     extract::{Path, Query, State},
     Json,
 };
-use n_core::trader::{broker::BrokerClient, instances::*, strategy::*, ExecutionConfig};
+use n_core::trader::{
+    broker::BrokerClient, instances::*, strategy::*, AssessmentTargetKind, EvaluationStatus,
+    ExecutionClass, ExecutionConfig,
+};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -176,6 +179,26 @@ pub enum Action {
         user_note: Option<String>,
         exit_reason: Option<String>,
     },
+    CreateExecutionIncident {
+        title: String,
+        started_at: i64,
+        ended_at: i64,
+        note: Option<String>,
+        #[serde(default)]
+        order_refs: Vec<String>,
+        #[serde(default)]
+        position_ids: Vec<String>,
+        #[serde(default)]
+        trade_ids: Vec<String>,
+    },
+    UpdateExecutionAssessment {
+        target_kind: AssessmentTargetKind,
+        target_id: String,
+        execution_class: ExecutionClass,
+        evaluation_status: EvaluationStatus,
+        incident_id: Option<String>,
+        note: Option<String>,
+    },
     SyncBrokerPositions,
 }
 pub async fn action(
@@ -261,6 +284,50 @@ pub async fn action(
                 } => {
                     r.engine
                         .update_trade_record(&trade_id, user_note, exit_reason)
+                        .await?;
+                    *r.published.write().await = Default::default();
+                }
+                Action::CreateExecutionIncident {
+                    title,
+                    started_at,
+                    ended_at,
+                    note,
+                    order_refs,
+                    position_ids,
+                    trade_ids,
+                } => {
+                    let incident = r
+                        .engine
+                        .create_execution_incident(
+                            title,
+                            started_at,
+                            ended_at,
+                            note,
+                            order_refs,
+                            position_ids,
+                            trade_ids,
+                        )
+                        .await?;
+                    *r.published.write().await = Default::default();
+                    return Ok(serde_json::to_value(incident)?);
+                }
+                Action::UpdateExecutionAssessment {
+                    target_kind,
+                    target_id,
+                    execution_class,
+                    evaluation_status,
+                    incident_id,
+                    note,
+                } => {
+                    r.engine
+                        .update_execution_assessment(
+                            target_kind,
+                            target_id,
+                            execution_class,
+                            evaluation_status,
+                            incident_id,
+                            note,
+                        )
                         .await?;
                     *r.published.write().await = Default::default();
                 }

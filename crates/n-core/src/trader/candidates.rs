@@ -145,7 +145,7 @@ impl Parameters {
     /// Explicit UI preset, never a silently fetched or mutable broker fee schedule.
     pub fn reference_snapshot() -> Self {
         Self {
-            fees: serde_json::from_str(include_str!("candidates/reference-fees-20261022.json"))
+            fees: serde_json::from_str(include_str!("candidates/reference-fees-20261201.json"))
                 .unwrap(),
             calendar: serde_json::from_str(include_str!(
                 "candidates/reference-holidays-2026-jul-dec-v2.json"

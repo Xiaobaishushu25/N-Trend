@@ -184,7 +184,7 @@ impl P3RunnerBook {
         let Ok(opened_at) = candidates::parse_time(&position.open_ts) else {
             return;
         };
-        if is_v4 && (position.volume != 1 || position.is_manual) {
+        if is_v4 && (position.volume != 1 || !position.is_strategy_evaluation_included()) {
             return;
         }
         if !is_v4
@@ -397,10 +397,7 @@ impl P3RunnerBook {
         {
             shadows.baseline_closed = true;
         }
-        if !record.is_manual
-            && record.exit_reason != "external_manual"
-            && !record.exit_reason.starts_with("manual")
-        {
+        if record.is_strategy_evaluation_included() {
             return;
         }
         if let Some(pair) = self.pairs.get_mut(&record.condition_order_id) {
@@ -638,7 +635,7 @@ impl P3RunnerBook {
 }
 
 fn v4_baseline_exit(trade: &TradeRecord) -> bool {
-    !trade.is_manual && matches!(
+    trade.is_strategy_evaluation_included() && matches!(
         trade.exit_reason.as_str(),
         "stop" | "target_s1" | "target_1r" | "no_follow" | "time_exit"
             | "pre_weekend" | "pre_holiday" | "contract_expiry" | "pre_calendar_end"
@@ -775,11 +772,7 @@ impl Pair {
             -1.
         };
         (self.interventions.is_empty()
-            && !trade.is_manual
-            && !trade.exit_reason.starts_with("manual")
-            && trade.exit_reason != "external_manual"
-            && !trade.id.starts_with("sync_broker:")
-            && !trade.id.starts_with("manual_close:")
+            && trade.is_strategy_evaluation_included()
             && trade.volume == 1
             && trade
                 .instrument_id

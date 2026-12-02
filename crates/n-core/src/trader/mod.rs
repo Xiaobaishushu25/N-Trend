@@ -18,8 +18,9 @@ pub use client::{
     CtpMarketBatch, CtpMarketEvent, CtpMarketEventStream, CtpMarketHealth, CtpTraderClient,
 };
 pub use execution::{
-    ConditionOrder, ConditionState, ExecutionConfig, ExecutionEngine, ManagedPosition,
-    PositionTier, QuoteSource, ReconcileEvents, TradeRecord, TradeStatistics,
+    AssessmentTargetKind, ConditionOrder, ConditionState, EvaluationStatus, ExecutionClass,
+    ExecutionConfig, ExecutionEngine, ExecutionIncident, ManagedPosition, PositionTier,
+    QuoteSource, ReconcileEvents, TradeRecord, TradeStatistics,
 };
 pub use model::{
     ExecutionMode, OrderCancelRequest, OrderCancelResponse, OrderInsertRequest,

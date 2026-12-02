@@ -707,6 +707,10 @@ impl ExecutionEngine {
                     order_insert_ts: p.order_insert_ts.clone(),
                     user_note: Some("一键平仓（按柜台零持仓核销）".into()),
                     is_manual: true,
+                    execution_assessment: Some(p.assessment_for_close(
+                        ExecutionClass::ManualIntervention,
+                        chrono::Utc::now().timestamp(),
+                    )),
                 };
                 if let Some(pos) = s.positions.get_mut(&p.id) {
                     pos.volume = 0;
@@ -820,6 +824,10 @@ impl ExecutionEngine {
                 order_insert_ts: p.order_insert_ts.clone(),
                 user_note: note,
                 is_manual: true,
+                execution_assessment: Some(p.assessment_for_close(
+                    ExecutionClass::ManualIntervention,
+                    chrono::Utc::now().timestamp(),
+                )),
             };
             let mut is_fully_closed = false;
             if let Some(pos) = s.positions.get_mut(position_id) {
@@ -934,6 +942,10 @@ impl ExecutionEngine {
                     order_insert_ts: p.order_insert_ts.clone(),
                     user_note: Some("按柜台真实持仓核销".into()),
                     is_manual: true,
+                    execution_assessment: Some(p.assessment_for_close(
+                        ExecutionClass::BrokerReconciliation,
+                        chrono::Utc::now().timestamp(),
+                    )),
                 };
                 if let Some(pos) = s.positions.get_mut(&id) {
                     pos.volume = actual;
@@ -1030,6 +1042,244 @@ impl ExecutionEngine {
             return Ok(true);
         }
         Ok(false)
+    }
+
+    pub async fn create_execution_incident(
+        &self,
+        title: String,
+        started_at: i64,
+        ended_at: i64,
+        note: Option<String>,
+        order_refs: Vec<String>,
+        position_ids: Vec<String>,
+        trade_ids: Vec<String>,
+    ) -> Result<ExecutionIncident> {
+        let title = title.trim().to_owned();
+        anyhow::ensure!(!title.is_empty(), "事故标题不能为空");
+        anyhow::ensure!(started_at <= ended_at, "事故结束时间不能早于开始时间");
+
+        let mut s = self.state.lock().await;
+        let existing = s
+            .execution_incidents
+            .iter()
+            .find(|incident| {
+                incident.title == title
+                    && incident.started_at == started_at
+                    && incident.ended_at == ended_at
+                    && incident.note == note
+            })
+            .cloned();
+        let now = chrono::Utc::now().timestamp();
+        let incident = existing.clone().unwrap_or_else(|| ExecutionIncident {
+            id: uuid::Uuid::new_v4().to_string(),
+            title,
+            started_at,
+            ended_at,
+            note: note.clone(),
+            created_at: now,
+            created_by: AssessmentActor::Operator,
+        });
+
+        for reference in &order_refs {
+            let order = s
+                .orders
+                .get(reference)
+                .ok_or_else(|| anyhow::anyhow!("执行委托不存在: {reference}"))?;
+            anyhow::ensure!(
+                order
+                    .execution_assessment
+                    .as_ref()
+                    .and_then(|assessment| assessment.incident_id.as_deref())
+                    .is_none_or(|id| id == incident.id),
+                "执行委托已关联其他事故: {reference}"
+            );
+        }
+        for id in &position_ids {
+            let position = s
+                .positions
+                .get(id)
+                .ok_or_else(|| anyhow::anyhow!("托管持仓不存在: {id}"))?;
+            anyhow::ensure!(
+                position
+                    .execution_assessment
+                    .as_ref()
+                    .and_then(|assessment| assessment.incident_id.as_deref())
+                    .is_none_or(|value| value == incident.id),
+                "托管持仓已关联其他事故: {id}"
+            );
+        }
+        for id in &trade_ids {
+            let trade = s
+                .history
+                .iter()
+                .find(|trade| trade.id == *id)
+                .ok_or_else(|| anyhow::anyhow!("平仓成交不存在: {id}"))?;
+            anyhow::ensure!(
+                trade
+                    .execution_assessment
+                    .as_ref()
+                    .and_then(|assessment| assessment.incident_id.as_deref())
+                    .is_none_or(|value| value == incident.id),
+                "平仓成交已关联其他事故: {id}"
+            );
+        }
+
+        let incident_assessment = || ExecutionAssessment {
+            execution_class: ExecutionClass::InfrastructureIncident,
+            evaluation_status: EvaluationStatus::Excluded,
+            incident_id: Some(incident.id.clone()),
+            note: note.clone(),
+            classified_at: now,
+            classified_by: AssessmentActor::Operator,
+        };
+        let mut audit = Vec::new();
+        for reference in order_refs {
+            let order = s.orders.get_mut(&reference).unwrap();
+            let before = order.execution_assessment.clone();
+            let after = incident_assessment();
+            if !before
+                .as_ref()
+                .is_some_and(|assessment| assessment.same_decision(&after))
+            {
+                order.execution_assessment = Some(after.clone());
+                audit.push(ExecutionAssessmentAudit {
+                    target_kind: AssessmentTargetKind::Order,
+                    target_id: reference,
+                    before,
+                    after,
+                    changed_at: now,
+                    changed_by: AssessmentActor::Operator,
+                });
+            }
+        }
+        for id in position_ids {
+            let position = s.positions.get_mut(&id).unwrap();
+            let before = position.execution_assessment.clone();
+            let after = incident_assessment();
+            if !before
+                .as_ref()
+                .is_some_and(|assessment| assessment.same_decision(&after))
+            {
+                position.execution_assessment = Some(after.clone());
+                audit.push(ExecutionAssessmentAudit {
+                    target_kind: AssessmentTargetKind::Position,
+                    target_id: id,
+                    before,
+                    after,
+                    changed_at: now,
+                    changed_by: AssessmentActor::Operator,
+                });
+            }
+        }
+        for id in trade_ids {
+            let trade = s.history.iter_mut().find(|trade| trade.id == id).unwrap();
+            let before = trade.execution_assessment.clone();
+            let after = incident_assessment();
+            if !before
+                .as_ref()
+                .is_some_and(|assessment| assessment.same_decision(&after))
+            {
+                trade.execution_assessment = Some(after.clone());
+                audit.push(ExecutionAssessmentAudit {
+                    target_kind: AssessmentTargetKind::Trade,
+                    target_id: id,
+                    before,
+                    after,
+                    changed_at: now,
+                    changed_by: AssessmentActor::Operator,
+                });
+            }
+        }
+        if existing.is_none() {
+            s.execution_incidents.push(incident.clone());
+        }
+        s.execution_assessment_audit.extend(audit);
+        self.save(&mut s)?;
+        Ok(incident)
+    }
+
+    pub async fn update_execution_assessment(
+        &self,
+        target_kind: AssessmentTargetKind,
+        target_id: String,
+        execution_class: ExecutionClass,
+        evaluation_status: EvaluationStatus,
+        incident_id: Option<String>,
+        note: Option<String>,
+    ) -> Result<bool> {
+        anyhow::ensure!(
+            (execution_class == ExecutionClass::InfrastructureIncident) == incident_id.is_some(),
+            "基础设施事故必须关联事故记录，其他分类不能携带事故编号"
+        );
+        let mut s = self.state.lock().await;
+        if let Some(id) = incident_id.as_deref() {
+            anyhow::ensure!(
+                s.execution_incidents.iter().any(|incident| incident.id == id),
+                "事故记录不存在: {id}"
+            );
+        }
+        let now = chrono::Utc::now().timestamp();
+        let after = ExecutionAssessment {
+            execution_class,
+            evaluation_status,
+            incident_id,
+            note,
+            classified_at: now,
+            classified_by: AssessmentActor::Operator,
+        };
+        let before = match target_kind {
+            AssessmentTargetKind::Order => s
+                .orders
+                .get(&target_id)
+                .ok_or_else(|| anyhow::anyhow!("执行委托不存在: {target_id}"))?
+                .execution_assessment
+                .clone(),
+            AssessmentTargetKind::Position => s
+                .positions
+                .get(&target_id)
+                .ok_or_else(|| anyhow::anyhow!("托管持仓不存在: {target_id}"))?
+                .execution_assessment
+                .clone(),
+            AssessmentTargetKind::Trade => s
+                .history
+                .iter()
+                .find(|trade| trade.id == target_id)
+                .ok_or_else(|| anyhow::anyhow!("平仓成交不存在: {target_id}"))?
+                .execution_assessment
+                .clone(),
+        };
+        if before
+            .as_ref()
+            .is_some_and(|assessment| assessment.same_decision(&after))
+        {
+            return Ok(false);
+        }
+        match target_kind {
+            AssessmentTargetKind::Order => {
+                s.orders.get_mut(&target_id).unwrap().execution_assessment = Some(after.clone())
+            }
+            AssessmentTargetKind::Position => {
+                s.positions.get_mut(&target_id).unwrap().execution_assessment = Some(after.clone())
+            }
+            AssessmentTargetKind::Trade => {
+                s.history
+                    .iter_mut()
+                    .find(|trade| trade.id == target_id)
+                    .unwrap()
+                    .execution_assessment = Some(after.clone())
+            }
+        }
+        s.execution_assessment_audit
+            .push(ExecutionAssessmentAudit {
+                target_kind,
+                target_id,
+                before,
+                after,
+                changed_at: now,
+                changed_by: AssessmentActor::Operator,
+            });
+        self.save(&mut s)?;
+        Ok(true)
     }
     pub async fn has_unfinished(&self) -> bool {
         let s = self.state.lock().await;

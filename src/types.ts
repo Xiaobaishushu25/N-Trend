@@ -1027,6 +1027,39 @@ export interface StrategyOriginFields {
   strategy_version?: string
 }
 
+export type ExecutionClass = 'normal' | 'manual_intervention' | 'infrastructure_incident' |
+  'broker_reconciliation' | 'unreviewed'
+export type EvaluationStatus = 'included' | 'excluded'
+export type AssessmentActor = 'system' | 'operator' | 'legacy_migration'
+
+export interface ExecutionAssessment {
+  execution_class: ExecutionClass
+  evaluation_status: EvaluationStatus
+  incident_id?: string | null
+  note?: string | null
+  classified_at: number
+  classified_by: AssessmentActor
+}
+
+export interface ExecutionIncident {
+  id: string
+  title: string
+  started_at: number
+  ended_at: number
+  note?: string | null
+  created_at: number
+  created_by: AssessmentActor
+}
+
+export interface ExecutionQualitySummary {
+  included_count: number
+  excluded_count: number
+  unreviewed_count: number
+  excluded_pnl: number
+  incident_pnl: number
+  by_class: Record<ExecutionClass, number | undefined>
+}
+
 export interface StrategyRevision {
   strategy_id: string
   revision: string
@@ -1094,6 +1127,9 @@ export interface LiveTraderSnapshot {
   conditions?: LiveConditionOrder[]
   history?: LiveTradeRecord[]
   statistics?: LiveTradeStatistics | null
+  strategy_statistics?: LiveTradeStatistics | null
+  execution_quality_summary?: ExecutionQualitySummary | null
+  execution_incidents?: ExecutionIncident[]
   execution_error?: string | null
   execution_orders?: ExecutionOrder[] // Legacy servers only; never used as the paged archive.
 }
@@ -1148,6 +1184,7 @@ export interface ExecutionOrder extends StrategyOriginFields {
   note: string
   trading_day: string
   action_at: number
+  execution_assessment?: ExecutionAssessment | null
 }
 
 export interface ExecutionOrdersPage {
@@ -1416,6 +1453,7 @@ export interface LiveManagedPosition extends StrategyOriginFields {
   order_insert_ts?: string | null
   user_note?: string | null
   is_manual?: boolean | null
+  execution_assessment?: ExecutionAssessment | null
 }
 
 export interface LiveTradeRecord extends StrategyOriginFields {
@@ -1456,6 +1494,7 @@ export interface LiveTradeRecord extends StrategyOriginFields {
   order_insert_ts?: string | null
   user_note?: string | null
   is_manual?: boolean | null
+  execution_assessment?: ExecutionAssessment | null
 }
 
 export interface TradeFeeReconciliation {

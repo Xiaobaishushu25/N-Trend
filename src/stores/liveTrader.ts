@@ -97,6 +97,9 @@ export const useLiveTraderStore = defineStore('liveTrader', {
     executionOrdersError: '',
     executionOrdersSeq: 0,
     statistics: null as LiveTradeStatistics | null,
+    strategyStatistics: null as LiveTradeStatistics | null,
+    executionQualitySummary: null as LiveTraderSnapshot['execution_quality_summary'],
+    executionIncidents: [] as NonNullable<LiveTraderSnapshot['execution_incidents']>,
     strategyComparison: null as LiveTraderSnapshot['strategy_comparison'],
     updatingP3Runner: false,
     currentStrategy: null as StrategyDefinition | null,
@@ -108,6 +111,8 @@ export const useLiveTraderStore = defineStore('liveTrader', {
     activeTab: 'positions' as LiveTraderTab,
     filterReason: '' as string,
     filterDate: '' as string,
+    filterEvaluation: '' as '' | 'included' | 'excluded',
+    filterIncident: '' as string,
     errorMsg: null as string | null,
     pollTimer: null as ReturnType<typeof setInterval> | null,
     realtimeListeners: [] as UnlistenFn[],
@@ -280,6 +285,12 @@ export const useLiveTraderStore = defineStore('liveTrader', {
       if (this.filterDate) {
         list = list.filter((h) => extractTradeDate(h.exit_ts) === this.filterDate)
       }
+      if (this.filterEvaluation) {
+        list = list.filter((h) => (h.execution_assessment?.evaluation_status || 'included') === this.filterEvaluation)
+      }
+      if (this.filterIncident) {
+        list = list.filter((h) => h.execution_assessment?.incident_id === this.filterIncident)
+      }
       return [...list].sort((a, b) => {
         const diff = parseTradeTimestamp(b.exit_ts) -
                      parseTradeTimestamp(a.exit_ts)
@@ -437,11 +448,12 @@ export const useLiveTraderStore = defineStore('liveTrader', {
       this.tradingEnvironment = undefined
       this.brokerPositions = []; this.managedPositions = []; this.conditions = []; this.history = []
       this.closeProgress = []; this.closeRequest = null
-      this.statistics = null; this.strategyComparison = null; this.quotes = {}
+      this.statistics = null; this.strategyStatistics = null; this.executionQualitySummary = null
+      this.executionIncidents = []; this.strategyComparison = null; this.quotes = {}
       this.currentStrategy = null; this.strategyDiagnostics = null; this.strategyRevisions = []
       this.executionOrdersSeq++; this.executionOrders = []; this.executionOrdersTotal = 0
       this.executionOrdersPage = 1; this.executionOrdersError = ''; this.executionOrdersLoading = false
-      this.filterDate = ''; this.filterReason = ''
+      this.filterDate = ''; this.filterReason = ''; this.filterEvaluation = ''; this.filterIncident = ''
       this.errorMsg = null; this.bridgeOnline = false; this.lastPushAt = 0
       this.instanceStreamId = ''; this.instanceRevision = 0
       await this.refresh()
@@ -510,7 +522,10 @@ export const useLiveTraderStore = defineStore('liveTrader', {
         broker_positions: this.brokerPositions, config: this.config || undefined,
         managed_positions: this.managedPositions, conditions, history: this.history,
         close_progress: this.closeProgress,
-        statistics: this.statistics, strategy_comparison: this.strategyComparison,
+        statistics: this.statistics, strategy_statistics: this.strategyStatistics,
+        execution_quality_summary: this.executionQualitySummary,
+        execution_incidents: this.executionIncidents,
+        strategy_comparison: this.strategyComparison,
         strategy: this.currentStrategy || undefined, strategy_diagnostics: diagnostics,
         strategy_revisions: this.strategyRevisions,
         bridge_online: this.bridgeOnline, execution_error: this.errorMsg,
@@ -526,6 +541,9 @@ export const useLiveTraderStore = defineStore('liveTrader', {
       if (snapshot.source && snapshot.source !== this.snapshotSource) {
         this.quotes = {}
         this.closeProgress = []
+        this.strategyStatistics = null
+        this.executionQualitySummary = null
+        this.executionIncidents = []
         this.strategyComparison = null
         this.currentStrategy = null; this.strategyDiagnostics = null; this.strategyRevisions = []
         this.executionOrdersSeq++
@@ -547,6 +565,9 @@ export const useLiveTraderStore = defineStore('liveTrader', {
       if (snapshot.conditions) this.conditions = snapshot.conditions
       if (snapshot.history) this.history = snapshot.history
       if (snapshot.statistics !== undefined) this.statistics = snapshot.statistics
+      if (snapshot.strategy_statistics !== undefined) this.strategyStatistics = snapshot.strategy_statistics
+      if (snapshot.execution_quality_summary !== undefined) this.executionQualitySummary = snapshot.execution_quality_summary
+      if (snapshot.execution_incidents !== undefined) this.executionIncidents = snapshot.execution_incidents
       if (snapshot.strategy_comparison !== undefined) this.strategyComparison = snapshot.strategy_comparison
       if (snapshot.source !== 'local') {
         this.currentStrategy = snapshot.strategy || null
@@ -827,6 +848,44 @@ export const useLiveTraderStore = defineStore('liveTrader', {
       } catch (e: any) {
         notify.error(`更新备注失败: ${e?.message || e}`)
       }
+    },
+
+    async updateExecutionAssessment(
+      targetKind: 'order' | 'position' | 'trade',
+      targetId: string,
+      executionClass: import('../types').ExecutionClass,
+      evaluationStatus: import('../types').EvaluationStatus,
+      incidentId?: string,
+      note?: string,
+    ) {
+      await this.instanceAction({
+        action: 'update_execution_assessment',
+        target_kind: targetKind,
+        target_id: targetId,
+        execution_class: executionClass,
+        evaluation_status: evaluationStatus,
+        incident_id: incidentId || null,
+        note: note || null,
+      })
+      notify.success('执行归因已更新')
+    },
+
+    async createExecutionIncident(input: {
+      title: string
+      started_at: number
+      ended_at: number
+      note?: string
+      order_refs: string[]
+      position_ids: string[]
+      trade_ids: string[]
+    }) {
+      const incident = await this.instanceAction<import('../types').ExecutionIncident>({
+        action: 'create_execution_incident',
+        ...input,
+        note: input.note || null,
+      })
+      notify.success('执行事故已归档')
+      return incident
     },
 
     async syncBrokerPositions() {

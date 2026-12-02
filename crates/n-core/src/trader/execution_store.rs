@@ -126,7 +126,8 @@ macro_rules! state_fields {
             quote_sequences, entry_trigger_sequences, symbol_slots, symbol_release_after,
             entry_decisions);
         $apply!(set: seen_trades, aborted_entries, authorized_entries, recorded_checkpoints);
-        $apply!(list: quote_gaps, history, strategy_revisions);
+        $apply!(list: quote_gaps, history, strategy_revisions, execution_incidents,
+            execution_assessment_audit);
     };
 }
 
@@ -158,6 +159,7 @@ impl ExecutionStore {
             .transpose()?
             .unwrap_or_default();
         expected.migrate_entry_stops();
+        expected.migrate_execution_assessments();
         let source_hash = source
             .as_deref()
             .map(|bytes| blake3::hash(bytes).to_hex().to_string());
@@ -230,7 +232,12 @@ impl ExecutionStore {
         let previous = read_fields(&connection)?;
         let mut state = previous.clone();
         read_orders(&connection, &mut state, omit_settled_rules)?;
-        let migrated = state.migrate_entry_stops();
+        let entry_stops_migrated = state.migrate_entry_stops();
+        let assessments_migrated = state.migrate_execution_assessments();
+        if assessments_migrated {
+            backup_before_assessment_migration(&connection)?;
+        }
+        let migrated = entry_stops_migrated | assessments_migrated;
         let mut store = Self {
             connection,
             previous,
@@ -307,6 +314,20 @@ impl ExecutionStore {
             .pragma_update(None, "query_only", true)
             .unwrap();
     }
+}
+
+fn backup_before_assessment_migration(connection: &Connection) -> Result<()> {
+    let Some(source) = connection.path().map(Path::new) else {
+        return Ok(());
+    };
+    let backup = source.with_file_name("trader_execution.pre-assessment.sqlite3");
+    if backup.exists() {
+        return Ok(());
+    }
+    let escaped = backup.to_string_lossy().replace('\'', "''");
+    connection.execute_batch(&format!("VACUUM INTO '{escaped}'"))?;
+    sync_parent(&backup)?;
+    Ok(())
 }
 
 fn configure(connection: &Connection) -> Result<()> {
@@ -389,6 +410,7 @@ fn read_state(connection: &Connection) -> Result<ExecutionState> {
     let mut state = read_fields(connection)?;
     read_orders(connection, &mut state, false)?;
     state.migrate_entry_stops();
+    state.migrate_execution_assessments();
     Ok(state)
 }
 

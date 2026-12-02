@@ -111,7 +111,33 @@ fn closed(ts: &str) -> StrategyEvent {
 
 #[test]
 fn reference_snapshots_are_valid_and_missing_fee_is_rejected() {
-    Parameters::reference_snapshot().validate().unwrap();
+    let reference = Parameters::reference_snapshot();
+    reference.validate().unwrap();
+    assert_eq!(
+        reference.fees.id,
+        "exchange-minimum-fees-20261201-with-user-SR-override"
+    );
+    for (symbol, instrument) in [
+        ("SP0", "sp2703"),
+        ("PX0", "PX702"),
+        ("OI0", "OI701"),
+        ("FU0", "fu2701"),
+        ("AO0", "ao2701"),
+    ] {
+        assert!(
+            reference.fee(symbol, instrument).is_some(),
+            "missing exchange fee for {instrument}"
+        );
+    }
+    assert_eq!(
+        reference.fee("OI0", "OI701").unwrap().bound(10_000., 10_000., 10.),
+        4.
+    );
+    assert_eq!(
+        reference.fee("FU0", "fu2801"),
+        None,
+        "unknown FU months must fail closed instead of reusing another month's rate"
+    );
     let mut p = parameters();
     p.fees
         .products

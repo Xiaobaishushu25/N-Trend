@@ -1,0 +1,692 @@
+{
+  "id": "exchange-minimum-fees-20261201-with-user-SR-override",
+  "products": {
+    "C": {
+      "exchange": "DCE",
+      "source": "DCE",
+      "observed_contract": "c2701",
+      "open": {
+        "fixed_yuan_per_lot": 1.2,
+        "notional_rate": 0
+      },
+      "close_yesterday": {
+        "fixed_yuan_per_lot": 1.2,
+        "notional_rate": 0
+      },
+      "close_today": {
+        "fixed_yuan_per_lot": 1.2,
+        "notional_rate": 0
+      }
+    },
+    "EB": {
+      "exchange": "DCE",
+      "source": "DCE",
+      "observed_contract": "eb2611",
+      "open": {
+        "fixed_yuan_per_lot": 1,
+        "notional_rate": 0
+      },
+      "close_yesterday": {
+        "fixed_yuan_per_lot": 1,
+        "notional_rate": 0
+      },
+      "close_today": {
+        "fixed_yuan_per_lot": 1,
+        "notional_rate": 0
+      }
+    },
+    "EG": {
+      "exchange": "DCE",
+      "source": "DCE",
+      "observed_contract": "eg2611",
+      "open": {
+        "fixed_yuan_per_lot": 3,
+        "notional_rate": 0
+      },
+      "close_yesterday": {
+        "fixed_yuan_per_lot": 3,
+        "notional_rate": 0
+      },
+      "close_today": {
+        "fixed_yuan_per_lot": 3,
+        "notional_rate": 0
+      }
+    },
+    "JD": {
+      "exchange": "DCE",
+      "source": "DCE",
+      "observed_contract": "jd2612",
+      "open": {
+        "fixed_yuan_per_lot": 0,
+        "notional_rate": 0.00015
+      },
+      "close_yesterday": {
+        "fixed_yuan_per_lot": 0,
+        "notional_rate": 0.00015
+      },
+      "close_today": {
+        "fixed_yuan_per_lot": 0,
+        "notional_rate": 0.00015
+      }
+    },
+    "L": {
+      "exchange": "DCE",
+      "source": "DCE",
+      "observed_contract": "l2701",
+      "open": {
+        "fixed_yuan_per_lot": 1,
+        "notional_rate": 0
+      },
+      "close_yesterday": {
+        "fixed_yuan_per_lot": 1,
+        "notional_rate": 0
+      },
+      "close_today": {
+        "fixed_yuan_per_lot": 1,
+        "notional_rate": 0
+      }
+    },
+    "PP": {
+      "exchange": "DCE",
+      "source": "DCE",
+      "observed_contract": "pp2701",
+      "open": {
+        "fixed_yuan_per_lot": 1,
+        "notional_rate": 0
+      },
+      "close_yesterday": {
+        "fixed_yuan_per_lot": 1,
+        "notional_rate": 0
+      },
+      "close_today": {
+        "fixed_yuan_per_lot": 1,
+        "notional_rate": 0
+      }
+    },
+    "V": {
+      "exchange": "DCE",
+      "source": "DCE",
+      "observed_contract": "v2701",
+      "open": {
+        "fixed_yuan_per_lot": 1,
+        "notional_rate": 0
+      },
+      "close_yesterday": {
+        "fixed_yuan_per_lot": 1,
+        "notional_rate": 0
+      },
+      "close_today": {
+        "fixed_yuan_per_lot": 1,
+        "notional_rate": 0
+      }
+    },
+    "CF": {
+      "exchange": "CZCE",
+      "source": "CZCE",
+      "observed_contract": "CF701",
+      "open": {
+        "fixed_yuan_per_lot": 4.3,
+        "notional_rate": 0
+      },
+      "close_yesterday": {
+        "fixed_yuan_per_lot": 4.3,
+        "notional_rate": 0
+      },
+      "close_today": {
+        "fixed_yuan_per_lot": 0,
+        "notional_rate": 0
+      }
+    },
+    "CJ": {
+      "exchange": "CZCE",
+      "source": "CZCE",
+      "observed_contract": "CJ701",
+      "open": {
+        "fixed_yuan_per_lot": 3,
+        "notional_rate": 0
+      },
+      "close_yesterday": {
+        "fixed_yuan_per_lot": 3,
+        "notional_rate": 0
+      },
+      "close_today": {
+        "fixed_yuan_per_lot": 3,
+        "notional_rate": 0
+      }
+    },
+    "FG": {
+      "exchange": "CZCE",
+      "source": "CZCE",
+      "observed_contract": "FG701",
+      "open": {
+        "fixed_yuan_per_lot": 2,
+        "notional_rate": 0
+      },
+      "close_yesterday": {
+        "fixed_yuan_per_lot": 2,
+        "notional_rate": 0
+      },
+      "close_today": {
+        "fixed_yuan_per_lot": 2,
+        "notional_rate": 0
+      }
+    },
+    "MA": {
+      "exchange": "CZCE",
+      "source": "CZCE",
+      "observed_contract": "MA701",
+      "open": {
+        "fixed_yuan_per_lot": 0,
+        "notional_rate": 0.0001
+      },
+      "close_yesterday": {
+        "fixed_yuan_per_lot": 0,
+        "notional_rate": 0.0001
+      },
+      "close_today": {
+        "fixed_yuan_per_lot": 0,
+        "notional_rate": 0.0001
+      }
+    },
+    "SA": {
+      "exchange": "CZCE",
+      "source": "CZCE",
+      "observed_contract": "SA701",
+      "open": {
+        "fixed_yuan_per_lot": 0,
+        "notional_rate": 0.0001
+      },
+      "close_yesterday": {
+        "fixed_yuan_per_lot": 0,
+        "notional_rate": 0.0001
+      },
+      "close_today": {
+        "fixed_yuan_per_lot": 0,
+        "notional_rate": 0.0001
+      }
+    },
+    "SF": {
+      "exchange": "CZCE",
+      "source": "CZCE",
+      "observed_contract": "SF701",
+      "open": {
+        "fixed_yuan_per_lot": 2,
+        "notional_rate": 0
+      },
+      "close_yesterday": {
+        "fixed_yuan_per_lot": 2,
+        "notional_rate": 0
+      },
+      "close_today": {
+        "fixed_yuan_per_lot": 0,
+        "notional_rate": 0
+      }
+    },
+    "SH": {
+      "exchange": "CZCE",
+      "source": "CZCE",
+      "observed_contract": "SH701",
+      "open": {
+        "fixed_yuan_per_lot": 0,
+        "notional_rate": 0.0001
+      },
+      "close_yesterday": {
+        "fixed_yuan_per_lot": 0,
+        "notional_rate": 0.0001
+      },
+      "close_today": {
+        "fixed_yuan_per_lot": 0,
+        "notional_rate": 0
+      }
+    },
+    "SM": {
+      "exchange": "CZCE",
+      "source": "CZCE",
+      "observed_contract": "SM701",
+      "open": {
+        "fixed_yuan_per_lot": 2,
+        "notional_rate": 0
+      },
+      "close_yesterday": {
+        "fixed_yuan_per_lot": 2,
+        "notional_rate": 0
+      },
+      "close_today": {
+        "fixed_yuan_per_lot": 0,
+        "notional_rate": 0
+      }
+    },
+    "SR": {
+      "exchange": "CZCE",
+      "source": "CZCE",
+      "observed_contract": "SR701",
+      "published_schedule_before_override": {
+        "open": {
+          "fixed_yuan_per_lot": 2,
+          "notional_rate": 0
+        },
+        "close_today": {
+          "fixed_yuan_per_lot": 0,
+          "notional_rate": 0
+        },
+        "close_yesterday": {
+          "fixed_yuan_per_lot": 2,
+          "notional_rate": 0
+        }
+      },
+      "roundtrip_fixed_yuan_per_lot": 2,
+      "user_override": "用户明确确认开平往返合计2元/手，所有已平仓糖信号按此口径；不是官方隔夜收费声明"
+    },
+    "UR": {
+      "exchange": "CZCE",
+      "source": "CZCE",
+      "observed_contract": "UR701",
+      "open": {
+        "fixed_yuan_per_lot": 0,
+        "notional_rate": 0.0001
+      },
+      "close_yesterday": {
+        "fixed_yuan_per_lot": 0,
+        "notional_rate": 0.0001
+      },
+      "close_today": {
+        "fixed_yuan_per_lot": 0,
+        "notional_rate": 0.0001
+      }
+    },
+    "BU": {
+      "exchange": "SHFE",
+      "source": "SHFE",
+      "observed_contract": "bu2611",
+      "open": {
+        "fixed_yuan_per_lot": 0,
+        "notional_rate": 0.00005
+      },
+      "close_yesterday": {
+        "fixed_yuan_per_lot": 0,
+        "notional_rate": 0.00005
+      },
+      "close_today": {
+        "fixed_yuan_per_lot": 0,
+        "notional_rate": 0
+      },
+      "base_crosscheck": "SHFE_OFFICIAL"
+    },
+    "PB": {
+      "exchange": "SHFE",
+      "source": "SHFE",
+      "observed_contract": "pb2612",
+      "open": {
+        "fixed_yuan_per_lot": 0,
+        "notional_rate": 0.00004
+      },
+      "close_yesterday": {
+        "fixed_yuan_per_lot": 0,
+        "notional_rate": 0.00004
+      },
+      "close_today": {
+        "fixed_yuan_per_lot": 0,
+        "notional_rate": 0
+      },
+      "base_crosscheck": "SHFE_OFFICIAL"
+    },
+    "RB": {
+      "exchange": "SHFE",
+      "source": "SHFE",
+      "observed_contract": "rb2701",
+      "open": {
+        "fixed_yuan_per_lot": 0,
+        "notional_rate": 0.0001
+      },
+      "close_yesterday": {
+        "fixed_yuan_per_lot": 0,
+        "notional_rate": 0.0001
+      },
+      "close_today": {
+        "fixed_yuan_per_lot": 0,
+        "notional_rate": 0.0001
+      },
+      "base_crosscheck": "SHFE_OFFICIAL"
+    },
+    "SS": {
+      "exchange": "SHFE",
+      "source": "SHFE",
+      "observed_contract": "ss2612",
+      "open": {
+        "fixed_yuan_per_lot": 2,
+        "notional_rate": 0
+      },
+      "close_yesterday": {
+        "fixed_yuan_per_lot": 2,
+        "notional_rate": 0
+      },
+      "close_today": {
+        "fixed_yuan_per_lot": 0,
+        "notional_rate": 0
+      },
+      "base_crosscheck": "SHFE_OFFICIAL"
+    },
+    "SI": {
+      "exchange": "GFEX",
+      "source": "GFEX",
+      "observed_contract": "si2612",
+      "open": {
+        "fixed_yuan_per_lot": 0,
+        "notional_rate": 0.0001
+      },
+      "close_yesterday": {
+        "fixed_yuan_per_lot": 0,
+        "notional_rate": 0.0001
+      },
+      "close_today": {
+        "fixed_yuan_per_lot": 0,
+        "notional_rate": 0
+      }
+    },
+    "SP": {
+      "exchange": "SHFE",
+      "source": "SHFE",
+      "source_date": "2026-12-01",
+      "official_source": "https://www.shfe.com.cn/data/tradedata/future/dailydata/js20261201.dat",
+      "observed_contract": "sp2703",
+      "open": {
+        "fixed_yuan_per_lot": 0,
+        "notional_rate": 0.00002
+      },
+      "close_yesterday": {
+        "fixed_yuan_per_lot": 0,
+        "notional_rate": 0.00002
+      },
+      "close_today": {
+        "fixed_yuan_per_lot": 0,
+        "notional_rate": 0.00001
+      }
+    },
+    "PX": {
+      "exchange": "CZCE",
+      "source": "CZCE",
+      "source_date": "2026-12-01",
+      "official_source": "https://www.czce.com.cn/cn/DFSStaticFiles/Future/2026/20261201/FutureDataClearParams.txt",
+      "observed_contract": "PX702",
+      "open": {
+        "fixed_yuan_per_lot": 0,
+        "notional_rate": 0.0001
+      },
+      "close_yesterday": {
+        "fixed_yuan_per_lot": 0,
+        "notional_rate": 0.0001
+      },
+      "close_today": {
+        "fixed_yuan_per_lot": 0,
+        "notional_rate": 0
+      }
+    },
+    "OI": {
+      "exchange": "CZCE",
+      "source": "CZCE",
+      "source_date": "2026-12-01",
+      "official_source": "https://www.czce.com.cn/cn/DFSStaticFiles/Future/2026/20261201/FutureDataClearParams.txt",
+      "observed_contract": "OI701",
+      "open": {
+        "fixed_yuan_per_lot": 2,
+        "notional_rate": 0
+      },
+      "close_yesterday": {
+        "fixed_yuan_per_lot": 2,
+        "notional_rate": 0
+      },
+      "close_today": {
+        "fixed_yuan_per_lot": 2,
+        "notional_rate": 0
+      }
+    },
+    "AO": {
+      "exchange": "SHFE",
+      "source": "SHFE",
+      "source_date": "2026-12-01",
+      "official_source": "https://www.shfe.com.cn/data/tradedata/future/dailydata/js20261201.dat",
+      "observed_contract": "ao2701",
+      "open": {
+        "fixed_yuan_per_lot": 0,
+        "notional_rate": 0.0001
+      },
+      "close_yesterday": {
+        "fixed_yuan_per_lot": 0,
+        "notional_rate": 0.0001
+      },
+      "close_today": {
+        "fixed_yuan_per_lot": 0,
+        "notional_rate": 0.00005
+      }
+    },
+    "FU2701": {
+      "exchange": "SHFE",
+      "source": "SHFE",
+      "source_date": "2026-12-01",
+      "official_source": "https://www.shfe.com.cn/data/tradedata/future/dailydata/js20261201.dat",
+      "observed_contract": "fu2701",
+      "open": {
+        "fixed_yuan_per_lot": 0,
+        "notional_rate": 0.00005
+      },
+      "close_yesterday": {
+        "fixed_yuan_per_lot": 0,
+        "notional_rate": 0.00005
+      },
+      "close_today": {
+        "fixed_yuan_per_lot": 0,
+        "notional_rate": 0.000025
+      }
+    },
+    "FU2702": {
+      "exchange": "SHFE",
+      "source": "SHFE",
+      "source_date": "2026-12-01",
+      "official_source": "https://www.shfe.com.cn/data/tradedata/future/dailydata/js20261201.dat",
+      "observed_contract": "fu2702",
+      "open": {
+        "fixed_yuan_per_lot": 0,
+        "notional_rate": 0.00005
+      },
+      "close_yesterday": {
+        "fixed_yuan_per_lot": 0,
+        "notional_rate": 0.00005
+      },
+      "close_today": {
+        "fixed_yuan_per_lot": 0,
+        "notional_rate": 0.000025
+      }
+    },
+    "FU2703": {
+      "exchange": "SHFE",
+      "source": "SHFE",
+      "source_date": "2026-12-01",
+      "official_source": "https://www.shfe.com.cn/data/tradedata/future/dailydata/js20261201.dat",
+      "observed_contract": "fu2703",
+      "open": {
+        "fixed_yuan_per_lot": 0,
+        "notional_rate": 0.00001
+      },
+      "close_yesterday": {
+        "fixed_yuan_per_lot": 0,
+        "notional_rate": 0.00001
+      },
+      "close_today": {
+        "fixed_yuan_per_lot": 0,
+        "notional_rate": 0.000005
+      }
+    },
+    "FU2704": {
+      "exchange": "SHFE",
+      "source": "SHFE",
+      "source_date": "2026-12-01",
+      "official_source": "https://www.shfe.com.cn/data/tradedata/future/dailydata/js20261201.dat",
+      "observed_contract": "fu2704",
+      "open": {
+        "fixed_yuan_per_lot": 0,
+        "notional_rate": 0.00001
+      },
+      "close_yesterday": {
+        "fixed_yuan_per_lot": 0,
+        "notional_rate": 0.00001
+      },
+      "close_today": {
+        "fixed_yuan_per_lot": 0,
+        "notional_rate": 0.000005
+      }
+    },
+    "FU2705": {
+      "exchange": "SHFE",
+      "source": "SHFE",
+      "source_date": "2026-12-01",
+      "official_source": "https://www.shfe.com.cn/data/tradedata/future/dailydata/js20261201.dat",
+      "observed_contract": "fu2705",
+      "open": {
+        "fixed_yuan_per_lot": 0,
+        "notional_rate": 0.00005
+      },
+      "close_yesterday": {
+        "fixed_yuan_per_lot": 0,
+        "notional_rate": 0.00005
+      },
+      "close_today": {
+        "fixed_yuan_per_lot": 0,
+        "notional_rate": 0.000025
+      }
+    },
+    "FU2706": {
+      "exchange": "SHFE",
+      "source": "SHFE",
+      "source_date": "2026-12-01",
+      "official_source": "https://www.shfe.com.cn/data/tradedata/future/dailydata/js20261201.dat",
+      "observed_contract": "fu2706",
+      "open": {
+        "fixed_yuan_per_lot": 0,
+        "notional_rate": 0.00001
+      },
+      "close_yesterday": {
+        "fixed_yuan_per_lot": 0,
+        "notional_rate": 0.00001
+      },
+      "close_today": {
+        "fixed_yuan_per_lot": 0,
+        "notional_rate": 0.000005
+      }
+    },
+    "FU2707": {
+      "exchange": "SHFE",
+      "source": "SHFE",
+      "source_date": "2026-12-01",
+      "official_source": "https://www.shfe.com.cn/data/tradedata/future/dailydata/js20261201.dat",
+      "observed_contract": "fu2707",
+      "open": {
+        "fixed_yuan_per_lot": 0,
+        "notional_rate": 0.00001
+      },
+      "close_yesterday": {
+        "fixed_yuan_per_lot": 0,
+        "notional_rate": 0.00001
+      },
+      "close_today": {
+        "fixed_yuan_per_lot": 0,
+        "notional_rate": 0.000005
+      }
+    },
+    "FU2708": {
+      "exchange": "SHFE",
+      "source": "SHFE",
+      "source_date": "2026-12-01",
+      "official_source": "https://www.shfe.com.cn/data/tradedata/future/dailydata/js20261201.dat",
+      "observed_contract": "fu2708",
+      "open": {
+        "fixed_yuan_per_lot": 0,
+        "notional_rate": 0.00001
+      },
+      "close_yesterday": {
+        "fixed_yuan_per_lot": 0,
+        "notional_rate": 0.00001
+      },
+      "close_today": {
+        "fixed_yuan_per_lot": 0,
+        "notional_rate": 0.000005
+      }
+    },
+    "FU2709": {
+      "exchange": "SHFE",
+      "source": "SHFE",
+      "source_date": "2026-12-01",
+      "official_source": "https://www.shfe.com.cn/data/tradedata/future/dailydata/js20261201.dat",
+      "observed_contract": "fu2709",
+      "open": {
+        "fixed_yuan_per_lot": 0,
+        "notional_rate": 0.00005
+      },
+      "close_yesterday": {
+        "fixed_yuan_per_lot": 0,
+        "notional_rate": 0.00005
+      },
+      "close_today": {
+        "fixed_yuan_per_lot": 0,
+        "notional_rate": 0.000025
+      }
+    },
+    "FU2710": {
+      "exchange": "SHFE",
+      "source": "SHFE",
+      "source_date": "2026-12-01",
+      "official_source": "https://www.shfe.com.cn/data/tradedata/future/dailydata/js20261201.dat",
+      "observed_contract": "fu2710",
+      "open": {
+        "fixed_yuan_per_lot": 0,
+        "notional_rate": 0.00001
+      },
+      "close_yesterday": {
+        "fixed_yuan_per_lot": 0,
+        "notional_rate": 0.00001
+      },
+      "close_today": {
+        "fixed_yuan_per_lot": 0,
+        "notional_rate": 0.000005
+      }
+    },
+    "FU2711": {
+      "exchange": "SHFE",
+      "source": "SHFE",
+      "source_date": "2026-12-01",
+      "official_source": "https://www.shfe.com.cn/data/tradedata/future/dailydata/js20261201.dat",
+      "observed_contract": "fu2711",
+      "open": {
+        "fixed_yuan_per_lot": 0,
+        "notional_rate": 0.00001
+      },
+      "close_yesterday": {
+        "fixed_yuan_per_lot": 0,
+        "notional_rate": 0.00001
+      },
+      "close_today": {
+        "fixed_yuan_per_lot": 0,
+        "notional_rate": 0.000005
+      }
+    },
+    "FU2712": {
+      "exchange": "SHFE",
+      "source": "SHFE",
+      "source_date": "2026-12-01",
+      "official_source": "https://www.shfe.com.cn/data/tradedata/future/dailydata/js20261201.dat",
+      "observed_contract": "fu2712",
+      "open": {
+        "fixed_yuan_per_lot": 0,
+        "notional_rate": 0.00001
+      },
+      "close_yesterday": {
+        "fixed_yuan_per_lot": 0,
+        "notional_rate": 0.00001
+      },
+      "close_today": {
+        "fixed_yuan_per_lot": 0,
+        "notional_rate": 0.000005
+      }
+    }
+  }
+}
+
