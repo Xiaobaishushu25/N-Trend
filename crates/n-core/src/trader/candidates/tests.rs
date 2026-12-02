@@ -810,3 +810,30 @@ fn p2_v2_definitions_and_registry() {
     assert_eq!(plan(&s_v2, signal_2_8.clone()).requested_volume, 1);
     assert_eq!(plan(&s_alias, signal_2_8).requested_volume, 1);
 }
+
+#[test]
+fn daily_trend_uses_only_completed_prior_sessions() {
+    let mut bars = Vec::new();
+    for day in 1..=21 {
+        bars.push(crate::fetch::kline::Kline {
+            datetime: format!("2026-07-{day:02} 15:00:00"),
+            open: day as f64,
+            high: day as f64 + 1.,
+            low: day as f64 - 1.,
+            close: day as f64,
+            volume: 1.,
+            hold: 1.,
+        });
+    }
+    let t = daily_trend(&bars, "2026-07-22 09:15:00").unwrap();
+    assert_eq!(t.as_of, "2026-07-21");
+    assert_eq!(t.close, 21.);
+    assert!((t.ma20 - 11.5).abs() < 1e-9);
+    assert_eq!(t.high20, 22.);
+    assert_eq!(t.low20, 1.);
+    assert!(daily_trend(&bars[..19], "2026-07-22 09:15:00").is_none());
+    assert_eq!(
+        daily_trend(&bars, "2026-07-21 09:15:00").unwrap().as_of,
+        "2026-07-20"
+    );
+}

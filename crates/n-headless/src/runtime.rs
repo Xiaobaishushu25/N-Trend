@@ -619,6 +619,9 @@ pub async fn register_execution_signals(
                 .ok()
                 .flatten()
         });
+        let daily_trend = raw_bars
+            .get(&signal.symbol)
+            .and_then(|raw| n_core::trader::candidates::daily_trend(raw, &signal.warning_ts));
         let s1_wick_ratio = n_core::analyze::model::DT::from_bar_ts(&signal.s1_ts)
             .filter(|s1| *s1 < warning_time)
             .and_then(|s1| bars.binary_search_by_key(&s1, |bar| bar.dt).ok())
@@ -649,6 +652,14 @@ pub async fn register_execution_signals(
                 payload["quality"] = serde_json::to_value(q).unwrap_or_default();
             }
             payload["source_evidence"] = payload.clone();
+            if let Some(trend) = &daily_trend {
+                if let Some(source) = payload["source_evidence"].as_object_mut() {
+                    source.insert(
+                        "daily_trend".into(),
+                        serde_json::to_value(trend).unwrap_or_default(),
+                    );
+                }
+            }
             payload["instrument_id"] = serde_json::json!(actual);
             payload["created_at_epoch"] = serde_json::json!(chrono::Utc::now().timestamp());
             payload["tick_size"] = serde_json::json!(q.tick);

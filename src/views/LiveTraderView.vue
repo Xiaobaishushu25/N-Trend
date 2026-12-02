@@ -20,6 +20,7 @@ import {
   NModal,
   NPagination,
   NPopconfirm,
+  NPopover,
   NRadioGroup,
   NRadioButton,
   NSelect,
@@ -68,7 +69,7 @@ import {
   formatRMultiple,
   getSymbolMultiplier,
 } from '../utils/multipliers'
-import { dailyTradePnl, getTradeRecordPnl, formatTradeDateTime, summarizeTradeFees } from '../utils/tradeTime'
+import { dailyTradePnl, getTradeRecordPnl, formatTradeDateTime, summarizeTradeFees, summarizeTradeFeesWithEstimate } from '../utils/tradeTime'
 import {
   originRevisionKey, strategyLabel, strategyOverview, strategyRevisionKey, unassignedStrategy, versionTradeStats,
 } from '../utils/traderStrategyVersions'
@@ -82,12 +83,16 @@ const isPaper = computed(() => trader.tradingEnvironment === 'paper' || selected
 const isSimNow = computed(() => trader.tradingEnvironment === 'simnow' || trader.health?.broker_id === '9999')
 const executionLabel = computed(() => isSimNow.value ? 'SimNow ' : isPaper.value ? '模拟' : '实盘')
 const feeSourceLabel = computed(() => isSimNow.value ? '模拟结算' : '柜台实收')
-const realizedFees = computed(() => trader.realizedTradeFees)
+const feeEstimate = computed(() => summarizeTradeFeesWithEstimate(trader.history))
 const strategyFees = computed(() => trader.strategyStatistics?.fee_reconciliation || {
   confirmed_count: 0, total_count: 0, commission_cents: null, net_pnl_cents: null,
 })
-const realizedNetComplete = computed(() => realizedFees.value.confirmed_count > 0 &&
-  realizedFees.value.confirmed_count === realizedFees.value.total_count)
+const realizedNetComplete = computed(() =>
+  feeEstimate.value.confirmed_count === feeEstimate.value.total_count)
+const netPnlLabel = computed(() => {
+  if (realizedNetComplete.value) return '累计净盈亏'
+  return feeEstimate.value.estimated_count > 0 ? '累计净盈亏（含预估）' : '已对账净盈亏'
+})
 
 function feeMoney(cents?: number | null): string {
   return cents == null ? '—' : (cents / 100).toLocaleString('zh-CN', { style: 'currency', currency: 'CNY' })
@@ -166,7 +171,36 @@ const currentStrategyOverviewItems = computed(() => {
 
 // 平仓流水分页与统计状态
 const historyPage = ref(1)
-const historyPageSize = ref(10)
+const historyPageSize = ref(20)
+
+// 活跃条件单池分页：一次只渲染一页卡片，避免数百条条件单同时挂载造成卡顿
+const conditionPage = ref(1)
+const conditionPageSize = ref(50)
+const conditionPageCount = computed(() =>
+  Math.max(1, Math.ceil(trader.conditionPool.length / conditionPageSize.value)))
+const pagedConditionPool = computed(() => {
+  const start = (conditionPage.value - 1) * conditionPageSize.value
+  return trader.conditionPool.slice(start, start + conditionPageSize.value)
+})
+const conditionRange = computed(() => {
+  const total = trader.conditionPool.length
+  if (!total) return { start: 0, end: 0 }
+  const start = (conditionPage.value - 1) * conditionPageSize.value + 1
+  return { start, end: Math.min(total, start + conditionPageSize.value - 1) }
+})
+const contentBoxRef = ref<HTMLElement | null>(null)
+
+function focusWaitingConfirmPage() {
+  if (!trader.waitingConfirmConditions.length) return
+  const waiting = new Set(trader.waitingConfirmConditions.map((row) => row.id))
+  const index = trader.conditionPool.findIndex((row) => waiting.has(row.id))
+  if (index >= 0) conditionPage.value = Math.floor(index / conditionPageSize.value) + 1
+}
+
+function onConditionPageChange(page: number) {
+  conditionPage.value = page
+  contentBoxRef.value?.scrollTo({ top: 0, behavior: 'smooth' })
+}
 const historyVersion = ref<string | null>(null)
 const showRevisionHistory = ref(false)
 const focusedRevision = ref<string>()
@@ -287,6 +321,7 @@ watch(() => trader.selectedInstanceId, () => {
   historyVersion.value = null
   showRevisionHistory.value = false
   historyPage.value = 1
+  conditionPage.value = 1
 })
 
 watch(historyVersion, () => { historyPage.value = 1 })
@@ -294,6 +329,14 @@ watch([() => versionFilteredHistory.value.length, historyPageSize], () => {
   const maxPage = Math.max(1, Math.ceil(versionFilteredHistory.value.length / historyPageSize.value))
   if (historyPage.value > maxPage) {
     historyPage.value = maxPage
+  }
+})
+
+// 条件单池随行情实时增删，条目减少时把页码夹回最后一页
+watch([() => trader.conditionPool.length, conditionPageSize], () => {
+  const maxPage = Math.max(1, Math.ceil(trader.conditionPool.length / conditionPageSize.value))
+  if (conditionPage.value > maxPage) {
+    conditionPage.value = maxPage
   }
 })
 
@@ -308,6 +351,7 @@ const filteredTotalPnl = computed(() => {
 const filteredFees = computed(() => summarizeTradeFees(versionFilteredHistory.value))
 watch(() => trader.activeTab, (tab) => {
   if (tab === 'orders') void trader.loadExecutionOrders(1)
+  if (tab === 'conditions') focusWaitingConfirmPage()
 })
 
 function onHeaderMouseDown(e: MouseEvent) {
@@ -522,6 +566,77 @@ async function handleConfirmEditNote() {
 }
 
 const showIncidentModal = ref(false)
+const showStrategyKpi = ref(false)
+const secondaryFilterCount = computed(() =>
+  (historyVersion.value ? 1 : 0) + (trader.filterEvaluation ? 1 : 0) + (trader.filterIncident ? 1 : 0),
+)
+function resetSecondaryFilters() {
+  historyVersion.value = null
+  trader.filterEvaluation = ''
+  trader.filterIncident = ''
+}
+
+const historyAllCollapsed = ref(false)
+const expandedHistoryIds = ref<Record<string, boolean>>({})
+function isHistoryExpanded(id: string): boolean {
+  return expandedHistoryIds.value[id] ?? !historyAllCollapsed.value
+}
+function toggleHistoryCard(id: string) {
+  expandedHistoryIds.value = {
+    ...expandedHistoryIds.value,
+    [id]: !isHistoryExpanded(id),
+  }
+}
+function toggleAllHistoryCards() {
+  historyAllCollapsed.value = !historyAllCollapsed.value
+  expandedHistoryIds.value = {}
+}
+
+const positionsAllCollapsed = ref(false)
+const expandedPositionKeys = ref<Record<string, boolean>>({})
+function positionCardKey(pos: { instrument_id: string; direction: string }): string {
+  return `${pos.instrument_id}_${pos.direction}`
+}
+function isPositionExpanded(key: string): boolean {
+  return expandedPositionKeys.value[key] ?? !positionsAllCollapsed.value
+}
+function togglePositionCard(key: string) {
+  expandedPositionKeys.value = {
+    ...expandedPositionKeys.value,
+    [key]: !isPositionExpanded(key),
+  }
+}
+function toggleAllPositionCards() {
+  positionsAllCollapsed.value = !positionsAllCollapsed.value
+  expandedPositionKeys.value = {}
+}
+
+function onCardHeadClick(event: MouseEvent, toggle: () => void) {
+  const target = event.target as HTMLElement | null
+  if (target?.closest('button, a, .signal-badge-btn, .pnl-tip-trigger, .rev-pill.is-clickable, input, select')) {
+    return
+  }
+  toggle()
+}
+
+function positionPriceMetrics(managed: LiveManagedPosition) {
+  const isLong = managed.direction === 'up'
+  const stopDelta = isLong
+    ? managed.current_stop_price - managed.fill_price
+    : managed.fill_price - managed.current_stop_price
+  const targetDelta = isLong
+    ? managed.target_price - managed.fill_price
+    : managed.fill_price - managed.target_price
+  const targetRr = managed.risk > 0 ? targetDelta / managed.risk : null
+  const fmtSignedPts = (v: number) => `${v >= 0 ? '+' : ''}${Number(v.toFixed(1))} 点`
+  return {
+    stopDelta,
+    stopDeltaText: fmtSignedPts(stopDelta),
+    targetDelta,
+    targetDeltaText: fmtSignedPts(targetDelta),
+    targetRrText: targetRr != null && Number.isFinite(targetRr) ? `RR ${targetRr.toFixed(2)}` : null,
+  }
+}
 const incidentTitle = ref('SimNow 服务异常')
 const incidentStartedAt = ref('')
 const incidentEndedAt = ref('')
@@ -618,7 +733,7 @@ async function submitExecutionIncident() {
 }
 
 const showAssessmentModal = ref(false)
-const assessmentTarget = ref<{ kind: 'order' | 'position'; id: string; label: string } | null>(null)
+const assessmentTarget = ref<{ kind: 'order' | 'position' | 'trade'; id: string; label: string } | null>(null)
 const targetExecutionClass = ref<ExecutionClass>('normal')
 const targetEvaluationStatus = ref<EvaluationStatus>('included')
 const targetIncidentId = ref<string | null>(null)
@@ -626,7 +741,7 @@ const targetAssessmentNote = ref('')
 const assessmentSubmitting = ref(false)
 
 function openAssessmentModal(
-  kind: 'order' | 'position',
+  kind: 'order' | 'position' | 'trade',
   item: { execution_assessment?: import('../types').ExecutionAssessment | null; is_manual?: boolean | null },
   id: string,
   label: string,
@@ -1470,16 +1585,33 @@ function getSlippageInfo(fillPrice: number, plannedPrice?: number | null, direct
         </div>
         <div class="kpi-divider" />
         <div v-if="!isPaper" class="kpi-box">
-          <span class="kpi-name">{{ realizedNetComplete ? '累计净盈亏' : '已对账净盈亏' }}</span>
+          <span class="kpi-name">
+            {{ netPnlLabel }}
+            <n-tooltip trigger="hover" placement="top" :style="{ maxWidth: '380px' }">
+              <template #trigger>
+                <n-icon :component="InfoCircle" size="13" class="kpi-name-tip" />
+              </template>
+              <div class="fee-estimate-tip">
+                <div class="fee-estimate-tip-title">净盈亏与对账明细（{{ feeSourceLabel }}）</div>
+                <div>· 合计：毛盈亏 {{ formatPnlAmount(trader.totalRealizedPnlAmount, { decimals: 2 }) }}，手续费 {{ feeMoney(feeEstimate.combined_commission_cents) }}<template v-if="feeEstimate.estimated_count > 0">（含预估 {{ feeMoney(feeEstimate.estimated_commission_cents) }}）</template></div>
+                <div>· 已对账 {{ feeEstimate.confirmed_count }} / {{ feeEstimate.total_count }} 笔：实收净额 {{ netMoney(feeEstimate.net_pnl_cents) }}。</div>
+                <div v-if="feeEstimate.estimated_count">
+                  · 预估 {{ feeEstimate.estimated_count }} 笔：结算单尚未返回，按同品种已对账“手续费/手”均值估算，净额 {{ netMoney(feeEstimate.estimated_net_pnl_cents) }}。
+                </div>
+                <div v-if="feeEstimate.unestimated_count">
+                  · {{ feeEstimate.unestimated_count }} 笔缺少同品种对账样本，暂未计入。
+                </div>
+                <div v-if="!realizedNetComplete">· 结算单返回后自动替换为实收金额，预估值会被修正。</div>
+              </div>
+            </n-tooltip>
+          </span>
           <span class="kpi-num font-num"
-            :class="realizedFees.net_pnl_cents == null ? '' : realizedFees.net_pnl_cents >= 0 ? 'is-up' : 'is-down'">
-            {{ netMoney(realizedFees.net_pnl_cents) }}
+            :class="feeEstimate.combined_net_pnl_cents == null ? '' : feeEstimate.combined_net_pnl_cents >= 0 ? 'is-up' : 'is-down'">
+            {{ netMoney(feeEstimate.combined_net_pnl_cents) }}
           </span>
           <span class="kpi-sub">
-            毛盈亏 {{ formatPnlAmount(trader.totalRealizedPnlAmount, { decimals: 2 }) }}
-            · 手续费 {{ feeMoney(realizedFees.commission_cents) }}
+            毛 {{ formatPnlAmount(trader.totalRealizedPnlAmount, { decimals: 2 }) }} · 费 {{ feeMoney(feeEstimate.combined_commission_cents) }}
           </span>
-          <span class="kpi-sub">已对账 {{ realizedFees.confirmed_count }} / {{ realizedFees.total_count }} 笔 · {{ feeSourceLabel }}</span>
         </div>
         <div v-else class="kpi-box">
           <span class="kpi-name">模拟平仓毛盈亏</span>
@@ -1512,8 +1644,21 @@ function getSlippageInfo(fillPrice: number, plannedPrice?: number | null, direct
           </span>
           <span class="kpi-sub">获利金额/亏损金额</span>
         </div>
+        <!--
+        <button type="button" class="kpi-scope-side-btn" @click="showStrategyKpi = !showStrategyKpi">
+          <span class="kpi-scope-side-label">{{ showStrategyKpi ? '收起策略口径' : '策略净口径' }}</span>
+          <span
+            v-if="(trader.executionQualitySummary?.excluded_count || 0) > 0 || (trader.executionQualitySummary?.unreviewed_count || 0) > 0"
+            class="kpi-scope-chip"
+          >
+            排除 {{ trader.executionQualitySummary?.excluded_count || 0 }}
+          </span>
+          <span class="kpi-scope-arrow">{{ showStrategyKpi ? '▴' : '▾' }}</span>
+        </button>
+        -->
       </div>
-      <div class="live-kpi-bar strategy-kpi-bar">
+      <!--
+      <div v-if="showStrategyKpi" class="live-kpi-bar strategy-kpi-bar">
         <div class="kpi-box">
           <span class="kpi-name">策略有效样本</span>
           <span class="kpi-num font-num">{{ trader.strategyStatistics?.total_trades || 0 }} <span class="unit">笔</span></span>
@@ -1551,6 +1696,7 @@ function getSlippageInfo(fillPrice: number, plannedPrice?: number | null, direct
           <span class="kpi-sub">仅统计纳入评估样本</span>
         </div>
       </div>
+      -->
     </header>
 
     <!-- 4. 核心工作区分组标签页 -->
@@ -1615,6 +1761,13 @@ function getSlippageInfo(fillPrice: number, plannedPrice?: number | null, direct
         </n-button>
       </div>
 
+      <!-- 仅在持仓页显示的展开/收起按钮 -->
+      <div v-if="trader.activeTab === 'positions' && trader.combinedPositions.length > 0" class="history-filter">
+        <n-button size="small" secondary @click="toggleAllPositionCards">
+          {{ positionsAllCollapsed ? '全部展开' : '全部收起' }}
+        </n-button>
+      </div>
+
       <!-- 仅在流水页显示的过滤器 -->
       <div v-if="trader.activeTab === 'history'" class="history-filter">
         <TradePnlCalendarPopover
@@ -1631,18 +1784,45 @@ function getSlippageInfo(fillPrice: number, plannedPrice?: number | null, direct
           placeholder="筛选平仓原因"
           style="width: 170px"
         />
-        <n-select v-model:value="historyVersion" :options="revisionOptions" clearable size="small"
-          placeholder="全部策略版本" aria-label="按策略版本筛选平仓" style="width: 215px" />
-        <n-select v-model:value="trader.filterEvaluation" :options="evaluationFilterOptions" size="small"
-          placeholder="全部评估状态" style="width: 160px" />
-        <n-select v-model:value="trader.filterIncident" :options="incidentFilterOptions" size="small"
-          placeholder="全部事故" style="width: 190px" />
-        <n-button size="small" type="warning" secondary @click="showIncidentModal = true">登记执行事故</n-button>
+        <n-popover trigger="click" placement="bottom-end" :width="260">
+          <template #trigger>
+            <n-button size="small" :type="secondaryFilterCount > 0 ? 'primary' : 'default'" secondary>
+              筛选与事故
+              <n-badge v-if="secondaryFilterCount > 0" :value="secondaryFilterCount" type="info" style="margin-left: 6px" />
+            </n-button>
+          </template>
+          <div class="history-more-popover">
+            <div class="popover-field">
+              <span class="popover-lbl">策略版本</span>
+              <n-select v-model:value="historyVersion" :options="revisionOptions" clearable size="small"
+                placeholder="全部策略版本" aria-label="按策略版本筛选平仓" />
+            </div>
+            <div class="popover-field">
+              <span class="popover-lbl">评估状态</span>
+              <n-select v-model:value="trader.filterEvaluation" :options="evaluationFilterOptions" size="small"
+                placeholder="全部评估状态" />
+            </div>
+            <div class="popover-field">
+              <span class="popover-lbl">执行事故</span>
+              <n-select v-model:value="trader.filterIncident" :options="incidentFilterOptions" size="small"
+                placeholder="全部事故" />
+            </div>
+            <div class="popover-actions">
+              <n-button v-if="secondaryFilterCount > 0" size="small" text @click="resetSecondaryFilters">重置筛选</n-button>
+              <n-button size="small" type="warning" secondary style="margin-left: auto" @click="showIncidentModal = true">
+                登记执行事故
+              </n-button>
+            </div>
+          </div>
+        </n-popover>
+        <n-button size="small" secondary @click="toggleAllHistoryCards">
+          {{ historyAllCollapsed ? '全部展开' : '全部收起' }}
+        </n-button>
       </div>
     </div>
 
     <!-- 5. 视图主体内容区（浅色背景卡片流） -->
-    <main class="trader-content-box">
+    <main ref="contentBoxRef" class="trader-content-box">
       <section v-if="trader.activeTab === 'comparison'" class="tab-pane">
         <RetracementShadowPanel />
         <template v-if="trader.currentStrategy?.strategy_id === 'n_p3_v1'">
@@ -1665,80 +1845,92 @@ function getSlippageInfo(fillPrice: number, plannedPrice?: number | null, direct
           <n-empty description="当前账户与策略没有在手持仓" />
         </div>
 
-        <div v-else class="cards-grid">
-          <div
-            v-for="pos in trader.combinedPositions"
-            :key="`${pos.instrument_id}_${pos.direction}`"
-            class="pos-card"
-            :class="pos.direction === 'buy' || pos.direction === 'up' ? 'border-up' : 'border-down'"
-          >
-            <div class="pos-card-head">
-              <div class="head-left">
-                <span class="inst-name">{{ getInstrumentName(pos.instrument_id) }}</span>
-                <span class="inst-code font-num">({{ pos.instrument_id }})</span>
-                <n-tag
-                  :type="pos.direction === 'buy' || pos.direction === 'up' ? 'error' : 'success'"
-                  size="small"
-                  round
-                >
-                  <template #icon>
-                    <n-icon :component="pos.direction === 'buy' || pos.direction === 'up' ? ArrowUp : ArrowDown" />
-                  </template>
-                  {{ dirLabel(pos.direction) }}
-                </n-tag>
-                <n-tag size="small" type="info">
-                  在手 {{ pos.position }} 手 (今仓 {{ pos.today_position }} / 昨仓 {{ pos.yd_position }})
-                </n-tag>
-                <n-tag v-if="!pos.managed" size="small" type="default">
-                  账户直接持仓
-                </n-tag>
-                <n-button
-                  v-for="[key, lots] in positionRevisions.byContract.get(pos.instrument_id.toLowerCase() + ':' +
-                    (pos.direction === 'up' || pos.direction === 'buy' ? 'buy' : 'sell')) || []"
-                  :key="key" size="small" text type="info" :disabled="!revisionByKey.has(key)" @click="openRevisions(key)"
-                >{{ revisionLabels[key] || '版本待核' }} · {{ lots }} 手</n-button>
+        <template v-else>
+          <div class="cards-grid">
+            <div
+              v-for="pos in trader.combinedPositions"
+              :key="positionCardKey(pos)"
+              class="pos-card"
+              :class="pos.direction === 'buy' || pos.direction === 'up' ? 'border-up' : 'border-down'"
+            >
+              <div class="pos-card-head" @click="onCardHeadClick($event, () => togglePositionCard(positionCardKey(pos)))">
+                <div class="head-left">
+                  <span class="inst-name">{{ getInstrumentName(pos.instrument_id) }}</span>
+                  <span class="inst-code font-num">({{ pos.instrument_id }})</span>
+                  <n-tag
+                    :type="pos.direction === 'buy' || pos.direction === 'up' ? 'error' : 'success'"
+                    size="small"
+                    round
+                  >
+                    <template #icon>
+                      <n-icon :component="pos.direction === 'buy' || pos.direction === 'up' ? ArrowUp : ArrowDown" />
+                    </template>
+                    {{ dirLabel(pos.direction) }}
+                  </n-tag>
+                  <n-tag size="small" type="info">
+                    在手 {{ pos.position }} 手 (今仓 {{ pos.today_position }} / 昨仓 {{ pos.yd_position }})
+                  </n-tag>
+                  <n-tag v-if="!pos.managed" size="small" type="default">
+                    账户直接持仓
+                  </n-tag>
+                  <button
+                    v-for="[key] in positionRevisions.byContract.get(pos.instrument_id.toLowerCase() + ':' +
+                      (pos.direction === 'up' || pos.direction === 'buy' ? 'buy' : 'sell')) || []"
+                    :key="key"
+                    type="button"
+                    class="rev-pill"
+                    :class="{ 'is-clickable': revisionByKey.has(key) }"
+                    :disabled="!revisionByKey.has(key)"
+                    @click="openRevisions(key)"
+                  >
+                    {{ revisionLabels[key] || '版本待核' }}
+                  </button>
 
-                <!-- 关联预警信号标签 (点击直达主窗口K线复盘打点) -->
-                <n-tag
-                  v-if="trader.resolveEventId(pos.managed)"
-                  size="small"
-                  type="info"
-                  round
-                  class="signal-badge-btn"
-                  @click="openActiveChart(pos.managed?.symbol || pos.instrument_id)"
-                >
-                  <template #icon><n-icon :component="Bolt" /></template>
-                  Event #{{ trader.resolveEventId(pos.managed) }}
-                  <n-icon :component="ExternalLink" size="12" style="margin-left: 3px" />
-                </n-tag>
-                <span v-if="trader.resolveScore(pos.managed)" class="score-badge">
-                  评分 {{ trader.resolveScore(pos.managed)?.toFixed(2) }}
-                </span>
-                <n-tag v-if="pos.managed?.execution_assessment" size="small"
-                  :type="assessmentBadge(pos.managed).type">
-                  {{ assessmentBadge(pos.managed).text }}
-                </n-tag>
-                <n-button v-if="pos.managed" size="tiny" text type="primary"
-                  @click="openAssessmentModal('position', pos.managed, pos.managed.id, pos.instrument_id)">
-                  修改归因
-                </n-button>
+                  <!-- 关联预警信号标签 (点击直达主窗口K线复盘打点) -->
+                  <n-tag
+                    v-if="trader.resolveEventId(pos.managed)"
+                    size="small"
+                    type="info"
+                    round
+                    class="signal-badge-btn"
+                    @click="openActiveChart(pos.managed?.symbol || pos.instrument_id)"
+                  >
+                    <template #icon><n-icon :component="Bolt" /></template>
+                    Event #{{ trader.resolveEventId(pos.managed) }}
+                    <n-icon :component="ExternalLink" size="12" style="margin-left: 3px" />
+                  </n-tag>
+                  <span
+                    v-if="trader.resolveScore(pos.managed) != null || trader.resolveV3Score(pos.managed) != null"
+                    class="score-badge"
+                  >
+                    <template v-if="trader.resolveScore(pos.managed) != null">评分 {{ trader.resolveScore(pos.managed)?.toFixed(2) }}</template>
+                    <span v-if="trader.resolveScore(pos.managed) != null && trader.resolveV3Score(pos.managed) != null" class="score-sep">|</span>
+                    <span v-if="trader.resolveV3Score(pos.managed) != null" class="score-v3">V3 {{ trader.resolveV3Score(pos.managed)?.toFixed(1) }}</span>
+                  </span>
+                  <n-tag
+                    v-if="pos.managed?.execution_assessment && ((pos.managed.execution_assessment.execution_class || 'normal') !== 'normal' || pos.managed.execution_assessment.evaluation_status === 'excluded')"
+                    size="small"
+                    :type="assessmentBadge(pos.managed).type"
+                  >
+                    {{ assessmentBadge(pos.managed).text }}
+                  </n-tag>
+                </div>
+
+                <div class="head-right">
+                  <span
+                    class="pos-profit-pill font-num"
+                    :class="(pos.position_profit ?? 0) >= 0 ? 'is-up' : 'is-down'"
+                  >
+                    浮盈 {{ (pos.position_profit ?? 0) >= 0 ? '+' : '' }}{{ pos.position_profit != null ? Number(pos.position_profit).toFixed(2) : '0.00' }} 元{{ pos.profit_is_estimated ? '（估）' : '' }}
+                  </span>
+                  <span v-if="pos.managed?.lot1_closed" class="lot1-tag">
+                    <n-icon :component="Check" size="14" /> 第一手已在 +1.0R 平仓锁定保本
+                  </span>
+                  <span v-if="pos.managed" class="held-bars">已持仓 {{ pos.managed.bars_held }} 根K线</span>
+                </div>
               </div>
 
-              <div class="head-right">
-                <span
-                  class="pos-profit-pill font-num"
-                  :class="(pos.position_profit ?? 0) >= 0 ? 'is-up' : 'is-down'"
-                >
-                  浮盈 {{ (pos.position_profit ?? 0) >= 0 ? '+' : '' }}{{ pos.position_profit != null ? Number(pos.position_profit).toFixed(2) : '0.00' }} 元{{ pos.profit_is_estimated ? '（估）' : '' }}
-                </span>
-                <span v-if="pos.managed?.lot1_closed" class="lot1-tag">
-                  <n-icon :component="Check" size="14" /> 第一手已在 +1.0R 平仓锁定保本
-                </span>
-                <span v-if="pos.managed" class="held-bars">已持仓 {{ pos.managed.bars_held }} 根K线</span>
-              </div>
-            </div>
-
-            <div class="pos-card-body">
+              <div v-if="isPositionExpanded(positionCardKey(pos))" class="pos-card-body">
               <!-- 信号拟定 vs 实际开仓成交对比栏 (包含预警时间、触价时间、报单时间、成交时间) -->
               <div v-if="pos.managed" class="exec-plan-bar">
                 <div class="plan-item">
@@ -1803,6 +1995,13 @@ function getSlippageInfo(fillPrice: number, plannedPrice?: number | null, direct
                   <span class="cell-val font-num">
                     {{ pos.managed ? fmtPrice(pos.managed.fill_price) : fmtPrice(pos.avg_price) }}
                   </span>
+                  <span
+                    v-if="pos.managed"
+                    class="flow-sub-meta font-num"
+                    :class="getSlippageInfo(pos.managed.fill_price, trader.resolvePlannedEntryPrice(pos.managed), pos.managed.direction, pos.instrument_id)?.isAdverse ? 'slip-adverse' : 'slip-favorable'"
+                  >
+                    {{ getSlippageInfo(pos.managed.fill_price, trader.resolvePlannedEntryPrice(pos.managed), pos.managed.direction, pos.instrument_id)?.label || '零滑点' }}
+                  </span>
                 </div>
                 <div class="flow-arrow">➔</div>
                 <div class="flow-cell" :class="pos.managed ? 'highlight-stop' : ''">
@@ -1817,8 +2016,8 @@ function getSlippageInfo(fillPrice: number, plannedPrice?: number | null, direct
                   >
                     {{ pos.position_profit >= 0 ? '+' : '' }}{{ pos.position_profit.toFixed(2) }}{{ pos.profit_is_estimated ? '（估算）' : '（柜台）' }}
                   </span>
-                  <span v-if="pos.managed" class="stop-nature-tag" :class="pos.managed.lot1_closed ? 'is-breakeven' : ''">
-                    {{ pos.managed.lot1_closed ? (pos.managed.trailing_grade > 1 ? '连续追踪 · 最高浮盈回撤0.8R' : '成本线保本 · 1.6R起连续追踪') : '初始硬止损' }}
+                  <span v-if="pos.managed" class="flow-sub-meta font-num">
+                    {{ positionPriceMetrics(pos.managed).stopDeltaText }} · {{ pos.managed.lot1_closed ? (pos.managed.trailing_grade > 1 ? '连续追踪 · 最高浮盈回撤0.8R' : '成本线保本 · 1.6R起连续追踪') : '初始硬止损' }}
                   </span>
                 </div>
                 <div class="flow-arrow">➔</div>
@@ -1826,6 +2025,9 @@ function getSlippageInfo(fillPrice: number, plannedPrice?: number | null, direct
                   <span class="cell-label">{{ pos.managed ? '形态第一目标位' : '占用保证金 (元)' }}</span>
                   <span class="cell-val font-num">
                     {{ pos.managed ? fmtPrice(pos.managed.target_price) : (pos.margin != null ? Number(pos.margin).toLocaleString('zh-CN', { minimumFractionDigits: 2 }) : '0.00') }}
+                  </span>
+                  <span v-if="pos.managed" class="flow-sub-meta font-num is-up">
+                    {{ positionPriceMetrics(pos.managed).targetDeltaText }}<template v-if="positionPriceMetrics(pos.managed).targetRrText"> · {{ positionPriceMetrics(pos.managed).targetRrText }}</template>
                   </span>
                 </div>
               </div>
@@ -1853,23 +2055,30 @@ function getSlippageInfo(fillPrice: number, plannedPrice?: number | null, direct
                   <span class="lbl">单笔风险 (1.0R)</span>
                   <span class="val">{{ pos.managed.risk.toFixed(1) }} 点</span>
                 </div>
+                <div v-if="pos.managed" class="pos-inline-actions">
+                  <n-button
+                    size="tiny"
+                    quaternary
+                    style="color: #64748b;"
+                    @click="openAssessmentModal('position', pos.managed, pos.managed.id, pos.instrument_id)"
+                  >
+                    修改归因
+                  </n-button>
+                  <n-button
+                    size="tiny"
+                    type="warning"
+                    secondary
+                    @click="openManualCloseModal(pos)"
+                  >
+                    <template #icon><n-icon :component="AlertTriangle" /></template>
+                    主观平仓
+                  </n-button>
+                </div>
               </div>
-
-              <!-- 主观操作控制区 -->
-              <div v-if="pos.managed" class="pos-card-footer">
-                <n-button
-                  size="small"
-                  type="warning"
-                  secondary
-                  @click="openManualCloseModal(pos)"
-                >
-                  <template #icon><n-icon :component="AlertTriangle" /></template>
-                  主观平仓
-                </n-button>
               </div>
             </div>
           </div>
-        </div>
+        </template>
       </section>
 
       <!-- B. 活跃条件单标签页 -->
@@ -1904,12 +2113,13 @@ function getSlippageInfo(fillPrice: number, plannedPrice?: number | null, direct
         </div>
 
         <div v-else class="cards-grid">
-          <div v-if="trader.filteredConditions.length" class="condition-pool-summary">
+          <div class="condition-pool-summary">
             活跃条件单 {{ trader.activeConditions.length }} 条 · 准入过滤 {{ trader.filteredConditions.length }} 条
-            <span>过滤记录仅供查看，不会报单</span>
+            <span v-if="conditionPageCount > 1">第 {{ conditionPage }} / {{ conditionPageCount }} 页 · 每页 {{ conditionPageSize }} 条</span>
+            <span v-if="trader.filteredConditions.length">过滤记录仅供查看，不会报单</span>
           </div>
           <div
-            v-for="cond in trader.conditionPool"
+            v-for="cond in pagedConditionPool"
             :key="cond.id"
             class="cond-card"
             :class="[
@@ -1955,7 +2165,13 @@ function getSlippageInfo(fillPrice: number, plannedPrice?: number | null, direct
                   策略信号 {{ cond.signal_key || cond.origin?.signal_id }}
                   <n-icon :component="ExternalLink" size="12" style="margin-left: 3px" />
                 </n-tag>
-                <span class="score-badge">评分 {{ Number.isFinite(cond.score) ? cond.score.toFixed(2) : '—' }}</span>
+                <span class="score-badge">
+                  评分 {{ Number.isFinite(cond.score) ? cond.score.toFixed(2) : '—' }}
+                  <template v-if="trader.resolveV3Score(cond) != null">
+                    <span class="score-sep">|</span>
+                    <span class="score-v3">V3 {{ trader.resolveV3Score(cond)?.toFixed(1) }}</span>
+                  </template>
+                </span>
               </div>
 
               <div class="head-right">
@@ -2074,6 +2290,18 @@ function getSlippageInfo(fillPrice: number, plannedPrice?: number | null, direct
               </div>
             </div>
           </div>
+
+          <div v-if="conditionPageCount > 1" class="condition-pool-footer">
+            <span class="condition-pool-range font-num">
+              {{ conditionRange.start }}–{{ conditionRange.end }} / 共 {{ trader.conditionPool.length }} 条
+            </span>
+            <n-pagination
+              :page="conditionPage"
+              :page-size="conditionPageSize"
+              :item-count="trader.conditionPool.length"
+              @update:page="onConditionPageChange"
+            />
+          </div>
         </div>
       </section>
 
@@ -2163,14 +2391,19 @@ function getSlippageInfo(fillPrice: number, plannedPrice?: number | null, direct
             class="history-card"
             :class="rec.r_multiple > 0 ? 'hist-win' : rec.r_multiple < 0 ? 'hist-loss' : 'hist-breakeven'"
           >
-            <div class="hist-card-head">
+            <div class="hist-card-head" @click="onCardHeadClick($event, () => toggleHistoryCard(rec.id))">
               <div class="head-left">
                 <span class="hist-inst">{{ getInstrumentName(rec.instrument_id) }}</span>
                 <span class="hist-code font-num">({{ rec.instrument_id }})</span>
-                <n-button size="small" text type="info" :disabled="!revisionByKey.has(tradeRevision(rec))"
-                  @click="openRevisions(tradeRevision(rec))">
+                <button
+                  type="button"
+                  class="rev-pill"
+                  :class="{ 'is-clickable': revisionByKey.has(tradeRevision(rec)) }"
+                  :disabled="!revisionByKey.has(tradeRevision(rec))"
+                  @click="openRevisions(tradeRevision(rec))"
+                >
                   {{ revisionLabels[tradeRevision(rec)] || '版本待核' }}
-                </n-button>
+                </button>
                 <span class="hist-dir" :class="rec.direction === 'up' ? 'is-up' : 'is-down'">
                   {{ dirLabel(rec.direction) }} {{ rec.volume }} 手
                 </span>
@@ -2180,7 +2413,11 @@ function getSlippageInfo(fillPrice: number, plannedPrice?: number | null, direct
                 >
                   {{ exitReasonBadge(rec.exit_reason).text }}
                 </n-tag>
-                <n-tag size="small" :type="assessmentBadge(rec).type">
+                <n-tag
+                  v-if="(rec.execution_assessment?.execution_class || 'normal') !== 'normal' || rec.execution_assessment?.evaluation_status === 'excluded'"
+                  size="small"
+                  :type="assessmentBadge(rec).type"
+                >
                   {{ assessmentBadge(rec).text }} · {{ rec.execution_assessment?.evaluation_status === 'excluded' ? '不计评估' : '计入评估' }}
                 </n-tag>
                 <!-- 关联预警信号标签 (点击直达主窗口K线复盘打点) -->
@@ -2196,28 +2433,46 @@ function getSlippageInfo(fillPrice: number, plannedPrice?: number | null, direct
                   Event #{{ trader.resolveEventId(rec) }}
                   <n-icon :component="ExternalLink" size="12" style="margin-left: 3px" />
                 </n-tag>
-                <span v-if="trader.resolveScore(rec)" class="score-badge">
-                  评分 {{ trader.resolveScore(rec)?.toFixed(2) }}
+                <span
+                  v-if="trader.resolveScore(rec) != null || trader.resolveV3Score(rec) != null"
+                  class="score-badge"
+                >
+                  <template v-if="trader.resolveScore(rec) != null">评分 {{ trader.resolveScore(rec)?.toFixed(2) }}</template>
+                  <span v-if="trader.resolveScore(rec) != null && trader.resolveV3Score(rec) != null" class="score-sep">|</span>
+                  <span v-if="trader.resolveV3Score(rec) != null" class="score-v3">V3 {{ trader.resolveV3Score(rec)?.toFixed(1) }}</span>
                 </span>
               </div>
 
               <div class="head-right history-pnl-values font-num">
-                <span class="pnl-amount" :class="getTradeRecordPnl(rec) >= 0 ? 'is-up' : 'is-down'">
-                  <span v-if="!isPaper" class="fee-inline-label">毛盈亏</span>
+                <span class="head-exit-ts" title="平仓时间">{{ formatTradeDateTime(rec.exit_ts) }}</span>
+                <n-tooltip v-if="!isPaper" trigger="hover" placement="top-end">
+                  <template #trigger>
+                    <span
+                      v-if="rec.fee_reconciliation?.commission_cents != null || rec.fee_reconciliation?.net_pnl_cents != null"
+                      class="pnl-amount pnl-tip-trigger"
+                      :class="rec.fee_reconciliation?.net_pnl_cents == null ? '' : rec.fee_reconciliation.net_pnl_cents >= 0 ? 'is-up' : 'is-down'"
+                    >
+                      {{ netMoney(rec.fee_reconciliation?.net_pnl_cents) }}
+                    </span>
+                    <span
+                      v-else
+                      class="pnl-amount pnl-tip-trigger"
+                      :class="getTradeRecordPnl(rec) >= 0 ? 'is-up' : 'is-down'"
+                    >
+                      {{ formatPnlAmount(getTradeRecordPnl(rec), { decimals: 2 }) }}
+                      <n-icon :component="Clock" size="13" class="fee-pending-icon" />
+                    </span>
+                  </template>
+                  <div class="fee-tooltip-box">
+                    <div class="fee-tip-row"><span>毛盈亏</span><span>{{ formatPnlAmount(getTradeRecordPnl(rec), { decimals: 2 }) }}</span></div>
+                    <div class="fee-tip-row"><span>总手续费</span><span>{{ feeMoney(rec.fee_reconciliation?.commission_cents) }}</span></div>
+                    <div class="fee-tip-row"><span>开仓分摊 / 平仓</span><span>{{ feeMoney(rec.fee_reconciliation?.open_fee_cents) }} / {{ feeMoney(rec.fee_reconciliation?.close_fee_cents) }}</span></div>
+                    <div class="fee-tip-row"><span>净盈亏</span><span>{{ netMoney(rec.fee_reconciliation?.net_pnl_cents) }}</span></div>
+                    <div class="fee-tip-row"><span>结算状态</span><span>{{ settlementStatus(rec) }} · {{ settlementDay(rec) }}</span></div>
+                  </div>
+                </n-tooltip>
+                <span v-else class="pnl-amount" :class="getTradeRecordPnl(rec) >= 0 ? 'is-up' : 'is-down'">
                   {{ formatPnlAmount(getTradeRecordPnl(rec), { decimals: 2 }) }}
-                </span>
-                <template v-if="!isPaper">
-                  <span class="history-fee"><span class="fee-inline-label">手续费</span>
-                    {{ feeMoney(rec.fee_reconciliation?.commission_cents) }}
-                  </span>
-                  <span class="pnl-amount"
-                    :class="rec.fee_reconciliation?.net_pnl_cents == null ? '' : rec.fee_reconciliation.net_pnl_cents >= 0 ? 'is-up' : 'is-down'">
-                    <span class="fee-inline-label">净盈亏</span>
-                    {{ netMoney(rec.fee_reconciliation?.net_pnl_cents) }}
-                  </span>
-                </template>
-                <span class="pnl-pts" :class="rec.realized_pnl_pts >= 0 ? 'is-up' : 'is-down'">
-                  {{ formatPnlPoints(rec.realized_pnl_pts) }}
                 </span>
                 <span class="pnl-r" :class="rec.r_multiple >= 0 ? 'is-up' : 'is-down'">
                   {{ formatRMultiple(rec.r_multiple) }}
@@ -2225,15 +2480,7 @@ function getSlippageInfo(fillPrice: number, plannedPrice?: number | null, direct
               </div>
             </div>
 
-            <div class="hist-card-body">
-              <details v-if="!isPaper" class="history-fee-details">
-                <summary>手续费明细 · {{ settlementStatus(rec) }}</summary>
-                <div class="history-fee-lines">
-                  <span>开仓费分摊 {{ feeMoney(rec.fee_reconciliation?.open_fee_cents) }}</span>
-                  <span>平仓费 {{ feeMoney(rec.fee_reconciliation?.close_fee_cents) }}</span>
-                  <span>结算交易日 {{ settlementDay(rec) }}</span>
-                </div>
-              </details>
+            <div v-if="isHistoryExpanded(rec.id)" class="hist-card-body">
               <!-- 全流程执行时间线 (预警拟定 -> 突破开仓 -> 动态平仓) -->
               <div class="hist-full-timeline">
                 <!-- 阶段1: 预警拟定 -->
@@ -2311,6 +2558,10 @@ function getSlippageInfo(fillPrice: number, plannedPrice?: number | null, direct
                   </div>
                   <div class="node-content">
                     <div class="node-field">
+                      <span class="field-lbl">实际平仓时间</span>
+                      <span class="field-val font-num">{{ formatTradeDateTime(rec.exit_ts) }}</span>
+                    </div>
+                    <div class="node-field">
                       <span class="field-lbl">实际平仓价格</span>
                       <span class="field-val font-num font-bold">{{ fmtPrice(rec.exit_price) }}</span>
                     </div>
@@ -2323,6 +2574,10 @@ function getSlippageInfo(fillPrice: number, plannedPrice?: number | null, direct
                       <span class="field-val font-num font-bold" :class="rec.realized_pnl_pts >= 0 ? 'is-up' : 'is-down'">
                         {{ formatPnlPoints(rec.realized_pnl_pts) }} ({{ formatRMultiple(rec.r_multiple) }})
                       </span>
+                    </div>
+                    <div class="node-field">
+                      <span class="field-lbl">持仓耗时</span>
+                      <span class="field-val font-num">{{ rec.bars_held }} 根K线</span>
                     </div>
                   </div>
                 </div>
@@ -2345,8 +2600,15 @@ function getSlippageInfo(fillPrice: number, plannedPrice?: number | null, direct
                 <n-button
                   size="tiny"
                   quaternary
+                  style="margin-left: auto; color: #64748b;"
+                  @click="openAssessmentModal('trade', rec, rec.id, rec.instrument_id)"
+                >
+                  执行归因
+                </n-button>
+                <n-button
+                  size="tiny"
+                  quaternary
                   type="primary"
-                  style="margin-left: auto;"
                   @click="openEditNoteModal(rec)"
                 >
                   <template #icon><n-icon :component="Pencil" /></template>
@@ -2391,7 +2653,7 @@ function getSlippageInfo(fillPrice: number, plannedPrice?: number | null, direct
               v-model:page-size="historyPageSize"
               :item-count="versionFilteredHistory.length"
               show-size-picker
-              :page-sizes="[10, 20, 50, 100]"
+              :page-sizes="[20, 50, 100]"
               size="medium"
             />
           </div>
@@ -3387,9 +3649,157 @@ function getSlippageInfo(fillPrice: number, plannedPrice?: number | null, direct
 }
 
 .strategy-kpi-bar {
-  margin-top: 8px;
+  margin-top: 6px;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
   background: #f8fafc;
   border-color: #cbd5e1;
+}
+
+.kpi-scope-side-btn {
+  display: inline-flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  background: #f8fafc;
+  border: 1px solid #e2e8f0;
+  border-radius: 6px;
+  padding: 6px 10px;
+  font-size: 11px;
+  font-weight: 600;
+  color: #475569;
+  cursor: pointer;
+  transition: all 0.15s ease;
+  white-space: nowrap;
+}
+
+.kpi-scope-side-btn:hover {
+  color: #0f172a;
+  background: #f1f5f9;
+  border-color: #cbd5e1;
+}
+
+.kpi-scope-side-label {
+  line-height: 1.2;
+}
+
+.positions-toolbar {
+  display: flex;
+  justify-content: flex-end;
+  margin-bottom: 8px;
+}
+
+.pos-inline-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+}
+
+.flow-sub-meta {
+  font-size: 11px;
+  color: #64748b;
+  margin-top: 2px;
+  line-height: 1.3;
+}
+
+.collapse-chevron-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  border: 1px solid #e2e8f0;
+  background: #f8fafc;
+  color: #64748b;
+  border-radius: 4px;
+  font-size: 12px;
+  cursor: pointer;
+  margin-left: 8px;
+  transition: all 0.15s ease;
+}
+
+.collapse-chevron-btn:hover {
+  background: #f1f5f9;
+  color: #0f172a;
+  border-color: #cbd5e1;
+}
+
+.head-exit-ts {
+  font-size: 12px;
+  color: #64748b;
+  margin-right: 12px;
+}
+
+.pnl-tip-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  cursor: help;
+}
+
+.fee-pending-icon {
+  color: #94a3b8;
+  opacity: 0.85;
+  flex-shrink: 0;
+}
+
+.fee-tooltip-box {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 200px;
+  font-size: 12px;
+}
+
+.fee-tip-row {
+  display: flex;
+  justify-content: space-between;
+  gap: 16px;
+}
+
+.fee-tip-row span:first-child {
+  color: #94a3b8;
+}
+
+.kpi-scope-chip {
+  font-size: 10px;
+  font-weight: 600;
+  color: #b45309;
+  background: #fef3c7;
+  padding: 0 6px;
+  border-radius: 999px;
+  line-height: 1.5;
+}
+
+.kpi-scope-arrow {
+  font-size: 10px;
+  opacity: 0.75;
+}
+
+.history-more-popover {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.popover-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.popover-lbl {
+  font-size: 11px;
+  font-weight: 600;
+  color: #64748b;
+}
+
+.popover-actions {
+  display: flex;
+  align-items: center;
+  padding-top: 6px;
+  border-top: 1px solid #f1f5f9;
 }
 
 .kpi-box {
@@ -3403,6 +3813,23 @@ function getSlippageInfo(fillPrice: number, plannedPrice?: number | null, direct
   font-size: 11px;
   font-weight: 600;
   color: #64748b;
+}
+
+.kpi-name-tip {
+  margin-left: 3px;
+  color: #94a3b8;
+  vertical-align: -2px;
+  cursor: help;
+}
+
+.fee-estimate-tip {
+  font-size: 12px;
+  line-height: 1.7;
+}
+
+.fee-estimate-tip-title {
+  margin-bottom: 4px;
+  font-weight: 700;
 }
 
 .kpi-num {
@@ -3507,6 +3934,20 @@ function getSlippageInfo(fillPrice: number, plannedPrice?: number | null, direct
   color: #94a3b8;
 }
 
+.condition-pool-footer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 4px 0 8px;
+}
+
+.condition-pool-range {
+  color: #64748b;
+  font-size: 12px;
+}
+
 .condition-pool-rule {
   display: flex;
   align-items: baseline;
@@ -3579,6 +4020,7 @@ function getSlippageInfo(fillPrice: number, plannedPrice?: number | null, direct
 }
 
 .pos-card-head {
+  cursor: pointer;
   display: flex;
   justify-content: space-between;
   align-items: center;
@@ -3743,14 +4185,64 @@ function getSlippageInfo(fillPrice: number, plannedPrice?: number | null, direct
 }
 
 .score-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
   font-size: 11px;
   color: #b45309;
   background: #fef3c7;
-  padding: 2px 6px;
+  border: 1px solid #fde68a;
+  padding: 1px 7px;
   border-radius: 4px;
   font-weight: 600;
   white-space: nowrap;
   line-height: 1.5;
+}
+
+.score-sep {
+  color: #d97706;
+  opacity: 0.45;
+  font-weight: 400;
+}
+
+.score-v3 {
+  color: #4338ca;
+  font-weight: 700;
+}
+
+.rev-pill {
+  display: inline-flex;
+  align-items: center;
+  font-size: 11px;
+  font-weight: 500;
+  color: #475569;
+  background: #f1f5f9;
+  border: 1px solid #e2e8f0;
+  border-radius: 4px;
+  padding: 1px 7px;
+  line-height: 1.45;
+  cursor: default;
+}
+
+.rev-pill.is-clickable {
+  cursor: pointer;
+}
+
+.rev-pill.is-clickable:hover {
+  color: #1d4ed8;
+  background: #eff6ff;
+  border-color: #bfdbfe;
+}
+
+.fee-pending-pill {
+  font-size: 11px;
+  color: #94a3b8;
+  background: #f8fafc;
+  border: 1px solid #e2e8f0;
+  border-radius: 4px;
+  padding: 1px 6px;
+  margin-right: 10px;
+  font-weight: 500;
 }
 
 .cond-metrics-panel {
@@ -4046,6 +4538,7 @@ function getSlippageInfo(fillPrice: number, plannedPrice?: number | null, direct
 }
 
 .hist-card-head {
+  cursor: pointer;
   display: flex;
   justify-content: space-between;
   align-items: center;
@@ -4087,8 +4580,9 @@ function getSlippageInfo(fillPrice: number, plannedPrice?: number | null, direct
 }
 
 .pnl-r {
-  font-size: 15px;
-  font-weight: 800;
+  font-size: 12px;
+  font-weight: 600;
+  opacity: 0.85;
 }
 
 .hist-timeline {

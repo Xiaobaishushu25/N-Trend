@@ -1,6 +1,7 @@
 //! P4 V1: 1-lot systematic strategy combining V3-Clean (>=38), Far-S1 (min_net_rr>=1.0),
-//! target<=3.5 ATR, a volatility floor (ATR14/entry), Soft No-Follow (-0.60R), and two-stage
-//! S1-Lock (0.7T) + delayed trailing (1.8R / 0.8R) across all active varieties.
+//! target<=3.5 ATR, a volatility floor (ATR14/entry), a trend-continuation mode for near-S1
+//! signals in strong trends, Soft No-Follow (-0.60R), and two-stage S1-Lock (0.7T) + delayed
+//! trailing (1.8R / 0.8R) across all active varieties.
 use super::contract_guard::ContractGuard;
 use super::p3::risk_budget::{self, BudgetSettings, RiskBudget};
 use super::*;
@@ -23,6 +24,11 @@ const DEFAULT_TRAIL_DISTANCE_R: f64 = 0.8;
 /// 平均 -0.538R；剔除后其余信号从 -0.279R 升到 -0.164R。该下限与 target<=3.5 ATR
 /// 不重复：目标上限按 ATR 归一化，恰好抹掉了绝对波动率信息。
 const DEFAULT_MIN_ATR_PCT: f64 = 0.0025;
+/// 趋势延续模式：近 S1（net_rr 低于 min_net_rr）但前一交易日处于强势同向（收盘在日线
+/// MA20 一侧且贴近 20 日高/低点）时，不设固定目标，改用 1R 激活、0.8R 回撤的追踪退出。
+const DEFAULT_TREND_MIN_NET_RR: f64 = 0.1;
+const DEFAULT_TREND_TRAIL_ACTIVATE_R: f64 = 1.0;
+const DEFAULT_TREND_TRAIL_DISTANCE_R: f64 = 0.8;
 const WEEKEND_EXIT_LEAD_SECONDS: i64 = 5 * 60;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -43,6 +49,18 @@ pub struct P4Parameters {
     /// ATR14/entry 的绝对波动率下限，0 表示关闭。
     #[serde(default = "default_min_atr_pct")]
     pub min_atr_pct: f64,
+    /// 趋势延续模式开关。
+    #[serde(default = "default_trend_mode")]
+    pub trend_mode: bool,
+    /// 趋势延续模式允许的最低净盈亏比（低于 min_net_rr 的近 S1 信号）。
+    #[serde(default = "default_trend_min_net_rr")]
+    pub trend_min_net_rr: f64,
+    /// 趋势延续模式的追踪激活阈值（R）。
+    #[serde(default = "default_trend_trail_activate_r")]
+    pub trend_trail_activate_r: f64,
+    /// 趋势延续模式的追踪回撤距离（R）。
+    #[serde(default = "default_trend_trail_distance_r")]
+    pub trend_trail_distance_r: f64,
     #[serde(default = "default_no_follow_stop_r")]
     pub no_follow_stop_r: f64,
     #[serde(default = "default_s1_lock_ratio")]
@@ -72,6 +90,18 @@ fn default_max_target_atr() -> f64 {
 }
 fn default_min_atr_pct() -> f64 {
     DEFAULT_MIN_ATR_PCT
+}
+fn default_trend_mode() -> bool {
+    true
+}
+fn default_trend_min_net_rr() -> f64 {
+    DEFAULT_TREND_MIN_NET_RR
+}
+fn default_trend_trail_activate_r() -> f64 {
+    DEFAULT_TREND_TRAIL_ACTIVATE_R
+}
+fn default_trend_trail_distance_r() -> f64 {
+    DEFAULT_TREND_TRAIL_DISTANCE_R
 }
 fn default_no_follow_stop_r() -> f64 {
     DEFAULT_NO_FOLLOW_STOP_R
@@ -104,6 +134,10 @@ impl P4Parameters {
             min_net_rr: default_min_net_rr(),
             max_target_atr: default_max_target_atr(),
             min_atr_pct: default_min_atr_pct(),
+            trend_mode: default_trend_mode(),
+            trend_min_net_rr: default_trend_min_net_rr(),
+            trend_trail_activate_r: default_trend_trail_activate_r(),
+            trend_trail_distance_r: default_trend_trail_distance_r(),
             no_follow_stop_r: default_no_follow_stop_r(),
             s1_lock_ratio: default_s1_lock_ratio(),
             trail_activate_r: default_trail_activate_r(),
@@ -146,6 +180,23 @@ impl P4Parameters {
             "P4 波动率门槛必须为 [0, 0.05) 之间的 ATR14/价格比例"
         );
         ensure!(
+            self.trend_min_net_rr.is_finite()
+                && self.trend_min_net_rr > 0.
+                && self.trend_min_net_rr <= self.min_net_rr + 1e-9,
+            "P4 趋势延续净盈亏比下限必须在 (0, min_net_rr] 区间"
+        );
+        ensure!(
+            self.trend_trail_activate_r.is_finite()
+                && (0.2..=5.).contains(&self.trend_trail_activate_r),
+            "P4 趋势延续追踪激活必须在 [0.2, 5] R"
+        );
+        ensure!(
+            self.trend_trail_distance_r.is_finite()
+                && self.trend_trail_distance_r > 0.
+                && self.trend_trail_distance_r < self.trend_trail_activate_r,
+            "P4 趋势延续追踪距离必须为正且小于激活阈值"
+        );
+        ensure!(
             self.no_follow_stop_r.is_finite()
                 && self.no_follow_stop_r > -1.
                 && self.no_follow_stop_r < 0.,
@@ -174,25 +225,37 @@ pub struct P4Strategy {
     base: CandidateStrategy,
     budget: BudgetSettings,
     min_v3_clean: f64,
+    min_net_rr: f64,
     max_target_atr: f64,
     min_atr_pct: f64,
+    trend_mode: bool,
+    trend_min_net_rr: f64,
     entry_cutoffs: BTreeMap<String, String>,
 }
 
 impl P4Strategy {
     pub fn new(p: P4Parameters) -> Result<Self> {
         p.validate()?;
+        // 趋势模式下基础策略先按更宽的净 RR 放行，真正的模式判定在 on_event 里做。
+        let base_min_rr = if p.trend_mode {
+            p.trend_min_net_rr
+        } else {
+            p.min_net_rr
+        };
         let mut base = CandidateStrategy::with_min_v3_clean(p.common(), p.min_v3_clean)?
             .without_atr_floor()
-            .with_min_net_rr(p.min_net_rr)?
+            .with_min_net_rr(base_min_rr)?
             .with_soft_no_follow(p.no_follow_stop_r)?;
         base.weekend_exit_lead_seconds = WEEKEND_EXIT_LEAD_SECONDS;
         Ok(Self {
             base,
             budget: p.budget()?,
             min_v3_clean: p.min_v3_clean,
+            min_net_rr: p.min_net_rr,
             max_target_atr: p.max_target_atr,
             min_atr_pct: p.min_atr_pct,
+            trend_mode: p.trend_mode,
+            trend_min_net_rr: p.trend_min_net_rr,
             entry_cutoffs: p.entry_cutoffs,
         })
     }
@@ -236,7 +299,24 @@ impl Strategy for P4Strategy {
         fill: f64,
         now: i64,
     ) -> EntryDecision {
-        self.guard().check_entry(&self.base, plan, q, fill, now)
+        let decision = self.guard().check_entry(&self.base, plan, q, fill, now);
+        if !matches!(&decision, EntryDecision::Allow) {
+            return decision;
+        }
+        let trend = plan.evidence["p4"]["exit_mode"].as_str() == Some("trend");
+        let min_rr = if trend {
+            self.trend_min_net_rr
+        } else {
+            self.min_net_rr
+        };
+        let Ok(s) = serde_json::from_value::<Snapshot>(plan.evidence["candidate"].clone()) else {
+            return EntryDecision::Reject("invalid_candidate_snapshot".into());
+        };
+        let (reward, loss) = s.net_reward_loss(fill);
+        if !(loss > 0. && reward + 1e-9 >= min_rr * loss) {
+            return EntryDecision::Reject("filtered_net_rr_fill".into());
+        }
+        decision
     }
 
     fn on_event(
@@ -268,10 +348,37 @@ impl Strategy for P4Strategy {
             } else {
                 0.
             };
+            // 净空间与退出模式：net_rr >= min_net_rr 走 S1 目标；近 S1 且顺强势走趋势延续。
+            let forecast = snapshot.entry + snapshot.sign() * snapshot.tick;
+            let (net_reward, net_loss) = snapshot.net_reward_loss(forecast);
+            let net_rr = if net_loss > 0. {
+                net_reward / net_loss
+            } else {
+                0.
+            };
+            let trend_aligned = serde_json::from_value::<DailyTrend>(
+                plan.evidence["source_evidence"]["daily_trend"].clone(),
+            )
+            .ok()
+            .is_some_and(|t| {
+                if snapshot.direction == Direction::Long {
+                    t.close > t.ma20 && t.close >= t.high20 * 0.995
+                } else {
+                    t.close < t.ma20 && t.close <= t.low20 * 1.005
+                }
+            });
+            let exit_mode = if net_rr + 1e-9 >= self.min_net_rr {
+                "s1"
+            } else if self.trend_mode && net_rr + 1e-9 >= self.trend_min_net_rr && trend_aligned {
+                "trend"
+            } else {
+                ""
+            };
             let reason = reason
                 .or((lots == 0).then_some("risk_budget_exceeded"))
                 .or((target_atr - self.max_target_atr > 1e-9).then_some("target_atr_above_max"))
-                .or((atr_pct + 1e-12 < self.min_atr_pct).then_some("atr_pct_below_min"));
+                .or((atr_pct + 1e-12 < self.min_atr_pct).then_some("atr_pct_below_min"))
+                .or(exit_mode.is_empty().then_some("filtered_net_rr_plan"));
             if let Some(reason) = reason {
                 let mut audit: State = serde_json::from_value(state.clone())?;
                 if let Some(decision) = audit.decisions.get_mut(&plan.signal_id) {
@@ -282,13 +389,21 @@ impl Strategy for P4Strategy {
                     decision["values"]["max_target_atr"] = json!(self.max_target_atr);
                     decision["values"]["atr_pct"] = json!(atr_pct);
                     decision["values"]["min_atr_pct"] = json!(self.min_atr_pct);
+                    decision["values"]["planned_net_rr"] = json!(net_rr);
+                    decision["values"]["min_net_rr"] = json!(self.min_net_rr);
+                    decision["values"]["exit_mode"] = json!(exit_mode);
+                    decision["values"]["trend_aligned"] = json!(trend_aligned);
                 }
                 audit.pending.remove(&plan.signal_id);
                 *state = serde_json::to_value(audit)?;
                 continue;
             }
             plan.requested_volume = lots;
-            plan.reason = "P4 V3评分准入与S1锁盈延迟追踪".into();
+            plan.reason = if exit_mode == "trend" {
+                "P4 趋势延续：无固定目标 + 追踪".into()
+            } else {
+                "P4 V3评分准入与S1锁盈延迟追踪".into()
+            };
             plan.evidence["p4"] = json!({
                 "risk_budget_yuan": self.budget.yuan(),
                 "max_lots": self.budget.max_lots,
@@ -297,6 +412,9 @@ impl Strategy for P4Strategy {
                 "max_target_atr": self.max_target_atr,
                 "atr_pct": atr_pct,
                 "min_atr_pct": self.min_atr_pct,
+                "net_rr": net_rr,
+                "exit_mode": exit_mode,
+                "trend_aligned": trend_aligned,
             });
             result.push(TradeIntent::Open(plan));
         }
@@ -342,12 +460,12 @@ struct P4Exit;
 impl ExitPolicy for P4Exit {
     fn target_on_fill(&self, p: &ManagedPosition, plan: &EntryPlan) -> Option<f64> {
         let native_target = plan.target_price?;
-        let sign = if p.direction == "up" { 1. } else { -1. };
-        Some(if (native_target - p.fill_price) * sign <= p.risk {
-            p.fill_price + sign * p.risk
-        } else {
-            native_target
-        })
+        // 趋势延续模式：把目标设为成交价（距离 0），退出完全交给追踪。
+        // 同时不再把“不足 1R”的原生目标强推到 1R——那种结构已被证明是负期望。
+        if plan.evidence["p4"]["exit_mode"].as_str() == Some("trend") {
+            return Some(p.fill_price);
+        }
+        Some(native_target)
     }
 
     fn on_quote(&self, p: &ManagedPosition, q: &ExecutionQuote, parameters: &Value) -> ExitUpdate {
@@ -360,6 +478,34 @@ impl ExitPolicy for P4Exit {
         let sign = if p.direction == "up" { 1. } else { -1. };
         let mut stop = p.current_stop_price;
         let peak_r = p.max_mfe_r.max((q.last - p.fill_price) * sign / p.risk);
+        // 趋势延续：目标距离 0，不做目标锁，只在达到激活阈值后按回撤距离追踪。
+        if p.target_price > 0. && (p.target_price - p.fill_price).abs() <= q.tick * 0.5 {
+            if peak_r + 1e-9 >= params.trend_trail_activate_r {
+                let trail_raw =
+                    p.fill_price + sign * (peak_r - params.trend_trail_distance_r) * p.risk;
+                let aligned = align_protection(trail_raw, sign, q.tick);
+                stop = if sign > 0. {
+                    stop.max(aligned)
+                } else if stop <= 0. {
+                    aligned
+                } else {
+                    stop.min(aligned)
+                };
+            }
+            let close = if (q.last - stop) * sign <= 0. {
+                let reason = if (stop - p.fill_price) * sign > 1e-9 {
+                    "trailing"
+                } else if (stop - p.initial_stop_price) * sign > 1e-9 {
+                    "no_follow_stop"
+                } else {
+                    "stop"
+                };
+                Some((reason.into(), None))
+            } else {
+                None
+            };
+            return ExitUpdate { stop, close };
+        }
         let target_dist = (p.target_price - p.fill_price) * sign;
         let reached_target = target_dist > 0.
             && p.risk > 0.

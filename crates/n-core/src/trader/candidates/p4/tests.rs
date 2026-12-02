@@ -522,7 +522,7 @@ fn two_stage_s1_lock_and_delayed_wide_trail_work_for_long_and_short() {
     for short in [false, true] {
         let sign = if short { -1. } else { 1. };
 
-        // 1) target_on_fill floors at 1.0R while preserving native target above 1.0R.
+        // 1) 不再把不足 1R 的原生目标抬到 1R：原生目标原样保留。
         let mut p = position(short);
         let mut plan = make_plan(signal());
         plan.direction = if short {
@@ -531,7 +531,7 @@ fn two_stage_s1_lock_and_delayed_wide_trail_work_for_long_and_short() {
             Direction::Long
         };
         plan.target_price = Some(p.fill_price + sign * 0.6 * p.risk);
-        assert_eq!(P4Exit.target_on_fill(&p, &plan), Some(p.fill_price + sign * p.risk));
+        assert_eq!(P4Exit.target_on_fill(&p, &plan), plan.target_price);
         plan.target_price = Some(p.fill_price + sign * 2.5 * p.risk);
         assert_eq!(P4Exit.target_on_fill(&p, &plan), plan.target_price);
 
@@ -596,4 +596,31 @@ fn contract_expiry_and_delivery_month_guards_enforce_cutoffs() {
         strategy.guard().contract_block("pb2611", before),
         Some("delivery_month")
     );
+}
+
+#[test]
+fn trend_mode_admits_near_s1_only_when_daily_trend_aligned() {
+    let strategy = P4Strategy::new(parameters()).unwrap();
+    let trend = |close: f64| {
+        json!({"daily_trend": {"as_of": "2026-11-11", "close": close, "ma20": 1050., "high20": 1095., "low20": 900.}})
+    };
+
+    // 近 S1（目标 +10、风险 20，净 RR≈0.45）且日线创新高：走趋势延续。
+    let mut aligned = signal();
+    aligned["target"] = json!(1010.);
+    aligned["source_evidence"] = trend(1090.);
+    let plan = make_plan(aligned);
+    assert_eq!(plan.evidence["p4"]["exit_mode"], "trend");
+    assert!(plan.evidence["p4"]["net_rr"].as_f64().unwrap() < 1.);
+    assert_eq!(plan.target_price, Some(1010.));
+    let p = position(false);
+    assert_eq!(P4Exit.target_on_fill(&p, &plan), Some(p.fill_price));
+
+    // 同一笔单但日线不在强势一侧：仍按净空间拒绝。
+    let mut against = signal();
+    against["target"] = json!(1010.);
+    against["source_evidence"] = trend(1000.);
+    let (actions, decision) = signal_decision(&strategy, against);
+    assert!(actions.is_empty());
+    assert_eq!(decision["reason"], "filtered_net_rr_plan");
 }

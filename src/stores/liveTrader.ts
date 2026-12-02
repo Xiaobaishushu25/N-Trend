@@ -28,6 +28,21 @@ import type {
 
 export type LiveTraderTab = 'positions' | 'conditions' | 'history' | 'comparison' | 'orders'
 
+function extractV3ScoreFromEvidence(evidence: unknown): number | null {
+  if (!evidence || typeof evidence !== 'object') return null
+  const record = evidence as Record<string, unknown>
+  if (typeof record.v3_clean === 'number' && Number.isFinite(record.v3_clean)) return record.v3_clean
+  const v3 = record.v3 as Record<string, unknown> | undefined
+  if (v3 && typeof v3.v3_clean === 'number' && Number.isFinite(v3.v3_clean)) return v3.v3_clean
+  const quality = record.quality as Record<string, unknown> | undefined
+  const qv3 = quality?.v3 as Record<string, unknown> | undefined
+  if (qv3 && typeof qv3.v3_clean === 'number' && Number.isFinite(qv3.v3_clean)) return qv3.v3_clean
+  if (record.signal && typeof record.signal === 'object') {
+    return extractV3ScoreFromEvidence(record.signal)
+  }
+  return null
+}
+
 interface DiagnosticChange {
   path: string[]
   value?: unknown
@@ -349,6 +364,21 @@ export const useLiveTraderStore = defineStore('liveTrader', {
         if (!item) return null
         if (item.score != null) return item.score
         return this.conditionMap[item.condition_order_id || '']?.score ?? null
+      }
+    },
+    resolveV3Score(): (item?: { id?: string; v3_score?: number | null; signal_evidence?: unknown; condition_order_id?: string | null } | null) => number | null {
+      return (item) => {
+        if (!item) return null
+        if (typeof item.v3_score === 'number' && Number.isFinite(item.v3_score)) return item.v3_score
+        const fromSelf = extractV3ScoreFromEvidence(item.signal_evidence)
+        if (fromSelf != null) return fromSelf
+        const condId = item.condition_order_id || item.id || ''
+        const cond = this.conditionMap[condId] as
+          | { v3_score?: number | null; signal_evidence?: unknown }
+          | undefined
+        if (!cond) return null
+        if (typeof cond.v3_score === 'number' && Number.isFinite(cond.v3_score)) return cond.v3_score
+        return extractV3ScoreFromEvidence(cond.signal_evidence)
       }
     },
     resolveWarningBarTs(): (item?: { warning_bar_ts?: string | null; condition_order_id?: string } | null) => string | null {

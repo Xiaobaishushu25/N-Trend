@@ -1,4 +1,4 @@
-import type { LiveTradeRecord, TradeFeeSummary } from '../types'
+import type { LiveTradeRecord, TradeFeeEstimateSummary, TradeFeeSummary } from '../types'
 import { calcTradeRecordPnlAmount } from './multipliers'
 
 // Dates supplied by the backend are natural Shanghai timestamps. Presentation
@@ -57,6 +57,80 @@ export function addConfirmedTradeFee(summary: TradeFeeSummary, record: LiveTrade
 export function summarizeTradeFees(records: readonly LiveTradeRecord[]): TradeFeeSummary {
   const result: TradeFeeSummary = { confirmed_count: 0, total_count: 0, commission_cents: null, net_pnl_cents: null }
   for (const record of records) addConfirmedTradeFee(result, record)
+  return result
+}
+
+/** 品种代码：去掉月份后的字母前缀（pb2701 → PB，TA2601 → TA）。 */
+function productCode(instrument: string): string {
+  const match = (instrument || '').trim().toUpperCase().match(/^[A-Z]+/)
+  return match ? match[0] : ''
+}
+
+/**
+ * 结算单按交易日出账，当天平仓（以及隔夜刚收盘）的单子要等到柜台结算后才“已对账”，
+ * 若只累加已对账行，展示的净盈亏会长期滞后于真实成交。
+ * 这里对尚未出结算单的单子，按同品种已对账行的“手续费/手”均值补一个预估值，
+ * 并把实收与预估分开计数，便于界面同时给出实时净额与对账进度。
+ */
+export function summarizeTradeFeesWithEstimate(records: readonly LiveTradeRecord[]): TradeFeeEstimateSummary {
+  const perProduct = new Map<string, { commission: number; volume: number }>()
+  for (const record of records) {
+    const fee = record.fee_reconciliation
+    if (fee?.status !== 'confirmed' || fee.commission_cents == null) continue
+    const volume = record.volume > 0 ? record.volume : 1
+    const code = productCode(record.instrument_id || record.symbol)
+    const row = perProduct.get(code) ?? { commission: 0, volume: 0 }
+    row.commission += fee.commission_cents
+    row.volume += volume
+    perProduct.set(code, row)
+  }
+
+  const result: TradeFeeEstimateSummary = {
+    confirmed_count: 0,
+    total_count: records.length,
+    commission_cents: null,
+    net_pnl_cents: null,
+    estimated_count: 0,
+    estimated_commission_cents: 0,
+    estimated_net_pnl_cents: null,
+    unestimated_count: 0,
+    combined_net_pnl_cents: null,
+    combined_commission_cents: null,
+  }
+
+  for (const record of records) {
+    const fee = record.fee_reconciliation
+    if (fee?.status === 'confirmed') {
+      result.confirmed_count += 1
+      if (fee.commission_cents != null) {
+        result.commission_cents = (result.commission_cents ?? 0) + fee.commission_cents
+      }
+      if (fee.net_pnl_cents != null) {
+        result.net_pnl_cents = (result.net_pnl_cents ?? 0) + fee.net_pnl_cents
+      }
+      continue
+    }
+
+    const volume = record.volume > 0 ? record.volume : 1
+    // 只按同品种已对账单的“手续费/手”均值外推；没有同品种样本时不跨品种硬估。
+    const sample = perProduct.get(productCode(record.instrument_id || record.symbol))
+    if (!sample || sample.volume <= 0) {
+      result.unestimated_count += 1
+      continue
+    }
+    const commission = Math.max(0, Math.round((sample.commission / sample.volume) * volume))
+    const grossCents = Math.round(getTradeRecordPnl(record) * 100)
+    result.estimated_count += 1
+    result.estimated_commission_cents += commission
+    result.estimated_net_pnl_cents = (result.estimated_net_pnl_cents ?? 0) + (grossCents - commission)
+  }
+
+  if (result.net_pnl_cents != null || result.estimated_net_pnl_cents != null) {
+    result.combined_net_pnl_cents = (result.net_pnl_cents ?? 0) + (result.estimated_net_pnl_cents ?? 0)
+  }
+  if (result.commission_cents != null || result.estimated_count > 0) {
+    result.combined_commission_cents = (result.commission_cents ?? 0) + result.estimated_commission_cents
+  }
   return result
 }
 

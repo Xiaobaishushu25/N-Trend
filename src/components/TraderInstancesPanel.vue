@@ -106,10 +106,10 @@ function lockP3V4Parameters() {
     parameters.value = JSON.stringify({ ...next, max_lots: 1, exit_mode: 'fixed_s1' }, null, 2)
   } catch { setDialogError('请先修正策略参数中的 JSON。') }
 }
-function p3Parameter(key: string, fallback: string | number): string | number {
+function p3Parameter(key: string, fallback: string | number | boolean): string | number | boolean {
   try { return JSON.parse(parameters.value)[key] ?? fallback } catch { return fallback }
 }
-function updateP3Parameter(key: string, value: string | number) {
+function updateP3Parameter(key: string, value: string | number | boolean) {
   try {
     const next = JSON.parse(parameters.value)
     next[key] = value
@@ -131,6 +131,10 @@ const p4NoFollowStopR = computed({ get: () => Number(p3Parameter('no_follow_stop
 const p4S1LockRatio = computed({ get: () => Number(p3Parameter('s1_lock_ratio', 0.7)), set: (v: number) => updateP3Parameter('s1_lock_ratio', v) })
 const p4TrailActivateR = computed({ get: () => Number(p3Parameter('trail_activate_r', 1.8)), set: (v: number) => updateP3Parameter('trail_activate_r', v) })
 const p4TrailDistanceR = computed({ get: () => Number(p3Parameter('trail_distance_r', 0.8)), set: (v: number) => updateP3Parameter('trail_distance_r', v) })
+const p4TrendMode = computed({ get: () => p3Parameter('trend_mode', true) !== false, set: (v: boolean) => updateP3Parameter('trend_mode', v) })
+const p4TrendMinNetRr = computed({ get: () => Number(p3Parameter('trend_min_net_rr', 0.1)), set: (v: number) => updateP3Parameter('trend_min_net_rr', v) })
+const p4TrendTrailActivateR = computed({ get: () => Number(p3Parameter('trend_trail_activate_r', 1.0)), set: (v: number) => updateP3Parameter('trend_trail_activate_r', v) })
+const p4TrendTrailDistanceR = computed({ get: () => Number(p3Parameter('trend_trail_distance_r', 0.8)), set: (v: number) => updateP3Parameter('trend_trail_distance_r', v) })
 const compareOpen = ref(false)
 const compareBusy = ref(false)
 const compare = ref<any>(null)
@@ -1244,6 +1248,25 @@ watch(
                 <div class="form-row">
                   <label class="form-label">追踪回撤距离（R）</label>
                   <input v-model.number="p4TrailDistanceR" type="number" min="0.1" step="0.1" class="form-input" required>
+                </div>
+                <div class="form-row">
+                  <label class="form-label">
+                    <input v-model="p4TrendMode" type="checkbox">
+                    趋势延续模式
+                  </label>
+                  <span class="field-hint">近 S1 且日线顺强势（前一日收盘在 MA20 同侧、距 20 日高/低 0.5% 内）：不设固定目标，1R 激活后按回撤距离追踪。</span>
+                </div>
+                <div class="form-row">
+                  <label class="form-label">趋势模式最低净 RR</label>
+                  <input v-model.number="p4TrendMinNetRr" type="number" min="0.01" step="0.01" class="form-input" required>
+                </div>
+                <div class="form-row">
+                  <label class="form-label">趋势模式追踪激活（R）</label>
+                  <input v-model.number="p4TrendTrailActivateR" type="number" min="0.2" step="0.1" class="form-input" required>
+                </div>
+                <div class="form-row">
+                  <label class="form-label">趋势模式追踪距离（R）</label>
+                  <input v-model.number="p4TrendTrailDistanceR" type="number" min="0.1" step="0.1" class="form-input" required>
                 </div>
               </div>
 

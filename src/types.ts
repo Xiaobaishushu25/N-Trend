@@ -1514,6 +1514,22 @@ export interface TradeFeeSummary {
   net_pnl_cents: number | null
 }
 
+/** 已对账口径 + 未对账单按同品种手续费均值预估后的净盈亏视图（仅用于展示）。 */
+export interface TradeFeeEstimateSummary extends TradeFeeSummary {
+  /** 结算单尚未返回、已按同品种“手续费/手”均值预估的单数 */
+  estimated_count: number
+  /** 预估手续费合计（分） */
+  estimated_commission_cents: number
+  /** 预估单的净盈亏合计（毛盈亏 − 预估手续费，分） */
+  estimated_net_pnl_cents: number | null
+  /** 既未对账、也没有同品种对账样本可用的单数 */
+  unestimated_count: number
+  /** 已对账 + 预估的合计净盈亏（分） */
+  combined_net_pnl_cents: number | null
+  /** 已对账实收 + 预估的合计手续费（分） */
+  combined_commission_cents: number | null
+}
+
 export interface LiveTradeStatistics {
   total_trades: number
   win_trades: number

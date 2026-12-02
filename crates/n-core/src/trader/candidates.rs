@@ -383,6 +383,52 @@ pub fn warning_context(raw: &[Kline], warning_ts: &str) -> Result<Option<Warning
     }))
 }
 
+/// 前一交易日的日线趋势快照。只使用预警日之前的完整交易日，供 P4 的强势延续判断使用。
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct DailyTrend {
+    pub as_of: String,
+    pub close: f64,
+    pub ma20: f64,
+    pub high20: f64,
+    pub low20: f64,
+}
+
+pub fn daily_trend(raw: &[Kline], warning_ts: &str) -> Option<DailyTrend> {
+    let cutoff = parse_time(warning_ts).ok()?;
+    let warning_day = local(cutoff).date_naive();
+    let mut by_day: BTreeMap<chrono::NaiveDate, (f64, f64, f64)> = BTreeMap::new();
+    for b in raw {
+        let t = parse_time(&b.datetime).ok()?;
+        if t > cutoff {
+            break;
+        }
+        let day = local(t).date_naive();
+        let e = by_day.entry(day).or_insert((b.close, b.high, b.low));
+        e.0 = b.close;
+        e.1 = e.1.max(b.high);
+        e.2 = e.2.min(b.low);
+    }
+    let prior: Vec<_> = by_day
+        .iter()
+        .filter(|(day, _)| **day < warning_day)
+        .collect();
+    if prior.len() < 20 {
+        return None;
+    }
+    let window = &prior[prior.len() - 20..];
+    let ma20 = window.iter().map(|(_, v)| v.0).sum::<f64>() / 20.;
+    let high20 = window.iter().map(|(_, v)| v.1).fold(f64::MIN, f64::max);
+    let low20 = window.iter().map(|(_, v)| v.2).fold(f64::MAX, f64::min);
+    let (as_of, last) = prior.last()?;
+    Some(DailyTrend {
+        as_of: as_of.to_string(),
+        close: last.0,
+        ma20,
+        high20,
+        low20,
+    })
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Snapshot {
     key: String,
