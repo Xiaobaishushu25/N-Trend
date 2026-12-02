@@ -837,3 +837,43 @@ fn daily_trend_uses_only_completed_prior_sessions() {
         "2026-07-20"
     );
 }
+
+#[test]
+fn refresh_reference_fees_only_replaces_fees_and_is_idempotent() {
+    let mut params = p4::P4Parameters::reference_snapshot();
+    params.risk_budget_yuan = 777.;
+    params.min_v3_clean = 42.5;
+    params.fees.id = "legacy-fees".into();
+    params.fees.products.remove("OI");
+    let definition = p4::definition(params);
+
+    let refreshed = refresh_reference_fees(&definition).unwrap();
+    assert!(refreshed.changed);
+    assert_eq!(
+        refreshed.previous_fee_version.as_deref(),
+        Some("legacy-fees")
+    );
+    assert_eq!(
+        refreshed.fee_version,
+        Parameters::reference_snapshot().fees.id
+    );
+    let parsed: p4::P4Parameters =
+        serde_json::from_value(refreshed.definition.parameters.clone()).unwrap();
+    assert_eq!(parsed.risk_budget_yuan, 777.);
+    assert_eq!(parsed.min_v3_clean, 42.5);
+    assert!(parsed.fees.products.contains_key("OI"));
+    assert!(!refresh_reference_fees(&refreshed.definition).unwrap().changed);
+}
+
+#[test]
+fn refresh_reference_fees_rejects_strategies_without_fee_profile() {
+    let native = crate::trader::strategy::StrategyDefinition {
+        strategy_id: "n_pattern".into(),
+        code_version: "1".into(),
+        revision: "1".into(),
+        exit_policy: "n_exit_v1".into(),
+        sizing_policy: "n_score_v1".into(),
+        parameters: Value::Null,
+    };
+    assert!(refresh_reference_fees(&native).is_err());
+}

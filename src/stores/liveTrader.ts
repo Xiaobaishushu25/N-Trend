@@ -851,10 +851,29 @@ export const useLiveTraderStore = defineStore('liveTrader', {
             note,
           })
         }
-        notify.success('平仓指令已提交')
+        notify.success('平仓任务已登记；这不代表柜台已接收或已经成交，请查看“平仓进度”')
         await this.refresh()
+        return true
       } catch (e: any) {
         notify.error(`平仓失败: ${e?.message || e}`)
+        return false
+      }
+    },
+
+    async reconcileUnknownOrder(orderRef: string) {
+      try {
+        const result = await this.instanceAction<{ reconciled?: boolean }>({
+          action: 'reconcile_unknown_order',
+          order_ref: orderRef,
+        })
+        notify.success(result?.reconciled === false
+          ? '该委托此前已完成对账，无需重复核销'
+          : '已确认原委托未到柜台并解除占用；未完成的平仓任务会按风控重新报单')
+        await this.refresh()
+        return true
+      } catch (e: any) {
+        notify.error(`核销失败：${e?.message || e}`)
+        return false
       }
     },
 

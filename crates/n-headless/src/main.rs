@@ -261,6 +261,15 @@ async fn main() -> anyhow::Result<()> {
     // 初始化全局上下文
     let ctx = ServerContext::new_with_review(db, review_db, services, data_dir, secrets);
 
+    // 费用表是服务端全局版本库：启动时把活动版本读入内存。
+    match n_core::trader::fee_schedule::load_active(&ctx.db).await {
+        Ok(schedule) => {
+            tracing::info!("费用表已加载: {}", schedule.version());
+            *ctx.fee_schedule.write().await = schedule;
+        }
+        Err(error) => tracing::warn!("费用表加载失败，暂用内置参考: {error:#}"),
+    }
+
     n_core::trader::instances::migrate_default(&ctx.data_dir)?;
     let instances = n_core::trader::instances::InstanceManager::open(
         ctx.db.clone(),

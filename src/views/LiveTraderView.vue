@@ -60,6 +60,7 @@ import TradePnlCalendarPopover from '../components/TradePnlCalendarPopover.vue'
 import StrategyRevisionPanel from '../components/StrategyRevisionPanel.vue'
 import { api } from '../services/api'
 import { notify } from '../utils/notify'
+import { confirmAction } from '../utils/confirm'
 import { chaseRejectionFallback } from '../utils/conditionPool'
 import {
   calcSlippage,
@@ -117,15 +118,18 @@ const closeStatusLabels: Record<PositionCloseProgress['status'], string> = {
   waiting_submit: '平仓任务已登记，等待报单',
   waiting_broker: '等待柜台就绪',
   waiting_quote: '等待有效合约行情',
-  waiting_ack: '报单结果待柜台确认',
-  working: '委托已报，等待成交',
+  waiting_ack: '报单结果未知，已停止重复报单',
+  working: '柜台已受理，尚未成交',
   waiting_cancel: '等待撤单确认',
-  cancel_unconfirmed: '旧委托撤单未确认，暂不能补报',
+  cancel_unconfirmed: '报单/撤单结果未知，已停止补报',
   waiting_fills: '等待成交明细核对',
-  rejected: '最近一次平仓委托被拒',
+  rejected: '柜台已拒绝，确认未成交；限频后重试',
   blocked: '平仓报单暂缓',
 }
 const closeRows = computed(() => trader.closeProgress)
+const hasUnknownCloseOrder = computed(() => closeRows.value.some(
+  row => ['waiting_ack', 'cancel_unconfirmed'].includes(row.status) && !!row.order_ref,
+))
 const closeTotals = computed(() => closeRows.value.reduce(
   (totals, row) => ({
     remaining: totals.remaining + row.remaining,
@@ -142,7 +146,7 @@ const requestedPositionsClosed = computed(() => {
 })
 const closeAlertType = computed(() => {
   if (trader.closeRequest?.status === 'failed') return 'error'
-  if (closeRows.value.some(row => ['blocked', 'cancel_unconfirmed', 'rejected'].includes(row.status))) return 'warning'
+  if (closeRows.value.some(row => ['blocked', 'waiting_ack', 'cancel_unconfirmed', 'rejected'].includes(row.status))) return 'warning'
   if (requestedPositionsClosed.value && !closeRows.value.length) return 'success'
   return 'info'
 })
@@ -152,7 +156,10 @@ const closeStatusBadgeText = computed(() => {
   if (trader.closeRequest?.status === 'failed') return '请求未确认'
   if (requestedPositionsClosed.value && !closeRows.value.length) return '已全部平仓'
   if (!closeRows.value.length && trader.closeRequest?.positionIds?.length === 0) return '无需平仓'
-  if (closeRows.value.some(row => ['blocked', 'cancel_unconfirmed', 'rejected'].includes(row.status))) return '异常待核'
+  if (closeRows.value.some(row => ['waiting_ack', 'cancel_unconfirmed'].includes(row.status))) return '报单结果未知'
+  if (closeRows.value.some(row => row.status === 'rejected')) return '柜台拒单·未成交'
+  if (closeRows.value.some(row => row.status === 'working')) return '柜台已受理·待成交'
+  if (closeRows.value.some(row => row.status === 'blocked')) return '报单已暂缓'
   if (closeRows.value.length) return '执行平仓中'
   return '处理中'
 })
@@ -160,6 +167,17 @@ const closeStatusBadgeText = computed(() => {
 function handleDismissCloseProgress() {
   trader.closeRequest = null
   trader.closeProgress = []
+}
+
+async function handleReconcileUnknownOrder(row: PositionCloseProgress) {
+  if (!row.order_ref) return
+  const confirmed = await confirmAction({
+    title: '核验并解除幽灵委托',
+    content: `系统将核对桥接持久化日志、最新柜台订单/成交和当前持仓。只有确认委托 #${row.order_ref} 未到柜台且未成交，才会解除防重复占用；未完成的平仓任务随后可能重新报单。`,
+    positiveText: '核验并解除占用',
+    type: 'warning',
+  })
+  if (confirmed) await trader.reconcileUnknownOrder(row.order_ref)
 }
 
 const currentStrategyOverviewItems = computed(() => {
@@ -515,8 +533,8 @@ async function handleConfirmManualClose() {
     const fullNote = manualCloseNote.value.trim()
       ? `[${manualCloseReasonTag.value}] ${manualCloseNote.value.trim()}`
       : `[${manualCloseReasonTag.value}]`
-    await trader.closePosition(posId, manualCloseVolume.value, 'manual', fullNote)
-    showManualCloseModal.value = false
+    const registered = await trader.closePosition(posId, manualCloseVolume.value, 'manual', fullNote)
+    if (registered) showManualCloseModal.value = false
   } finally {
     manualCloseSubmitting.value = false
   }
@@ -1437,7 +1455,7 @@ function getSlippageInfo(fillPrice: number, plannedPrice?: number | null, direct
               待平 <strong class="font-num">{{ closeTotals.remaining }}</strong> 手
             </span>
             <span class="close-stat-chip chip-reserved">
-              委托占用 <strong class="font-num">{{ closeTotals.reserved }}</strong> 手
+              安全占用（防重复平仓） <strong class="font-num">{{ closeTotals.reserved }}</strong> 手
             </span>
             <span class="close-stat-chip chip-unreserved" :class="{ 'is-warn': closeTotals.unreserved > 0 }">
               未占用 <strong class="font-num">{{ closeTotals.unreserved }}</strong> 手
@@ -1478,6 +1496,11 @@ function getSlippageInfo(fillPrice: number, plannedPrice?: number | null, direct
             <span>{{ trader.closeRequest.positionIds ? '平仓请求已受理，正在等待交易状态更新…' : '平仓请求已受理，服务端未返回进度明细，请查看委托记录。' }}</span>
           </div>
 
+          <div v-if="hasUnknownCloseOrder" class="close-message-row is-warning close-unknown-explainer">
+            <n-icon :component="AlertTriangle" :size="15" />
+            <span><strong>报单结果未知，不等于报单成功。</strong> 系统已停止重复报单并保留安全占用；可逐笔核验桥接日志、柜台订单/成交与持仓后解除。</span>
+          </div>
+
           <div v-if="closeRows.length" class="close-tasks-list">
             <div
               v-for="row in closeRows"
@@ -1500,6 +1523,14 @@ function getSlippageInfo(fillPrice: number, plannedPrice?: number | null, direct
               <span v-if="row.detail" class="task-detail-pill">
                 {{ row.detail }}
               </span>
+              <button
+                v-if="row.order_ref && ['waiting_ack', 'cancel_unconfirmed'].includes(row.status)"
+                type="button"
+                class="task-reconcile-btn"
+                @click="handleReconcileUnknownOrder(row)"
+              >
+                核验并解除占用
+              </button>
             </div>
           </div>
         </div>
@@ -1593,13 +1624,13 @@ function getSlippageInfo(fillPrice: number, plannedPrice?: number | null, direct
               </template>
               <div class="fee-estimate-tip">
                 <div class="fee-estimate-tip-title">净盈亏与对账明细（{{ feeSourceLabel }}）</div>
-                <div>· 合计：毛盈亏 {{ formatPnlAmount(trader.totalRealizedPnlAmount, { decimals: 2 }) }}，手续费 {{ feeMoney(feeEstimate.combined_commission_cents) }}<template v-if="feeEstimate.estimated_count > 0">（含预估 {{ feeMoney(feeEstimate.estimated_commission_cents) }}）</template></div>
+                <div>· 合计（已对账 + 预估同口径）：毛盈亏 {{ netMoney(feeEstimate.combined_gross_pnl_cents) }}，手续费 {{ feeMoney(feeEstimate.combined_commission_cents) }}<template v-if="feeEstimate.estimated_count > 0">（含预估 {{ feeMoney(feeEstimate.estimated_commission_cents) }}）</template></div>
                 <div>· 已对账 {{ feeEstimate.confirmed_count }} / {{ feeEstimate.total_count }} 笔：实收净额 {{ netMoney(feeEstimate.net_pnl_cents) }}。</div>
                 <div v-if="feeEstimate.estimated_count">
                   · 预估 {{ feeEstimate.estimated_count }} 笔：结算单尚未返回，按同品种已对账“手续费/手”均值估算，净额 {{ netMoney(feeEstimate.estimated_net_pnl_cents) }}。
                 </div>
                 <div v-if="feeEstimate.unestimated_count">
-                  · {{ feeEstimate.unestimated_count }} 笔缺少同品种对账样本，暂未计入。
+                  · {{ feeEstimate.unestimated_count }} 笔缺少同品种对账样本，暂未计入毛/费/净。
                 </div>
                 <div v-if="!realizedNetComplete">· 结算单返回后自动替换为实收金额，预估值会被修正。</div>
               </div>
@@ -1610,7 +1641,7 @@ function getSlippageInfo(fillPrice: number, plannedPrice?: number | null, direct
             {{ netMoney(feeEstimate.combined_net_pnl_cents) }}
           </span>
           <span class="kpi-sub">
-            毛 {{ formatPnlAmount(trader.totalRealizedPnlAmount, { decimals: 2 }) }} · 费 {{ feeMoney(feeEstimate.combined_commission_cents) }}
+            毛 {{ netMoney(feeEstimate.combined_gross_pnl_cents) }} · 费 {{ feeMoney(feeEstimate.combined_commission_cents) }}
           </span>
         </div>
         <div v-else class="kpi-box">
@@ -3266,6 +3297,18 @@ function getSlippageInfo(fillPrice: number, plannedPrice?: number | null, direct
   font-weight: 600;
 }
 
+.close-message-row.is-warning {
+  color: #92400e;
+}
+
+.close-unknown-explainer {
+  margin: 2px 0 8px;
+  padding: 7px 9px;
+  background: #fffbeb;
+  border: 1px solid #fcd34d;
+  border-radius: 4px;
+}
+
 .close-text-muted {
   color: #64748b;
 }
@@ -3347,7 +3390,6 @@ function getSlippageInfo(fillPrice: number, plannedPrice?: number | null, direct
 .indicator-waiting_quote,
 .indicator-waiting_submit,
 .indicator-waiting_broker,
-.indicator-waiting_ack,
 .indicator-waiting_cancel,
 .indicator-waiting_fills {
   background: #3b82f6;
@@ -3355,6 +3397,7 @@ function getSlippageInfo(fillPrice: number, plannedPrice?: number | null, direct
 }
 
 .indicator-cancel_unconfirmed,
+.indicator-waiting_ack,
 .indicator-blocked {
   background: #f59e0b;
 }
@@ -3385,6 +3428,21 @@ function getSlippageInfo(fillPrice: number, plannedPrice?: number | null, direct
   padding: 1px 5px;
   border-radius: 3px;
   font-size: 10px;
+}
+
+.task-reconcile-btn {
+  border: 1px solid #d97706;
+  background: #fff7ed;
+  color: #9a3412;
+  border-radius: 3px;
+  padding: 2px 7px;
+  font-size: 10px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.task-reconcile-btn:hover {
+  background: #ffedd5;
 }
 
 .icon-error {

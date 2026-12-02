@@ -230,6 +230,9 @@ export const api = {
   getServerStatus: () => invoke<ServerStatusDto>('get_server_status'),
   getServerSettings: () => invoke<ServerSettingsDto>('get_server_settings'),
   updateServerSettings: (req: ServerSettingsUpdate) => invoke<ConfigApplyResult>('update_server_settings', { req }),
+  getFeeSchedule: () => invoke<import('../types').FeeScheduleView>('get_fee_schedule'),
+  updateFeeSchedule: (fees: unknown, source?: string) =>
+    invoke<import('../types').FeeScheduleUpdateResult>('update_fee_schedule', { fees, source }),
   listDevices: () => invoke<DeviceItemDto[]>('list_devices'),
   revokeDevice: (deviceId: string) => invoke<void>('revoke_device', { deviceId }),
   updateDeviceRole: (deviceId: string, role: string) => invoke<void>('update_device_role', { deviceId, role }),

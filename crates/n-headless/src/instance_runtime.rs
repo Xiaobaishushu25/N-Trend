@@ -98,6 +98,7 @@ pub fn spawn(ctx: Arc<ServerContext>) {
                     tokio::spawn(async move {
                         let mut backoff = 1;
                         let mut last_slow_broker_report: Option<Instant> = None;
+                        let mut last_unknown_audit: Option<Instant> = None;
                         loop {
                             if c.is_shutting_down.load(Ordering::Relaxed)
                                 || c.instances
@@ -148,6 +149,47 @@ pub fn spawn(ctx: Arc<ServerContext>) {
                                         last_slow_broker_report = Some(Instant::now());
                                     }
                                     result?;
+                                    if last_unknown_audit
+                                        .is_none_or(|last| last.elapsed() >= Duration::from_secs(30))
+                                    {
+                                        last_unknown_audit = Some(Instant::now());
+                                        let refs = account.engine.unknown_submission_refs().await;
+                                        if !refs.is_empty() {
+                                            match client.submission_journal(&refs).await {
+                                                Ok(journal) => {
+                                                    for reference in refs {
+                                                        let Some(proof) = journal.records.get(&reference) else {
+                                                            continue;
+                                                        };
+                                                        match account.engine.reconcile_unknown_submission(
+                                                            &reference,
+                                                            &s,
+                                                            proof,
+                                                            journal.journal_count,
+                                                        ).await {
+                                                            Ok(true) => tracing::warn!(
+                                                                instance_id = %account.definition.id,
+                                                                order_ref = %reference,
+                                                                "重启对账已自动核销未到桥接/柜台的幽灵委托"
+                                                            ),
+                                                            Ok(false) => {},
+                                                            Err(error) => tracing::debug!(
+                                                                instance_id = %account.definition.id,
+                                                                order_ref = %reference,
+                                                                %error,
+                                                                "未知委托暂不满足安全核销条件"
+                                                            ),
+                                                        }
+                                                    }
+                                                }
+                                                Err(error) => tracing::debug!(
+                                                    instance_id = %account.definition.id,
+                                                    %error,
+                                                    "读取桥接报单日志失败，保留未知委托占用"
+                                                ),
+                                            }
+                                        }
+                                    }
                                     *account.snapshot.write().await = s;
                                     *account.error.write().await = None;
                                     backoff = 1;

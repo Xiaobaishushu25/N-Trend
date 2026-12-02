@@ -1214,7 +1214,9 @@ impl ExecutionEngine {
         let mut s = self.state.lock().await;
         if let Some(id) = incident_id.as_deref() {
             anyhow::ensure!(
-                s.execution_incidents.iter().any(|incident| incident.id == id),
+                s.execution_incidents
+                    .iter()
+                    .any(|incident| incident.id == id),
                 "事故记录不存在: {id}"
             );
         }
@@ -1259,7 +1261,10 @@ impl ExecutionEngine {
                 s.orders.get_mut(&target_id).unwrap().execution_assessment = Some(after.clone())
             }
             AssessmentTargetKind::Position => {
-                s.positions.get_mut(&target_id).unwrap().execution_assessment = Some(after.clone())
+                s.positions
+                    .get_mut(&target_id)
+                    .unwrap()
+                    .execution_assessment = Some(after.clone())
             }
             AssessmentTargetKind::Trade => {
                 s.history
@@ -1269,15 +1274,14 @@ impl ExecutionEngine {
                     .execution_assessment = Some(after.clone())
             }
         }
-        s.execution_assessment_audit
-            .push(ExecutionAssessmentAudit {
-                target_kind,
-                target_id,
-                before,
-                after,
-                changed_at: now,
-                changed_by: AssessmentActor::Operator,
-            });
+        s.execution_assessment_audit.push(ExecutionAssessmentAudit {
+            target_kind,
+            target_id,
+            before,
+            after,
+            changed_at: now,
+            changed_by: AssessmentActor::Operator,
+        });
         self.save(&mut s)?;
         Ok(true)
     }

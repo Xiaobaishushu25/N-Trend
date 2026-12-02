@@ -484,6 +484,21 @@ impl CtpTraderClient {
         Ok(res)
     }
 
+    pub async fn submission_journal(
+        &self,
+        order_refs: &[String],
+    ) -> Result<SubmissionJournalResponse> {
+        let url = format!("{}/order/submissions/query", self.base_url);
+        let response = self
+            .mutation("/order/submissions/query")
+            .json(&serde_json::json!({ "order_refs": order_refs }))
+            .send()
+            .await
+            .with_context(|| format!("查询 CTP 报单持久化日志失败: {}", url))?
+            .error_for_status()?;
+        Ok(response.json().await?)
+    }
+
     pub async fn cancel_order(
         &self,
         order_ref: &str,
@@ -589,7 +604,6 @@ impl CtpTraderClient {
             symbols: &'a [String],
         }
         #[derive(Deserialize)]
-        #[allow(dead_code)]
         struct SubResp {
             success: bool,
             subscribed: Vec<String>,
@@ -604,6 +618,7 @@ impl CtpTraderClient {
             .with_context(|| format!("请求 CTP 订阅行情失败: {}", url))?
             .error_for_status()?;
         let res = resp.json::<SubResp>().await?;
+        anyhow::ensure!(res.success, "CTP 行情桥拒绝订阅请求");
         Ok(res.subscribed)
     }
 
@@ -613,7 +628,6 @@ impl CtpTraderClient {
             symbols: &'a [String],
         }
         #[derive(Deserialize)]
-        #[allow(dead_code)]
         struct UnsubResp {
             success: bool,
             subscribed: Vec<String>,
@@ -628,6 +642,7 @@ impl CtpTraderClient {
             .with_context(|| format!("请求 CTP 退订行情失败: {}", url))?
             .error_for_status()?;
         let res = resp.json::<UnsubResp>().await?;
+        anyhow::ensure!(res.success, "CTP 行情桥拒绝退订请求");
         Ok(res.subscribed)
     }
 

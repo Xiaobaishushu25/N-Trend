@@ -734,3 +734,67 @@ async fn instance_rename_updates_catalog_and_persists() {
         "螺纹实盘1号"
     );
 }
+
+#[tokio::test]
+async fn global_fee_profile_updates_candidate_instances_only() {
+    let root = directory();
+    let db = crate::storage::connect(&root.join("test.db"))
+        .await
+        .unwrap();
+    let dir = migrate_default(&root).unwrap();
+    let registry = Arc::new(StrategyRegistry::default());
+    let cfg = ExecutionConfig {
+        min_entry_risk_ticks: 10,
+        ..config()
+    };
+    let e = Arc::new(ExecutionEngine::with_config_path(
+        CtpTraderClient::for_port(1),
+        cfg.clone(),
+        Some(dir.join("trader_config.json")),
+    ));
+    let manager = InstanceManager::open(db, root.clone(), e, registry)
+        .await
+        .unwrap();
+    let account = AccountDefinition {
+        id: "paper-fee".into(),
+        name: "paper".into(),
+        kind: AccountKind::Paper {
+            config: paper_config(10000.0),
+        },
+    };
+    let strategy = crate::trader::candidates::definition(
+        crate::trader::candidates::P2,
+        crate::trader::candidates::Parameters::reference_snapshot(),
+    );
+    let id = manager
+        .create("candidate".into(), account, strategy.clone(), cfg)
+        .await
+        .unwrap();
+
+    let mut fees = crate::trader::candidates::Parameters::reference_snapshot().fees;
+    fees.id = "global-fee-test-v2".into();
+    let results = manager.apply_fee_profile(&fees).await;
+    let updated = results
+        .iter()
+        .find(|row| row["instance_id"] == serde_json::json!(id))
+        .unwrap();
+    assert_eq!(updated["status"], "updated");
+    assert_eq!(updated["fee_version"], "global-fee-test-v2");
+    let runtime = manager.get(&id).await.unwrap();
+    let stored = runtime.engine.definition().await;
+    assert_eq!(stored.parameters["fees"]["id"], "global-fee-test-v2");
+    assert_eq!(stored.parameters["calendar"], strategy.parameters["calendar"]);
+
+    let again = manager.apply_fee_profile(&fees).await;
+    let unchanged = again
+        .iter()
+        .find(|row| row["instance_id"] == serde_json::json!(id))
+        .unwrap();
+    assert_eq!(unchanged["status"], "unchanged");
+    // 原生 N 策略没有费用表，应跳过。
+    let native = again
+        .iter()
+        .find(|row| row["instance_id"] == "default")
+        .unwrap();
+    assert_eq!(native["status"], "skipped");
+}

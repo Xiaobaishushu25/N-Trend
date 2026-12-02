@@ -47,13 +47,47 @@ function setup(listenOverride) {
   const source = fs.readFileSync('src/stores/liveTrader.ts', 'utf8')
   const compiled = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } })
   vm.runInNewContext(compiled.outputText, context)
-  return { store: context.exports.useLiveTraderStore(), events, api, pool: poolModule.exports }
+  return { store: context.exports.useLiveTraderStore(), events, api, pool: poolModule.exports, time: timeModule.exports }
 }
 
 function snapshot() {
   return { source: 'server', bridge_online: true, health: { ready: true, healthy: true },
     account: { balance: 1000 }, broker_positions: [] }
 }
+
+test('fee ledger keeps gross minus fee equal to net for the same record scope', () => {
+  const { time } = setup()
+  const record = (id, instrument, amount, fee) => ({
+    id, instrument_id: instrument, symbol: instrument, volume: 1,
+    realized_pnl_amount: amount, realized_pnl_pts: 0, fee_reconciliation: fee,
+  })
+  const confirmed = { status: 'confirmed', commission_cents: 350, net_pnl_cents: -250 }
+  const pending = { status: 'pending', commission_cents: null, net_pnl_cents: null }
+
+  // 已对账 + 预估：毛、费、净必须来自同一记录集，保证 净 = 毛 − 费。
+  const mixed = time.summarizeTradeFeesWithEstimate([
+    record('a', 'pb2701', 1, confirmed),
+    record('b', 'pb2701', 20, pending),
+  ])
+  assert.equal(mixed.estimated_count, 1)
+  assert.equal(mixed.combined_net_pnl_cents, 1400)
+  assert.equal(mixed.combined_commission_cents, 700)
+  assert.equal(mixed.combined_gross_pnl_cents, 2100)
+  assert.equal(mixed.combined_gross_pnl_cents, mixed.combined_net_pnl_cents + mixed.combined_commission_cents)
+
+  // 缺同品种样本的单不进毛/费/净，三者仍自洽。
+  const partial = time.summarizeTradeFeesWithEstimate([
+    record('a', 'pb2701', 1, confirmed),
+    record('c', 'jd2701', 5, pending),
+  ])
+  assert.equal(partial.unestimated_count, 1)
+  assert.equal(partial.combined_net_pnl_cents, -250)
+  assert.equal(partial.combined_commission_cents, 350)
+  assert.equal(partial.combined_gross_pnl_cents, 100)
+  assert.equal(partial.combined_gross_pnl_cents, partial.combined_net_pnl_cents + partial.combined_commission_cents)
+
+  assert.equal(time.summarizeTradeFeesWithEstimate([]).combined_gross_pnl_cents, null)
+})
 
 test('net PnL preserves confirmed zero fees and does not mix accounts or unconfirmed records', async () => {
   const { store, api } = setup()
@@ -117,6 +151,20 @@ test('instance flatten keeps the request and updates close progress from the liv
   assert.equal(store.closeRequest.error, '连接中断')
   await store.selectInstance('ctp-b')
   assert.equal(store.closeRequest, null)
+})
+
+test('ghost-order reconciliation uses the guarded instance action and refreshes state', async () => {
+  const { store } = setup()
+  let payload, refreshed = 0
+  store.instanceAction = async action => {
+    payload = action
+    return { reconciled: true }
+  }
+  store.refresh = async () => { refreshed += 1 }
+  assert.equal(await store.reconcileUnknownOrder('179613200600'), true)
+  assert.equal(payload.action, 'reconcile_unknown_order')
+  assert.equal(payload.order_ref, '179613200600')
+  assert.equal(refreshed, 1)
 })
 
 test('relogin invalidates a pending old snapshot and still refreshes the selected account', async () => {
@@ -637,6 +685,10 @@ test('actual condition-pool template shows blocked reasons and omits execution c
     fmtPrice: identity, formatCondTs: identity, isWarningNote: () => true,
     getNoteCategory: () => '准入过滤', formatNoteText: identity, getNoteTooltip: identity,
     formatWaitBars: identity, isConditionRejected: () => false,
+    conditionPage: 1, conditionPageSize: 50, conditionPageCount: 1,
+    get pagedConditionPool() { return store.conditionPool },
+    get conditionRange() { return { start: 1, end: store.conditionPool.length } },
+    onConditionPageChange() {},
     AlertTriangle: {}, Bolt: {}, ExternalLink: {}, InfoCircle: {}, }
   function renderPool() {
     const app = Vue.createSSRApp({ render() { return render(context, []) } })
@@ -771,6 +823,10 @@ test('rejected conditions with unfilled reason show readable labels, no retry te
     formatWaitBars,
     isConditionRejected,
     isConditionClosing: () => false,
+    conditionPage: 1, conditionPageSize: 50, conditionPageCount: 1,
+    get pagedConditionPool() { return store.conditionPool },
+    get conditionRange() { return { start: 1, end: store.conditionPool.length } },
+    onConditionPageChange() {},
     AlertTriangle: {},
     Bolt: {},
     ExternalLink: {},

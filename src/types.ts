@@ -911,6 +911,46 @@ export interface ServerSettingsUpdate {
   email?: Partial<EmailSettings> & { smtpPassword?: string }
 }
 
+/** 服务端全局费用表（版本库里的活动版本）。 */
+export interface FeeProfileDto {
+  id: string
+  products: Record<string, ContractFeesDto>
+  [key: string]: unknown
+}
+
+export interface FeeRuleDto {
+  fixed_yuan_per_lot: number
+  notional_rate: number
+}
+
+export interface ContractFeesDto {
+  open?: FeeRuleDto | null
+  close_today?: FeeRuleDto | null
+  close_yesterday?: FeeRuleDto | null
+  roundtrip_fixed_yuan_per_lot?: number | null
+}
+
+export interface FeeScheduleView {
+  version: string
+  fees: FeeProfileDto
+  source?: string | null
+  created_at: number
+}
+
+export interface FeeScheduleInstanceResult {
+  instance_id: string
+  name: string
+  status: 'updated' | 'unchanged' | 'skipped' | 'error'
+  fee_version?: string
+  previous_fee_version?: string | null
+  detail?: string
+}
+
+export interface FeeScheduleUpdateResult {
+  schedule: FeeScheduleView
+  instances: FeeScheduleInstanceResult[]
+}
+
 export interface ConfigApplyResult {
   applied: string[]
   restartRequired: string[]
@@ -963,6 +1003,9 @@ export interface CtpHealth {
   sync_error?: string | null
   login_error?: string | null
   login_error_code?: number | null
+  retry_pending?: boolean
+  retry_attempt?: number
+  retry_elapsed_seconds?: number
   settlement_confirmed?: boolean
   user_id?: string
   account_updated_at?: number
@@ -1528,6 +1571,8 @@ export interface TradeFeeEstimateSummary extends TradeFeeSummary {
   combined_net_pnl_cents: number | null
   /** 已对账实收 + 预估的合计手续费（分） */
   combined_commission_cents: number | null
+  /** 与净额同口径的毛盈亏合计（分）= 合计净盈亏 + 合计手续费，保证 净 = 毛 − 费 */
+  combined_gross_pnl_cents: number | null
 }
 
 export interface LiveTradeStatistics {

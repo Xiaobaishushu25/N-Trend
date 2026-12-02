@@ -186,6 +186,21 @@ pub struct OrderInsertResponse {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SubmissionJournalRecord {
+    pub found: bool,
+    pub covered: bool,
+    pub result: Option<OrderInsertResponse>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SubmissionJournalResponse {
+    pub journal_count: usize,
+    pub min_order_ref: Option<String>,
+    pub max_order_ref: Option<String>,
+    pub records: std::collections::HashMap<String, SubmissionJournalRecord>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OrderCancelRequest {
     pub order_ref: String,
     pub instrument_id: String,

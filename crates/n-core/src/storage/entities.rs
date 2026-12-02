@@ -776,3 +776,25 @@ pub mod server_settings {
 
     impl ActiveModelBehavior for ActiveModel {}
 }
+
+/// Immutable, versioned fee schedules. The active version is referenced from
+/// `settings` so a fee update never rewrites history.
+pub mod fee_schedules {
+    use sea_orm::entity::prelude::*;
+    use serde::{Deserialize, Serialize};
+
+    #[derive(Clone, Debug, PartialEq, DeriveEntityModel, Serialize, Deserialize)]
+    #[sea_orm(table_name = "fee_schedules")]
+    pub struct Model {
+        #[sea_orm(primary_key, auto_increment = false)]
+        pub version: String,
+        pub payload: String,
+        pub source: Option<String>,
+        pub created_at: i64,
+    }
+
+    #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
+    pub enum Relation {}
+
+    impl ActiveModelBehavior for ActiveModel {}
+}

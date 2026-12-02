@@ -1270,6 +1270,24 @@ pub async fn update_server_settings(
         .map_err(|e| e.message)
 }
 
+#[tauri::command]
+pub async fn get_fee_schedule(state: State<'_, Arc<AppState>>) -> Result<Value, String> {
+    state.api.get_fee_schedule().await.map_err(|e| e.message)
+}
+
+#[tauri::command]
+pub async fn update_fee_schedule(
+    state: State<'_, Arc<AppState>>,
+    fees: Value,
+    source: Option<String>,
+) -> Result<Value, String> {
+    state
+        .api
+        .update_fee_schedule(&fees, source.as_deref())
+        .await
+        .map_err(|e| e.message)
+}
+
 // ── Admin & Runtime Controls ──
 
 #[tauri::command]

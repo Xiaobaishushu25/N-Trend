@@ -30,6 +30,11 @@ pub struct ServerContext {
     pub(crate) scan_publication: Mutex<()>,
     pub scheduler_running: AtomicBool,
     pub execution_engine: Arc<n_core::trader::ExecutionEngine>,
+    /// Serialize global fee-schedule updates (persist + fan-out) across admins.
+    pub fee_schedule_update: Mutex<()>,
+    /// Active server-wide fee schedule; immutable versions live in SQLite and
+    /// this is the hot copy used for updates and the settings screen.
+    pub fee_schedule: RwLock<n_core::trader::fee_schedule::FeeSchedule>,
     pub instances: tokio::sync::OnceCell<Arc<n_core::trader::instances::InstanceManager>>,
     pub ctp_sidecars: Mutex<std::collections::HashMap<String, crate::ctp_sidecar::CtpSidecar>>,
     pub ctp_login_control: Mutex<()>,
@@ -118,6 +123,8 @@ impl ServerContext {
             scan_publication: Mutex::new(()),
             scheduler_running: AtomicBool::new(true),
             execution_engine,
+            fee_schedule_update: Mutex::new(()),
+            fee_schedule: RwLock::new(n_core::trader::fee_schedule::FeeSchedule::builtin()),
             instances: tokio::sync::OnceCell::new(),
             ctp_sidecars: Mutex::new(std::collections::HashMap::new()),
             ctp_login_control: Mutex::new(()),

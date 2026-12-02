@@ -32,6 +32,9 @@ pub(super) enum RejectionWait {
         rejected_trading_day: String,
         is_exit: bool,
     },
+    Position {
+        submitted_at: i64,
+    },
 }
 
 impl RejectionWait {
@@ -68,6 +71,14 @@ impl RejectionWait {
                 // price after reconciliation, even if the book cannot reprice.
                 q.timestamp <= *submitted_at
                     || !(repriced || new_band || *is_exit && can_check_again(*submitted_at))
+            }
+            Self::Position { submitted_at } => {
+                // Error 30 (close quantity exceeds position) is asynchronous and
+                // previously retried on every quote. Require a fresh complete
+                // broker snapshot and a wider cool-down before trying again.
+                now < submitted_at.saturating_add(30)
+                    || orders_synced_at <= *submitted_at as f64
+                    || q.timestamp <= *submitted_at
             }
         }
     }
@@ -129,6 +140,9 @@ impl ExecutionState {
             }
             let wait = if order.note.contains("该交易席位未连接到交易所") {
                 RejectionWait::Seat { submitted_at }
+            } else if order.note.contains("平仓量超过持仓量") || order.note.contains("[30]")
+            {
+                RejectionWait::Position { submitted_at }
             } else if order.note.contains("报单价格不在涨跌停板价范围内") {
                 RejectionWait::Price {
                     submitted_at,

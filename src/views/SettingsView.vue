@@ -75,6 +75,8 @@ import type {
   ServerSettingsUpdate,
   ServerStatusDto,
   SymbolRow,
+  FeeScheduleInstanceResult,
+  FeeScheduleView,
 } from '../types'
 
 const appStore = useAppStore()
@@ -555,6 +557,76 @@ async function saveServerSettings() {
   }
 }
 
+// ── 3b. 全局费用表（版本库 + 自动下发） ──
+const feeSchedule = ref<FeeScheduleView | null>(null)
+const feeScheduleText = ref('')
+const feeScheduleLoading = ref(false)
+const feeScheduleSaving = ref(false)
+const feeScheduleResults = ref<FeeScheduleInstanceResult[]>([])
+const feeScheduleStatusLabel: Record<string, string> = {
+  updated: '已更新',
+  unchanged: '已是最新',
+  skipped: '跳过',
+  error: '失败',
+}
+const feeScheduleUpdatedAt = computed(() => {
+  const ts = feeSchedule.value?.created_at
+  return ts ? new Date(ts * 1000).toLocaleString('zh-CN', { hour12: false }) : '—'
+})
+
+async function loadFeeSchedule() {
+  if (!isAdmin.value) return
+  feeScheduleLoading.value = true
+  try {
+    const schedule = await api.getFeeSchedule()
+    feeSchedule.value = schedule
+    feeScheduleText.value = JSON.stringify(schedule.fees, null, 2)
+  } catch (e: any) {
+    message.error(`读取费用表失败: ${e?.message || e}`)
+  } finally {
+    feeScheduleLoading.value = false
+  }
+}
+
+function formatFeeSchedule() {
+  try {
+    feeScheduleText.value = JSON.stringify(JSON.parse(feeScheduleText.value), null, 2)
+  } catch {
+    message.error('费用表 JSON 语法错误')
+  }
+}
+
+async function saveFeeSchedule() {
+  if (feeScheduleSaving.value) return
+  let parsed: any
+  try {
+    parsed = JSON.parse(feeScheduleText.value)
+  } catch {
+    message.error('费用表 JSON 语法错误，请修正后再保存')
+    return
+  }
+  const fees = parsed && typeof parsed === 'object' && 'fees' in parsed ? parsed.fees : parsed
+  feeScheduleSaving.value = true
+  try {
+    const result = await api.updateFeeSchedule(fees, 'settings-ui')
+    feeSchedule.value = result.schedule
+    feeScheduleText.value = JSON.stringify(result.schedule.fees, null, 2)
+    feeScheduleResults.value = result.instances || []
+    const updated = feeScheduleResults.value.filter(row => row.status === 'updated').length
+    const failed = feeScheduleResults.value.filter(row => row.status === 'error')
+    if (failed.length) {
+      message.warning(`费用表 ${result.schedule.version} 已生效，${updated} 个实例更新，${failed.length} 个失败：${failed.map(row => row.name).join('、')}`)
+    } else {
+      message.success(`费用表 ${result.schedule.version} 已生效，${updated} 个实例已更新`)
+    }
+    liveTraderStore.loadInstances().catch(() => {})
+  } catch (e: any) {
+    message.error(`保存费用表失败: ${e?.message || e}`)
+  } finally {
+    feeScheduleSaving.value = false
+  }
+}
+
 // ── 4. 多端设备管理 ──
 const deviceList = ref<DeviceItemDto[]>([])
 const loadingDevices = ref(false)
@@ -773,6 +845,7 @@ onMounted(async () => {
   if (isAdmin.value) {
     loadServerSettings()
     loadDevices()
+    loadFeeSchedule()
   }
 })
 </script>
@@ -1361,6 +1434,47 @@ onMounted(async () => {
                   />
                 </div>
               </div>
+
+              <label class="section-title">全局费用表（交易准入）</label>
+              <div class="setting-card fee-schedule-card">
+                <div class="setting-card-row">
+                  <div class="row-label">
+                    活动版本
+                    <Tip text="费用表按版本不可变保存；更新会写入新版本，并自动下发到全部候选策略实例。" />
+                  </div>
+                  <div class="fee-schedule-meta">
+                    <code>{{ feeSchedule?.version || '—' }}</code>
+                    <span>来源 {{ feeSchedule?.source || '—' }} · 更新 {{ feeScheduleUpdatedAt }}</span>
+                  </div>
+                </div>
+                <div class="setting-card-row fee-schedule-editor-row">
+                  <div class="row-label">费率 JSON</div>
+                  <div class="fee-schedule-actions">
+                    <n-button size="small" secondary :loading="feeScheduleLoading" @click="loadFeeSchedule">重新加载</n-button>
+                    <n-button size="small" secondary @click="formatFeeSchedule">格式化</n-button>
+                  </div>
+                </div>
+                <n-input
+                  v-model:value="feeScheduleText"
+                  type="textarea"
+                  class="fee-schedule-editor"
+                  :autosize="{ minRows: 10, maxRows: 18 }"
+                  placeholder='费用表 JSON，例如 {"id":"...","products":{...}}'
+                />
+                <div class="fee-schedule-foot">
+                  <span class="fee-schedule-hint">改费率时请同时更新 JSON 里的 <code>id</code>（版本号）——同一版本号内容不可变。保存后立即写入新版本并自动下发到全部候选策略实例；在途条件单/持仓继续按各自冻结版本运行。</span>
+                  <n-button type="primary" size="small" :loading="feeScheduleSaving" @click="saveFeeSchedule">
+                    保存并下发到全部实例
+                  </n-button>
+                </div>
+                <div v-if="feeScheduleResults.length" class="fee-schedule-results">
+                  <div v-for="row in feeScheduleResults" :key="row.instance_id" class="fee-schedule-result">
+                    <span class="fee-schedule-result-name">{{ row.name || row.instance_id }}</span>
+                    <span class="fee-schedule-result-status" :class="`is-${row.status}`">{{ feeScheduleStatusLabel[row.status] || row.status }}</span>
+                    <span class="fee-schedule-result-detail">{{ row.fee_version || row.detail || '' }}</span>
+                  </div>
+                </div>
+              </div>
             </div>
           </n-scrollbar>
 
@@ -1700,6 +1814,77 @@ onMounted(async () => {
 
 .setting-card-row:last-child {
   border-bottom: none;
+}
+
+/* 全局费用表 */
+.fee-schedule-meta {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 2px;
+  font-size: 12px;
+  color: #64748b;
+}
+.fee-schedule-meta code {
+  font-size: 12px;
+  color: var(--n-text-color);
+  word-break: break-all;
+  text-align: right;
+}
+.fee-schedule-editor-row {
+  padding-bottom: 8px;
+}
+.fee-schedule-actions {
+  display: flex;
+  gap: 8px;
+}
+.fee-schedule-editor {
+  margin-bottom: 8px;
+}
+.fee-schedule-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 4px 0 10px;
+}
+.fee-schedule-hint {
+  font-size: 12px;
+  color: #64748b;
+  line-height: 1.5;
+  max-width: 560px;
+}
+.fee-schedule-results {
+  border-top: 1px solid var(--n-border-color);
+  padding-top: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.fee-schedule-result {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+}
+.fee-schedule-result-name {
+  min-width: 130px;
+  font-weight: 600;
+}
+.fee-schedule-result-status.is-updated {
+  color: #059669;
+}
+.fee-schedule-result-status.is-error {
+  color: #dc2626;
+}
+.fee-schedule-result-status.is-skipped,
+.fee-schedule-result-status.is-unchanged {
+  color: #64748b;
+}
+.fee-schedule-result-detail {
+  color: #94a3b8;
+  word-break: break-all;
 }
 
 .password-row-wrap {

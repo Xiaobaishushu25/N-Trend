@@ -22,6 +22,7 @@ def load_bridge():
     api.CThostFtdcQryInstrumentField = types.SimpleNamespace
     api.CThostFtdcInputOrderActionField = types.SimpleNamespace
     api.CThostFtdcInputOrderField = types.SimpleNamespace
+    api.CThostFtdcReqAuthenticateField = types.SimpleNamespace
     for name in ["D_Buy", "D_Sell", "OF_Open", "OF_CloseToday", "OF_Close", "OPT_LimitPrice",
                  "HF_Speculation", "TC_GFD", "VC_AV", "CC_Immediately", "FCC_NotForceClose"]:
         setattr(api, "THOST_FTDC_" + name, name)
@@ -60,6 +61,9 @@ class FakeApi:
             self.calls.append((kind, req_id, time.monotonic()))
             self.changed.notify_all()
         return self.return_code
+
+    def ReqAuthenticate(self, req, req_id):
+        return self.send("auth", req_id)
 
     def ReqQryTradingAccount(self, req, req_id):
         return self.send("account", req_id)
@@ -123,13 +127,36 @@ class QueryTests(unittest.TestCase):
         self.assertNotIn("fixture-auth",json.dumps(self.m.update_events))
         self.assertEqual(self.m.update_events[-1]["type"],"login_error")
 
-    def test_auth_failure_is_published_without_automatic_retry(self):
-        info=types.SimpleNamespace(ErrorID=7,ErrorMsg="invalid auth code")
+    def test_transient_auth_failure_is_retried_automatically(self):
+        info = types.SimpleNamespace(ErrorID=8, ErrorMsg="front not active")
         with patch.object(bridge.threading, "Thread") as retry_thread:
-            self.m.OnRspAuthenticate(None,info,1,True)
+            self.m.OnRspAuthenticate(None, info, 1, True)
+        retry_thread.assert_called_once()
+        self.assertFalse(self.m.is_authenticated)
+        self.assertEqual(self.m.health_snapshot()["login_error_code"], 8)
+
+    def test_credential_auth_failure_is_not_retried(self):
+        info = types.SimpleNamespace(ErrorID=3, ErrorMsg="invalid credentials")
+        with patch.object(bridge.threading, "Thread") as retry_thread:
+            self.m.OnRspAuthenticate(None, info, 1, True)
         retry_thread.assert_not_called()
         self.assertFalse(self.m.is_authenticated)
-        self.assertEqual(self.m.health_snapshot()["login_error_code"],7)
+        self.assertEqual(self.m.health_snapshot()["login_error_code"], 3)
+
+    def test_transient_auth_retry_resends_authenticate(self):
+        self.m.config.update(BrokerID="9999", UserID="fixture-user",
+                             AppID="fixture-app", AuthCode="fixture-auth")
+        self.m.is_connected = True
+        self.m.is_logged_in = False
+        self.m.api = FakeApi()
+        info = types.SimpleNamespace(ErrorID=8, ErrorMsg="front not active")
+        with patch.object(bridge, "AUTH_RETRY_INITIAL_SECONDS", 0.02), \
+             patch.object(bridge, "AUTH_RETRY_MAX_SECONDS", 0.02):
+            self.m.OnRspAuthenticate(None, info, 1, True)
+            deadline = time.time() + 2.0
+            while time.time() < deadline and not any(k == "auth" for k, _, _ in self.m.api.calls):
+                time.sleep(0.01)
+        self.assertTrue(any(k == "auth" for k, _, _ in self.m.api.calls))
 
     def setUp(self):
         self.m = bridge.CtpTraderManager({})
@@ -354,6 +381,32 @@ class QueryTests(unittest.TestCase):
             server.shutdown()
             server.server_close()
 
+    def test_submission_journal_query_distinguishes_missing_covered_ref(self):
+        bridge.g_trader_mgr = self.m
+        self.m._submitted_requests = {
+            "100": {"fingerprint": "a", "result": {"success": True, "order_ref": "100", "msg": "ok"}},
+            "102": {"fingerprint": "b", "result": {"success": False, "order_ref": "102", "msg": "rejected"}},
+        }
+        server = socketserver.ThreadingTCPServer(("127.0.0.1", 0), bridge.CtpHttpHandler)
+        server.daemon_threads = True
+        worker = threading.Thread(target=server.serve_forever, daemon=True)
+        worker.start()
+        try:
+            request = urllib.request.Request(
+                f"http://127.0.0.1:{server.server_address[1]}/order/submissions/query",
+                data=json.dumps({"order_refs": ["101", "102", "999"]}).encode(),
+                headers={"Content-Type": "application/json"}, method="POST")
+            with urllib.request.urlopen(request, timeout=2) as response:
+                result = json.load(response)
+            self.assertEqual(result["journal_count"], 2)
+            self.assertFalse(result["records"]["101"]["found"])
+            self.assertTrue(result["records"]["101"]["covered"])
+            self.assertTrue(result["records"]["102"]["found"])
+            self.assertFalse(result["records"]["999"]["covered"])
+        finally:
+            server.shutdown()
+            server.server_close()
+
     def test_sse_initial_snapshot_and_event_update_without_counter_queries(self):
         bridge.g_trader_mgr = self.m
         server = socketserver.ThreadingTCPServer(("127.0.0.1", 0), bridge.CtpHttpHandler)
@@ -511,6 +564,28 @@ class MarketDataTests(unittest.TestCase):
         self.assertEqual(self.md.ring_buffer[1]["status"], "logged_in")
         self.assertIn("rb2501", self.md.api.subscribed)
         self.assertIn("hc2501", self.md.api.subscribed)
+
+    def test_md_subscribe_is_case_insensitive_and_idempotent(self):
+        self.md.is_logged_in = True
+        self.assertTrue(self.md.subscribe(["rb2501", "rb2501", "cu2412"]))
+        self.assertEqual(self.md.api.subscribed, ["rb2501", "cu2412"])
+
+        # Position reconciliation and SSE recovery may repeat the desired set.
+        # Neither exact nor case-only duplicates may reach SubscribeMarketData.
+        self.assertTrue(self.md.subscribe(["RB2501", "cu2412"]))
+        self.assertEqual(self.md.api.subscribed, ["rb2501", "cu2412"])
+        self.assertEqual(self.md.subscribed_symbols, {"rb2501", "cu2412"})
+
+    def test_md_subscribe_sync_rejection_remains_retryable(self):
+        self.md.is_logged_in = True
+        self.md.api.return_code = -2
+        self.assertFalse(self.md.subscribe(["rb2501"]))
+        self.assertNotIn("rb2501", self.md.subscribed_symbols)
+
+        self.md.api.return_code = 0
+        self.assertTrue(self.md.subscribe(["rb2501"]))
+        self.assertEqual(self.md.api.subscribed, ["rb2501", "rb2501"])
+        self.assertIn("rb2501", self.md.subscribed_symbols)
 
     def test_http_market_endpoints(self):
         bridge.g_md_mgr = self.md

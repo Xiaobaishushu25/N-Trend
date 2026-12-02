@@ -1127,6 +1127,52 @@ impl RemoteApiClient {
             .await
     }
 
+    // ── Global fee schedule ──
+
+    fn unwrap_api_data(response: Value) -> Result<Value, ApiErrorResponse> {
+        if response["success"] == false {
+            return Err(ApiErrorResponse::new(
+                "FEE_SCHEDULE_ERROR",
+                response["error"]
+                    .as_str()
+                    .unwrap_or("费用表操作失败")
+                    .to_owned(),
+                "",
+            ));
+        }
+        Ok(response.get("data").cloned().unwrap_or(response))
+    }
+
+    pub async fn get_fee_schedule(&self) -> Result<Value, ApiErrorResponse> {
+        let response: Value = self
+            .execute(self.request(Method::GET, "trader/fee-schedule"))
+            .await?;
+        Self::unwrap_api_data(response)
+    }
+
+    pub async fn update_fee_schedule(
+        &self,
+        fees: &Value,
+        source: Option<&str>,
+    ) -> Result<Value, ApiErrorResponse> {
+        #[derive(Serialize)]
+        struct Body<'a> {
+            fees: &'a Value,
+            source: Option<&'a str>,
+        }
+        // Fee updates are idempotent per version, but never retried blindly:
+        // the fan-out already happened if the first response was lost.
+        let response: Value = self
+            .execute_with_retry(
+                self.request(Method::PUT, "trader/fee-schedule")
+                    .json(&Body { fees, source }),
+                false,
+                None,
+            )
+            .await?;
+        Self::unwrap_api_data(response)
+    }
+
     pub async fn set_last_group(&self, group_id: Option<i64>) -> Result<(), ApiErrorResponse> {
         #[derive(Serialize)]
         struct Body {

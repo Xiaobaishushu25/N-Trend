@@ -2098,6 +2098,143 @@ impl ExecutionEngine {
         self.reconcile_inner(snapshot, false).await
     }
 
+    /// Unknown submissions reserve quantity to prevent duplicate closes. They
+    /// may be released only with durable bridge evidence plus a fresh broker
+    /// snapshot proving that the request never arrived and no fill occurred.
+    pub async fn unknown_submission_refs(&self) -> Vec<String> {
+        let s = self.state.lock().await;
+        s.unsettled_orders
+            .iter()
+            .filter_map(|reference| {
+                s.orders.get(reference).filter(|order| {
+                    order.reason.is_some()
+                        && matches!(order.phase, OrderPhase::Unknown | OrderPhase::CancelPending)
+                        && order.filled == 0
+                        && order.reported_filled == 0
+                })?;
+                Some(reference.clone())
+            })
+            .collect()
+    }
+
+    pub async fn reconcile_unknown_submission(
+        &self,
+        reference: &str,
+        snapshot: &serde_json::Value,
+        journal: &SubmissionJournalRecord,
+        journal_count: usize,
+    ) -> Result<bool> {
+        anyhow::ensure!(journal_count > 0, "桥接报单日志为空，不能安全核销");
+        anyhow::ensure!(!journal.found, "桥接报单日志存在该委托，不能按未发送核销");
+        anyhow::ensure!(
+            journal.covered,
+            "桥接报单日志范围未覆盖该委托编号，不能安全核销"
+        );
+        let health = &snapshot["health"];
+        anyhow::ensure!(
+            health["ready"].as_bool().unwrap_or(false)
+                && health["logged_in"].as_bool().unwrap_or(false)
+                && !health["sync_pending"].as_bool().unwrap_or(true),
+            "柜台尚未完成订单、成交和持仓对账"
+        );
+
+        let mut s = self.state.lock().await;
+        let Some(order) = s.orders.get(reference).cloned() else {
+            anyhow::bail!("本地委托不存在")
+        };
+        if matches!(order.phase, OrderPhase::Terminal | OrderPhase::Rejected) {
+            return Ok(false);
+        }
+        anyhow::ensure!(
+            matches!(order.phase, OrderPhase::Unknown | OrderPhase::CancelPending)
+                && order.reason.is_some()
+                && order.filled == 0
+                && order.reported_filled == 0,
+            "该委托当前状态不允许按幽灵委托核销"
+        );
+        for key in [
+            "orders_updated_at",
+            "trades_updated_at",
+            "positions_updated_at",
+        ] {
+            anyhow::ensure!(
+                health[key].as_f64().unwrap_or_default() > order.submitted_at as f64,
+                "柜台快照早于该委托，不能安全核销"
+            );
+        }
+        anyhow::ensure!(
+            !snapshot["orders"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|raw| { raw["order_ref"].as_str() == Some(reference) }),
+            "柜台订单中存在该委托，不能按未发送核销"
+        );
+        anyhow::ensure!(
+            !snapshot["trades"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|raw| { raw["order_ref"].as_str() == Some(reference) }),
+            "柜台成交中存在该委托，不能按未发送核销"
+        );
+        let position = s
+            .positions
+            .get(&order.condition_id)
+            .filter(|position| !position.is_closed && position.volume > 0)
+            .ok_or_else(|| anyhow::anyhow!("对应托管持仓已不存在，请先按柜台持仓对账"))?;
+        let broker_direction = if position.direction == "up" {
+            "buy"
+        } else {
+            "sell"
+        };
+        let expected: i32 = s
+            .positions
+            .values()
+            .filter(|candidate| {
+                !candidate.is_closed
+                    && candidate
+                        .instrument_id
+                        .eq_ignore_ascii_case(&position.instrument_id)
+                    && (if candidate.direction == "up" {
+                        "buy"
+                    } else {
+                        "sell"
+                    }) == broker_direction
+            })
+            .map(|candidate| candidate.volume)
+            .sum();
+        let actual: i32 = snapshot["broker_positions"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|raw| {
+                raw["instrument_id"]
+                    .as_str()
+                    .unwrap_or("")
+                    .eq_ignore_ascii_case(&position.instrument_id)
+                    && raw["direction"].as_str() == Some(broker_direction)
+            })
+            .map(|raw| raw["position"].as_i64().unwrap_or_default() as i32)
+            .sum();
+        anyhow::ensure!(
+            actual >= expected && expected > 0,
+            "柜台持仓已少于托管持仓，可能存在未回报成交，禁止核销"
+        );
+
+        let order = s.orders.get_mut(reference).unwrap();
+        order.phase = OrderPhase::Rejected;
+        order.cancel_attempts = 0;
+        order.note = "对账核销：桥接持久化日志无此委托，最新柜台订单/成交也无记录，且持仓未减少；确认原报单未到柜台，已解除防重复占用".into();
+        s.record_order_update(reference);
+        self.save(&mut s)?;
+        tracing::warn!(
+            order_ref = reference,
+            "幽灵委托经多源证据核销，已解除防重复占用"
+        );
+        Ok(true)
+    }
+
     /// Reconcile broker state and forward `ExecutionUpdate` to strategies that
     /// handle it, under a single `state` lock acquisition.
     pub async fn reconcile_and_dispatch(

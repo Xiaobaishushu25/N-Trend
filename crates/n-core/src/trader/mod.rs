@@ -4,6 +4,7 @@ pub mod candidates;
 pub mod client;
 pub mod comparison;
 pub mod execution;
+pub mod fee_schedule;
 pub mod instances;
 pub mod model;
 pub mod overnight;

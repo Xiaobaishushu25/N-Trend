@@ -512,6 +512,92 @@ impl InstanceManager {
         }
         json!({"default_instance_id":DEFAULT_INSTANCE,"instances":rows,"modules":self.registry.catalog()})
     }
+
+    /// Apply a server-wide fee schedule to every instance that has a frozen fee
+    /// table. Instances without one are skipped; per-instance failures are
+    /// reported instead of aborting the whole update.
+    pub async fn apply_fee_profile(&self, fees: &super::candidates::FeeProfile) -> Vec<Value> {
+        let runtimes = {
+            self.runtimes
+                .read()
+                .await
+                .values()
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        let mut results = Vec::with_capacity(runtimes.len());
+        for r in runtimes {
+            let id = r.definition.id.clone();
+            let name = r.definition.name.clone();
+            let _control = r.control.lock().await;
+            let entry = match super::candidates::replace_fee_profile(
+                &r.engine.definition().await,
+                fees,
+            ) {
+                Ok(None) => json!({
+                    "instance_id": id,
+                    "name": name,
+                    "status": "skipped",
+                    "detail": "该策略未冻结费用表",
+                }),
+                Ok(Some(super::candidates::FeeProfileReplacement {
+                    changed: false,
+                    fee_version,
+                    ..
+                })) => json!({
+                    "instance_id": id,
+                    "name": name,
+                    "status": "unchanged",
+                    "fee_version": fee_version,
+                }),
+                Ok(Some(super::candidates::FeeProfileReplacement {
+                    definition,
+                    changed: true,
+                    previous_fee_version,
+                    fee_version,
+                })) => match r
+                    .engine
+                    .configure_strategy_with_note(
+                        definition,
+                        r.engine.get_config().await,
+                        Some(format!(
+                            "跟随全局费用表：{} → {}",
+                            previous_fee_version.as_deref().unwrap_or("未知"),
+                            fee_version
+                        )),
+                    )
+                    .await
+                {
+                    Ok(()) => {
+                        *r.published.write().await = Default::default();
+                        json!({
+                            "instance_id": id,
+                            "name": name,
+                            "status": "updated",
+                            "previous_fee_version": previous_fee_version,
+                            "fee_version": fee_version,
+                        })
+                    }
+                    Err(error) => json!({
+                        "instance_id": id,
+                        "name": name,
+                        "status": "error",
+                        "fee_version": fee_version,
+                        "detail": error.to_string(),
+                    }),
+                },
+                Err(error) => json!({
+                    "instance_id": id,
+                    "name": name,
+                    "status": "error",
+                    "detail": error.to_string(),
+                }),
+            };
+            results.push(entry);
+        }
+        results
+    }
+
     pub async fn create(
         &self,
         name: String,

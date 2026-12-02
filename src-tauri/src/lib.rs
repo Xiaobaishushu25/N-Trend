@@ -266,6 +266,8 @@ pub fn run() {
             commands::set_timeframes,
             commands::get_server_settings,
             commands::update_server_settings,
+            commands::get_fee_schedule,
+            commands::update_fee_schedule,
             commands::scheduler_status,
             commands::set_scheduler_running,
             commands::restart_server,

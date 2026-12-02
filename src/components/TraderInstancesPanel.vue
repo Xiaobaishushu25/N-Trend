@@ -7,6 +7,7 @@ import type { CtpConnectionSettings, ExecutionConfig, LiveTraderSnapshot, Strate
 import SimnowLoginFields from './SimnowLoginFields.vue'
 import { emptySimnowLogin, ctpConnectionLabel } from '../utils/simnow'
 import { openContextMenu } from '../utils/contextMenu'
+import { confirmAction } from '../utils/confirm'
 
 
 let message: ReturnType<typeof useMessage> | null = null
@@ -222,6 +223,50 @@ function applyPreset(id: string) {
   if (config.value) Object.assign(config.value, { min_entry_risk_ticks: 10, default_large_volume: 1, default_small_volume: 1, slippage_ticks: 0, ...(['n_p3_v1', 'n_p4_v1'].includes(preset.definition.strategy_id) ? { order_wait_seconds: 3 } : {}) })
 }
 
+const hasFeeProfile = computed(() => {
+  const parameters = strategy.value?.parameters as Record<string, unknown> | null | undefined
+  return Boolean(parameters && typeof parameters === 'object' && 'fees' in parameters && parameters.fees)
+})
+const currentFeeVersion = computed(() => {
+  const parameters = strategy.value?.parameters as Record<string, any> | null | undefined
+  const id = parameters?.fees?.id
+  return typeof id === 'string' ? id : ''
+})
+
+async function refreshFees() {
+  if (busy.value || !selected.value) return
+  const confirmed = await confirmAction({
+    title: '只刷新费用表',
+    content: '将以服务端当前策略版本为基础，只把费用表替换为最新参考费用表，并生成一个新的策略版本。手数、预算、出场等其它参数保持不变；本页未保存的修改不会带入。已有条件单与持仓继续按各自冻结的版本运行。',
+    positiveText: '刷新费用表',
+    type: 'warning',
+  })
+  if (!confirmed) return
+  busy.value = true
+  dialogError.value = ''
+  try {
+    const result = await trader.instanceAction<{
+      refreshed: boolean
+      fee_version: string
+      previous_fee_version?: string | null
+      strategy?: StrategyDefinition
+    }>({ action: 'refresh_fees' })
+    if (result?.strategy) {
+      strategy.value = result.strategy
+      parameters.value = JSON.stringify(result.strategy.parameters ?? {}, null, 2)
+    }
+    if (result?.refreshed) {
+      setNotice(`费用表已刷新：${result.previous_fee_version || '旧版本'} → ${result.fee_version}，已生成新的策略版本。`)
+    } else {
+      setNotice(`当前费用表已是最新版本（${result?.fee_version || '参考版本'}），无需生成新版本。`)
+    }
+  } catch (e) {
+    setDialogError(e)
+  } finally {
+    busy.value = false
+  }
+}
+
 function openCreate(copy: boolean) {
   name.value = copy ? `${selected.value?.instance.name || '策略'} 副本` : 'N 字形策略'
   copyFrom.value = copy ? trader.selectedInstanceId : undefined
@@ -278,7 +323,7 @@ async function verifyCtpConnection(instanceId: string, timeoutMs = 30000): Promi
       // tab selection change cannot hide the login result.
       const snapshot = await api.traderInstanceRequest<LiveTraderSnapshot>('snapshot', instanceId)
       const health = snapshot.health
-      if (health?.login_error) {
+      if (health?.login_error && !health?.retry_pending) {
         const code = health.login_error_code == null ? '' : `（错误码 ${health.login_error_code}）`
         return { status: 'rejected', message: `柜台拒绝登录${code}：${health.login_error}。请核对交易密码、认证码和 AppID 后重试。` }
       }
@@ -796,7 +841,7 @@ watch(
               :class="{
                 'is-ready': trader.isReady,
                 'is-syncing': trader.health?.sync_pending,
-                'is-err': trader.health?.login_error || trader.health?.sync_error,
+                'is-err': (trader.health?.login_error && !trader.health?.retry_pending) || trader.health?.sync_error,
               }"
               :title="connectionTooltip"
               role="status"
@@ -1129,6 +1174,21 @@ watch(
                 </div>
               </div>
 
+              <!-- 只刷新费用表：服务端更新费率后无需重套模板 -->
+              <div v-if="hasFeeProfile" class="preset-load-row fee-refresh-row">
+                <span class="ctrl-label">费用表:</span>
+                <button
+                  type="button"
+                  class="btn btn-xs btn-outline"
+                  :disabled="busy"
+                  :title="`当前：${currentFeeVersion || '未知版本'}；仅刷新费用表，不重置其它策略参数`"
+                  @click="refreshFees"
+                >
+                  刷新为最新参考费用表
+                </button>
+                <span class="field-hint">仅替换冻结的费用表并生成新策略版本；手数、预算、出场等参数不变，已有条件单/持仓继续按原版本运行。</span>
+              </div>
+
               <div class="form-row">
                 <label class="form-label" for="strategy-change-note">变更备注（可选）</label>
                 <input id="strategy-change-note" v-model="strategyChangeNote" class="form-input"
@@ -1212,11 +1272,11 @@ watch(
               <div v-if="isP4" class="form-grid">
                 <div class="form-row">
                   <label class="form-label">单笔风险预算（元）</label>
-                  <input v-model.number="p3Budget" type="number" min="1" step="10" class="form-input" required>
+                  <input v-model.number="p3Budget" type="number" min="1" step="any" class="form-input" required>
                 </div>
                 <div class="form-row">
                   <label class="form-label">最低 V3-Clean 评分</label>
-                  <input v-model.number="p4MinV3Clean" type="number" min="1" max="100" step="0.5" class="form-input" required>
+                  <input v-model.number="p4MinV3Clean" type="number" min="1" max="100" step="0.1" class="form-input" required>
                 </div>
                 <div class="form-row">
                   <label class="form-label">S1 最低净盈亏比</label>
@@ -1224,30 +1284,30 @@ watch(
                 </div>
                 <div class="form-row">
                   <label class="form-label">目标最大 ATR</label>
-                  <input v-model.number="p4MaxTargetAtr" type="number" min="0.1" step="0.1" class="form-input" required>
+                  <input v-model.number="p4MaxTargetAtr" type="number" min="0.1" step="0.01" class="form-input" required>
                 </div>
                 <div class="form-row">
                   <label class="form-label">
                     波动率门槛 ATR14/价格（%）
                     <span class="label-tip">低于此值不开仓；0 表示关闭</span>
                   </label>
-                  <input v-model.number="p4MinAtrPct" type="number" min="0" max="5" step="0.05" class="form-input" required>
+                  <input v-model.number="p4MinAtrPct" type="number" min="0" max="5" step="0.01" class="form-input" required>
                 </div>
                 <div class="form-row">
                   <label class="form-label">软无跟随收紧止损（R）</label>
-                  <input v-model.number="p4NoFollowStopR" type="number" min="-0.99" max="-0.01" step="0.05" class="form-input" required>
+                  <input v-model.number="p4NoFollowStopR" type="number" min="-0.99" max="-0.01" step="0.01" class="form-input" required>
                 </div>
                 <div class="form-row">
                   <label class="form-label">S1 锁盈比例（T）</label>
-                  <input v-model.number="p4S1LockRatio" type="number" min="0.05" max="1" step="0.05" class="form-input" required>
+                  <input v-model.number="p4S1LockRatio" type="number" min="0.05" max="1" step="0.01" class="form-input" required>
                 </div>
                 <div class="form-row">
                   <label class="form-label">延迟追踪激活（R）</label>
-                  <input v-model.number="p4TrailActivateR" type="number" min="1" step="0.1" class="form-input" required>
+                  <input v-model.number="p4TrailActivateR" type="number" min="1" step="0.01" class="form-input" required>
                 </div>
                 <div class="form-row">
                   <label class="form-label">追踪回撤距离（R）</label>
-                  <input v-model.number="p4TrailDistanceR" type="number" min="0.1" step="0.1" class="form-input" required>
+                  <input v-model.number="p4TrailDistanceR" type="number" min="0.1" step="0.01" class="form-input" required>
                 </div>
                 <div class="form-row">
                   <label class="form-label">
@@ -1262,11 +1322,11 @@ watch(
                 </div>
                 <div class="form-row">
                   <label class="form-label">趋势模式追踪激活（R）</label>
-                  <input v-model.number="p4TrendTrailActivateR" type="number" min="0.2" step="0.1" class="form-input" required>
+                  <input v-model.number="p4TrendTrailActivateR" type="number" min="0.2" step="0.01" class="form-input" required>
                 </div>
                 <div class="form-row">
                   <label class="form-label">趋势模式追踪距离（R）</label>
-                  <input v-model.number="p4TrendTrailDistanceR" type="number" min="0.1" step="0.1" class="form-input" required>
+                  <input v-model.number="p4TrendTrailDistanceR" type="number" min="0.1" step="0.01" class="form-input" required>
                 </div>
               </div>
 
@@ -2252,6 +2312,14 @@ watch(
   background: #f8fafc;
   border-radius: 6px;
   border: 1px solid #e2e8f0;
+}
+.fee-refresh-row {
+  margin-top: 8px;
+  flex-wrap: wrap;
+}
+.fee-refresh-row .field-hint {
+  flex-basis: 100%;
+  margin: 0;
 }
 .preset-buttons {
   display: flex;

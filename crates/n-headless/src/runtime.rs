@@ -731,6 +731,10 @@ fn ctp_chart_symbol_for_tick<'a>(
         .map(String::as_str)
 }
 
+fn advance_ctp_cursor(cursor: u64, event: &n_core::trader::CtpMarketEvent) -> u64 {
+    cursor.max(event.seq_id())
+}
+
 fn select_ctp_port_candidates(candidates: &[(u16, String, bool, bool)]) -> Vec<u16> {
     let mut ranked: Vec<_> = candidates
         .iter()
@@ -949,6 +953,69 @@ async fn collect_ctp_subscriptions(
     }
 }
 
+/// Exponential backoff for a single event-stream reconnect loop.
+struct StreamBackoff {
+    initial: Duration,
+    max: Duration,
+    current: Duration,
+}
+
+impl StreamBackoff {
+    fn new(initial: Duration, max: Duration) -> Self {
+        Self {
+            initial,
+            max,
+            current: initial,
+        }
+    }
+    fn reset(&mut self) {
+        self.current = self.initial;
+    }
+    fn next(&mut self) -> Duration {
+        let delay = self.current;
+        self.current = (self.current * 2).min(self.max);
+        delay
+    }
+}
+
+/// Collapses identical repeated log lines into at most one per window.
+///
+/// A flapping upstream must not turn into a log flood: every suppressed line
+/// is counted and reported on the next line that is actually emitted.
+struct RepeatLimiter {
+    window: Duration,
+    last_at: Option<Instant>,
+    last_key: String,
+    suppressed: u64,
+}
+
+impl RepeatLimiter {
+    fn new(window: Duration) -> Self {
+        Self {
+            window,
+            last_at: None,
+            last_key: String::new(),
+            suppressed: 0,
+        }
+    }
+    /// Returns `Some(suppressed)` when the line should be logged now.
+    fn allow(&mut self, key: &str) -> Option<u64> {
+        let now = Instant::now();
+        let due = self
+            .last_at
+            .is_none_or(|at| now.duration_since(at) >= self.window);
+        if due || key != self.last_key {
+            let suppressed = std::mem::take(&mut self.suppressed);
+            self.last_at = Some(now);
+            self.last_key = key.to_string();
+            Some(suppressed)
+        } else {
+            self.suppressed += 1;
+            None
+        }
+    }
+}
+
 fn spawn_execution(ctx: Arc<ServerContext>) {
     let worker = ctx.clone();
     tokio::spawn(async move {
@@ -1005,6 +1072,9 @@ fn spawn_execution(ctx: Arc<ServerContext>) {
             n_core::trader::CtpMarketEventStream,
         )> = None;
         let mut ctp_subscribed = std::collections::HashSet::<String>::new();
+        let mut stream_backoff = StreamBackoff::new(Duration::from_millis(500), Duration::from_secs(30));
+        let mut stream_connect_log = RepeatLimiter::new(Duration::from_secs(60));
+        let mut stream_error_log = RepeatLimiter::new(Duration::from_secs(30));
 
         loop {
             if quote_ctx
@@ -1143,13 +1213,27 @@ fn spawn_execution(ctx: Arc<ServerContext>) {
                             cursor = 0;
                             ctp_subscribed.clear();
                         }
-                        if !plan.subscribe_contracts.is_empty() {
+                        // The bridge owns the durable desired set across SSE
+                        // reconnects. Seed from its health snapshot and only
+                        // request contracts that are genuinely missing.
+                        ctp_subscribed = health
+                            .subscribed
+                            .iter()
+                            .map(|contract| contract.to_uppercase())
+                            .collect();
+                        let missing: Vec<String> = plan
+                            .subscribe_contracts
+                            .iter()
+                            .filter(|contract| !ctp_subscribed.contains(&contract.to_uppercase()))
+                            .cloned()
+                            .collect();
+                        if !missing.is_empty() {
                             if ctp
-                                .subscribe_market(&plan.subscribe_contracts)
+                                .subscribe_market(&missing)
                                 .await
                                 .is_ok()
                             {
-                                for c in &plan.subscribe_contracts {
+                                for c in &missing {
                                     ctp_subscribed.insert(c.to_uppercase());
                                 }
                             }
@@ -1174,13 +1258,17 @@ fn spawn_execution(ctx: Arc<ServerContext>) {
                             (!restarted && !stream_id.is_empty() && cursor > 0).then_some(cursor);
                         match ctp.market_event_stream(&health.stream_id, after_id).await {
                             Ok(stream) => {
-                                tracing::info!(
-                                    port,
-                                    stream_id = %health.stream_id,
-                                    after_id = ?after_id,
-                                    subscribed = plan.subscribe_contracts.len(),
-                                    "已连接 CTP 直连 SSE 行情流"
-                                );
+                                let log_key = format!("{port}:{}", health.stream_id);
+                                if let Some(suppressed) = stream_connect_log.allow(&log_key) {
+                                    tracing::info!(
+                                        port,
+                                        stream_id = %health.stream_id,
+                                        after_id = ?after_id,
+                                        subscribed = plan.subscribe_contracts.len(),
+                                        suppressed,
+                                        "已连接 CTP 直连 SSE 行情流"
+                                    );
+                                }
                                 stream_id = health.stream_id;
                                 if after_id.is_none() {
                                     cursor = health.latest_seq_id;
@@ -1194,8 +1282,16 @@ fn spawn_execution(ctx: Arc<ServerContext>) {
                                 if n_core::scheduler::is_trading_time(&Local::now()) {
                                     handle_market_poll_failed(&quote_ctx).await;
                                 }
-                                tracing::warn!(port, "CTP 直连 SSE 行情连接失败: {e}");
-                                tokio::time::sleep(Duration::from_secs(2)).await;
+                                let delay = stream_backoff.next();
+                                if let Some(suppressed) = stream_error_log.allow(&format!("{port}:{e}")) {
+                                    tracing::warn!(
+                                        port,
+                                        delay_ms = delay.as_millis() as u64,
+                                        suppressed,
+                                        "CTP 直连 SSE 行情连接失败: {e}"
+                                    );
+                                }
+                                tokio::time::sleep(delay).await;
                                 continue;
                             }
                         }
@@ -1218,6 +1314,10 @@ fn spawn_execution(ctx: Arc<ServerContext>) {
                             event_res = stream.next_event() => {
                                 match event_res {
                                     Ok(first) => {
+                                        // A TCP/HTTP handshake alone is not recovery: an
+                                        // endpoint that accepts and immediately closes must
+                                        // keep backing off. Reset only after a real SSE event.
+                                        stream_backoff.reset();
                                         let received_at = chrono::Utc::now().timestamp();
                                         let mut raw_events = vec![first];
                                         while raw_events.len() < 256 {
@@ -1234,6 +1334,11 @@ fn spawn_execution(ctx: Arc<ServerContext>) {
                                         let mut reset_stream = false;
                                         let mut reset_cursor = false;
                                         for ev in raw_events {
+                                            // Status events share the same sequence space as
+                                            // ticks. Checkpoint them before branching so a
+                                            // later transport reconnect cannot replay one
+                                            // stale disconnect forever.
+                                            cursor = advance_ctp_cursor(cursor, &ev);
                                             match ev {
                                                 n_core::trader::CtpMarketEvent::Gap { ref reason, .. } => {
                                                     tracing::warn!(port, cursor, %reason, "CTP执行行情源需要重新同步");
@@ -1246,13 +1351,17 @@ fn spawn_execution(ctx: Arc<ServerContext>) {
                                                 }
                                                 n_core::trader::CtpMarketEvent::Status { ref status, .. } => {
                                                     if status == "disconnected" {
-                                                        tracing::warn!(port, "收到 CTP 行情前置断开事件，标记行情不可用");
-                                                        if n_core::scheduler::is_trading_time(&Local::now()) && !ctp_disconnected {
+                                                        // 状态事件只改变“行情可用”标记，绝不重建事件流：
+                                                        // 桥接端恢复时会继续在同一条流上推送 logged_in / tick。
+                                                        // 旧实现每次断线都立刻重连，而重放快照仍带着 disconnected，
+                                                        // 形成每秒数百次的重连风暴（曾一天刷出 1.3GB 日志）。
+                                                        if !ctp_disconnected {
                                                             ctp_disconnected = true;
-                                                            handle_market_unavailable(&quote_ctx, last_complete_poll).await;
+                                                            tracing::warn!(port, "收到 CTP 行情前置断开事件，标记行情不可用（保留事件流，等待恢复）");
+                                                            if n_core::scheduler::is_trading_time(&Local::now()) {
+                                                                handle_market_unavailable(&quote_ctx, last_complete_poll).await;
+                                                            }
                                                         }
-                                                        reset_stream = true;
-                                                        break;
                                                     } else if status == "logged_in" {
                                                         tracing::info!(port, "收到 CTP 行情前置登录成功事件");
                                                         ctp_disconnected = false;
@@ -1260,7 +1369,6 @@ fn spawn_execution(ctx: Arc<ServerContext>) {
                                                     }
                                                 }
                                                 n_core::trader::CtpMarketEvent::Tick {
-                                                    seq_id,
                                                     ref instrument_id,
                                                     last_price,
                                                     volume,
@@ -1268,7 +1376,6 @@ fn spawn_execution(ctx: Arc<ServerContext>) {
                                                     ref trading_day,
                                                     ..
                                                 } => {
-                                                    cursor = cursor.max(seq_id);
                                                     let inst_upper = instrument_id.to_uppercase();
                                                     if let Some(chart_symbol) = ctp_chart_symbol_for_tick(
                                                         &main_contract_to_symbol,
@@ -1340,10 +1447,18 @@ fn spawn_execution(ctx: Arc<ServerContext>) {
                                         }
                                     }
                                     Err(e) => {
-                                        tracing::warn!(port, "CTP 直连 SSE 行情流中断，准备重连: {e}");
+                                        let delay = stream_backoff.next();
+                                        if let Some(suppressed) = stream_error_log.allow(&format!("{port}:{e}")) {
+                                            tracing::warn!(
+                                                port,
+                                                delay_ms = delay.as_millis() as u64,
+                                                suppressed,
+                                                "CTP 直连 SSE 行情流中断，准备重连: {e}"
+                                            );
+                                        }
                                         ctp_stream = None;
                                         ctp_subscribed.clear();
-                                        tokio::time::sleep(Duration::from_millis(500)).await;
+                                        tokio::time::sleep(delay).await;
                                         break;
                                     }
                                 }
@@ -2848,6 +2963,36 @@ mod quote_delivery_tests {
             n_core::trader::QuoteSource::default(),
             n_core::trader::QuoteSource::Ctp
         );
+    }
+
+    #[test]
+    fn ctp_status_events_advance_the_shared_stream_cursor() {
+        let disconnected = n_core::trader::CtpMarketEvent::Status {
+            seq_id: 42,
+            stream_id: "stream-a".into(),
+            status: "disconnected".into(),
+            reason: Some(4097),
+            error_id: None,
+            error_msg: None,
+            trading_day: None,
+            timestamp: Some(1.0),
+        };
+        assert_eq!(super::advance_ctp_cursor(41, &disconnected), 42);
+        assert_eq!(super::advance_ctp_cursor(50, &disconnected), 50);
+    }
+
+    #[test]
+    fn ctp_stream_reconnect_backoff_caps_and_resets() {
+        let mut backoff = super::StreamBackoff::new(
+            std::time::Duration::from_millis(500),
+            std::time::Duration::from_secs(2),
+        );
+        assert_eq!(backoff.next(), std::time::Duration::from_millis(500));
+        assert_eq!(backoff.next(), std::time::Duration::from_secs(1));
+        assert_eq!(backoff.next(), std::time::Duration::from_secs(2));
+        assert_eq!(backoff.next(), std::time::Duration::from_secs(2));
+        backoff.reset();
+        assert_eq!(backoff.next(), std::time::Duration::from_millis(500));
     }
 
     #[test]

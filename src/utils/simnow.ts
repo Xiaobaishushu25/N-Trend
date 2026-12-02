@@ -6,6 +6,11 @@ export function emptySimnowLogin(): SimnowLoginInput {
 
 export function ctpConnectionLabel(health: CtpHealth | null, online: boolean): string {
   if (!online) return '交易桥未连接'
+  if (health?.retry_pending) {
+    const attempt = health.retry_attempt ?? 0
+    const minutes = Math.floor((health.retry_elapsed_seconds ?? 0) / 60)
+    return `前置未就绪，正在自动重试（第 ${attempt} 次${minutes > 0 ? `，已等待 ${minutes} 分钟` : ''}）`
+  }
   if (health?.login_error) return health.login_error
   if (!health?.connected) return '正在连接交易前置'
   if (!health.authenticated) return '正在认证'

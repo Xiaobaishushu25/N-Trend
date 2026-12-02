@@ -1937,6 +1937,136 @@ async fn seat_rejected_exit_survives_restart_and_waits_for_new_order_sync() {
 }
 
 #[tokio::test]
+async fn position_rejected_exit_is_throttled_until_fresh_sync_and_thirty_seconds() {
+    let counter = Counter::new();
+    let now = chrono::Utc::now().timestamp();
+    let clock = Arc::new(crate::trader::execution::ReplayClock::new(now));
+    let engine = counter
+        .engine(ExecutionMode::FullAuto, 2)
+        .with_clock(clock.clone());
+    ready(&engine, vec![], vec![]).await;
+    let id = register(&engine, 1000.0, 990.0).await;
+    quote(&engine, 1000.0).await;
+    let open = counter.inserts()[0].clone();
+    let opened = order(&open, "all_traded", 2);
+    let fill = trade(&open, "open", 2, 1000.0);
+    ready(&engine, vec![opened.clone()], vec![fill.clone()]).await;
+    let mut stopped = engine.state.lock().await.quotes["PB2611"].clone();
+    stopped.timestamp = now;
+    stopped.last = 989.0;
+    stopped.bid = 988.0;
+    stopped.ask = 990.0;
+    engine
+        .on_quote_batch(vec![("PB2611".into(), stopped.clone())])
+        .await
+        .unwrap();
+    let mut rejected = order(&counter.inserts()[1], "rejected", 0);
+    rejected["status_msg"] = json!("交易所拒绝报单 [30]: CTP:平仓量超过持仓量");
+    let snapshot = |at: i64| {
+        json!({
+            "bridge_online":true, "health":{
+                "ready":true, "logged_in":true, "sync_pending":false,
+                "trading_day":"20261016", "broker_id":"fake", "user_id":"offline-test",
+                "orders_updated_at":at
+            },
+            "orders":[opened.clone(), rejected.clone()], "trades":[fill.clone()]
+        })
+    };
+    engine.reconcile(&snapshot(now + 1)).await.unwrap();
+    clock.advance(now + 16).unwrap();
+    stopped.timestamp = now + 16;
+    engine
+        .on_quote_batch(vec![("PB2611".into(), stopped.clone()); 20])
+        .await
+        .unwrap();
+    assert_eq!(counter.inserts().len(), 2);
+    clock.advance(now + 31).unwrap();
+    stopped.timestamp = now + 31;
+    engine.reconcile(&snapshot(now)).await.unwrap();
+    engine
+        .on_quote_batch(vec![("PB2611".into(), stopped.clone()); 20])
+        .await
+        .unwrap();
+    assert_eq!(counter.inserts().len(), 2);
+    engine.reconcile(&snapshot(now + 31)).await.unwrap();
+    engine
+        .on_quote_batch(vec![("PB2611".into(), stopped); 20])
+        .await
+        .unwrap();
+    assert_eq!(counter.inserts().len(), 3);
+    assert_eq!(engine.state.lock().await.closes[&id].reason, "stop");
+}
+
+#[tokio::test]
+async fn unknown_close_reconciliation_requires_journal_broker_and_position_proof() {
+    let counter = Counter::new();
+    let engine = counter.engine(ExecutionMode::FullAuto, 2);
+    ready(&engine, vec![], vec![]).await;
+    let id = register(&engine, 1000.0, 990.0).await;
+    quote(&engine, 1000.0).await;
+    let open = counter.inserts()[0].clone();
+    let opened = order(&open, "all_traded", 2);
+    let fill = trade(&open, "open", 2, 1000.0);
+    ready(&engine, vec![opened], vec![fill]).await;
+    engine
+        .state
+        .lock()
+        .await
+        .broker_positions
+        .push(TraderPosition {
+            instrument_id: "pb2611".into(),
+            direction: "buy".into(),
+            position: 2,
+            yd_position: 0,
+            today_position: 2,
+            open_cost: 1000.0,
+            position_profit: 0.0,
+            margin: 1000.0,
+        });
+    engine.flatten_positions().await.unwrap();
+    engine.drive().await.unwrap();
+    let reference = counter.inserts()[1]["order_ref"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let submitted_at = engine.state.lock().await.orders[&reference].submitted_at;
+    let snapshot = json!({
+        "bridge_online":true,
+        "health":{
+            "ready":true,"logged_in":true,"sync_pending":false,
+            "trading_day":"20261016","broker_id":"fake","user_id":"offline-test",
+            "orders_updated_at":submitted_at + 1,
+            "trades_updated_at":submitted_at + 1,
+            "positions_updated_at":submitted_at + 1
+        },
+        "orders":[],"trades":[],
+        "broker_positions":[{"instrument_id":"pb2611","direction":"buy","position":2,
+            "yd_position":0,"today_position":2,"open_cost":1000.0,
+            "position_profit":0.0,"margin":1000.0}]
+    });
+    let mut proof = SubmissionJournalRecord {
+        found: false,
+        covered: false,
+        result: None,
+    };
+    assert!(engine
+        .reconcile_unknown_submission(&reference, &snapshot, &proof, 10)
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("范围未覆盖"));
+    proof.covered = true;
+    assert!(engine
+        .reconcile_unknown_submission(&reference, &snapshot, &proof, 10)
+        .await
+        .unwrap());
+    let state = engine.state.lock().await;
+    assert_eq!(state.orders[&reference].phase, OrderPhase::Rejected);
+    assert_eq!(state.close_reservation(&id), 0);
+    assert!(state.orders[&reference].note.contains("确认原报单未到柜台"));
+}
+
+#[tokio::test]
 async fn price_rejected_entry_waits_for_a_fresh_different_limit_price() {
     let counter = Counter::new();
     let now = chrono::Utc::now().timestamp();

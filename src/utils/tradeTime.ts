@@ -96,6 +96,7 @@ export function summarizeTradeFeesWithEstimate(records: readonly LiveTradeRecord
     unestimated_count: 0,
     combined_net_pnl_cents: null,
     combined_commission_cents: null,
+    combined_gross_pnl_cents: null,
   }
 
   for (const record of records) {
@@ -130,6 +131,10 @@ export function summarizeTradeFeesWithEstimate(records: readonly LiveTradeRecord
   }
   if (result.commission_cents != null || result.estimated_count > 0) {
     result.combined_commission_cents = (result.commission_cents ?? 0) + result.estimated_commission_cents
+  }
+  // 毛盈亏与净额取同一记录集：净 = 毛 − 费 恒成立，避免展示层混用后端统计造成对不上。
+  if (result.combined_net_pnl_cents != null) {
+    result.combined_gross_pnl_cents = result.combined_net_pnl_cents + (result.combined_commission_cents ?? 0)
   }
   return result
 }

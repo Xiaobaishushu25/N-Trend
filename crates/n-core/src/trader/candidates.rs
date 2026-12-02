@@ -141,6 +141,53 @@ pub struct Parameters {
     pub fees: FeeProfile,
     pub calendar: HolidayCalendar,
 }
+/// 费用表替换结果：只替换定义里的 `fees`，其它参数保持不变。
+#[derive(Clone, Debug)]
+pub struct FeeProfileReplacement {
+    pub definition: StrategyDefinition,
+    pub changed: bool,
+    pub previous_fee_version: Option<String>,
+    pub fee_version: String,
+}
+
+/// 仅替换策略定义中的费用表；没有冻结费用表的策略返回 `None`。
+pub fn replace_fee_profile(
+    definition: &StrategyDefinition,
+    fees: &FeeProfile,
+) -> Result<Option<FeeProfileReplacement>> {
+    let Some(parameters) = definition.parameters.as_object() else {
+        return Ok(None);
+    };
+    let Some(current) = parameters.get("fees") else {
+        return Ok(None);
+    };
+    let previous_fee_version = current
+        .get("id")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let latest_value = serde_json::to_value(fees)?;
+    let changed = current != &latest_value;
+    let mut next = definition.clone();
+    if changed {
+        next.parameters
+            .as_object_mut()
+            .expect("parameters 已确认是对象")
+            .insert("fees".into(), latest_value);
+    }
+    Ok(Some(FeeProfileReplacement {
+        definition: next,
+        changed,
+        previous_fee_version,
+        fee_version: fees.id.clone(),
+    }))
+}
+
+/// 仅把策略定义中的费用表替换为当前编译进服务端的参考费用表，其它参数保持不变。
+pub fn refresh_reference_fees(definition: &StrategyDefinition) -> Result<FeeProfileReplacement> {
+    let latest = Parameters::reference_snapshot().fees;
+    replace_fee_profile(definition, &latest)?
+        .ok_or_else(|| anyhow::anyhow!("该策略未冻结费用表，仅 P2/P3/P4/B5 等候选策略支持刷新"))
+}
 impl Parameters {
     /// Explicit UI preset, never a silently fetched or mutable broker fee schedule.
     pub fn reference_snapshot() -> Self {

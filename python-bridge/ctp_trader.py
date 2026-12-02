@@ -34,6 +34,13 @@ logger = logging.getLogger("CtpTrader")
 SERVER_STARTED_AT = time.time()
 SERVICE_NAME = "ntrend-ctp-trader"
 
+# 认证/登录失败的错误分类。只有柜台"未就绪"这类暂时性错误可以安全重试；
+# 凭据类错误（3 不合法的登录、4 用户不活跃等）重试只会增加锁号风险，必须立即停手。
+TRANSIENT_AUTH_ERROR_CODES = frozenset({7, 8})  # 7=还没有初始化, 8=前置不活跃
+AUTH_RETRY_INITIAL_SECONDS = 2.0
+AUTH_RETRY_MAX_SECONDS = 30.0
+AUTH_REQUEST_TIMEOUT_SECONDS = 15.0
+
 # Exchange Mapping: deduce exchange by instrument prefix if not provided
 EXCHANGE_PREFIX_MAP = {
     # SHFE (上期所)
@@ -165,6 +172,18 @@ class CtpTraderManager(tdapi.CThostFtdcTraderSpi):
         self.session_id = 0
         self._stop_requested = False
 
+        # 暂时性认证/登录失败后的自动重试状态（指数退避，避免人工逐个重连）
+        self._auth_retry_lock = threading.Lock()
+        self._auth_retry_thread: Optional[threading.Thread] = None
+        self._auth_retry_attempt = 0
+        self._auth_retry_next_at = 0.0
+        self._auth_retry_stopped = False
+        self._transient_error_since = 0.0
+        self._auth_request_pending = False
+        self._auth_request_at = 0.0
+        self._login_request_pending = False
+        self._login_request_at = 0.0
+
         # Memory store
         self.account_data: Dict[str, Any] = {
             "balance": 0.0,
@@ -267,7 +286,17 @@ class CtpTraderManager(tdapi.CThostFtdcTraderSpi):
         self.is_connected = True
         self.login_error = None
         self.login_error_code = None
+        self._auth_request_pending = False
+        self._login_request_pending = False
         self.emit_event("connecting", {})
+        self._send_authenticate()
+
+    def _send_authenticate(self):
+        """Send one authentication request; callers must ensure it is safe to do so."""
+        if not self.is_connected or self.is_authenticated or self._stop_requested:
+            return
+        self._auth_request_pending = True
+        self._auth_request_at = time.time()
         req = tdapi.CThostFtdcReqAuthenticateField()
         req.BrokerID = self.config.get("BrokerID", "9999")
         req.UserID = self.config.get("UserID", "")
@@ -275,11 +304,25 @@ class CtpTraderManager(tdapi.CThostFtdcTraderSpi):
         req.AuthCode = self.config.get("AuthCode", "0000000000000000")
         self.api.ReqAuthenticate(req, self.get_req_id())
 
+    def _send_login(self):
+        """Send one user login request after a successful authentication."""
+        if not self.is_authenticated or self.is_logged_in or self._stop_requested:
+            return
+        self._login_request_pending = True
+        self._login_request_at = time.time()
+        login_req = tdapi.CThostFtdcReqUserLoginField()
+        login_req.BrokerID = self.config.get("BrokerID", "9999")
+        login_req.UserID = self.config.get("UserID", "")
+        login_req.Password = self.config.get("Password", "")
+        self.api.ReqUserLogin(login_req, self.get_req_id())
+
     def OnFrontDisconnected(self, nReason: int):
         logger.warning(f"[交易前置] 前置机连接断开 (代码: {nReason})")
         self.is_connected = False
         self.is_authenticated = False
         self.is_logged_in = False
+        self._auth_request_pending = False
+        self._login_request_pending = False
         with self._condition:
             self.is_ready = False
             self._settlement_confirmed = False
@@ -290,36 +333,43 @@ class CtpTraderManager(tdapi.CThostFtdcTraderSpi):
         self.emit_event("disconnected", {"reason": nReason})
 
     def OnRspAuthenticate(self, pRspAuthenticateField, pRspInfo, nRequestID, bIsLast):
+        self._auth_request_pending = False
         if pRspInfo and pRspInfo.ErrorID != 0:
             self.is_authenticated = False
             self._set_login_error("认证失败", pRspInfo)
-            logger.error("[穿透认证] %s", self.login_error)
-            # An explicit rejection requires corrected credentials. Repeating
-            # the same request can trigger a counter lockout and also makes the
-            # UI appear to be perpetually "connecting".
+            if self._is_transient_error():
+                # 柜台未就绪（7 还没有初始化 / 8 前置不活跃）：前置刚重启，
+                # 退避重试即可恢复，不能停在错误态等人工重连。
+                logger.warning("[穿透认证] %s（暂时性错误，将自动重试）", self.login_error)
+                self._start_auth_retry()
+            else:
+                logger.error("[穿透认证] %s（凭据类错误，停止自动重试，等待人工处理）", self.login_error)
             return
         logger.info("[穿透认证] 穿透式认证成功，开始用户登录...")
         self.is_authenticated = True
         self.login_error = None
         self.login_error_code = None
         self.emit_event("authenticated", {})
-        login_req = tdapi.CThostFtdcReqUserLoginField()
-        login_req.BrokerID = self.config.get("BrokerID", "9999")
-        login_req.UserID = self.config.get("UserID", "")
-        login_req.Password = self.config.get("Password", "")
-        self.api.ReqUserLogin(login_req, self.get_req_id())
+        self._send_login()
 
     def OnRspUserLogin(self, pRspUserLogin, pRspInfo, nRequestID, bIsLast):
+        self._login_request_pending = False
         if pRspInfo and pRspInfo.ErrorID != 0:
             self.is_logged_in = False
             self._set_login_error("登录失败", pRspInfo)
-            logger.error("[用户登录] %s", self.login_error)
-            # Do not retry rejected passwords automatically. The operator must
-            # correct the credentials and explicitly reconnect.
+            if self._is_transient_error():
+                logger.warning("[用户登录] %s（暂时性错误，将自动重试）", self.login_error)
+                self._start_auth_retry()
+            else:
+                # 凭据类错误自动重试只会增加锁号风险，必须人工确认密码后重连。
+                logger.error("[用户登录] %s（凭据类错误，停止自动重试，等待人工处理）", self.login_error)
             return
         self.is_logged_in = True
         self.login_error = None
         self.login_error_code = None
+        self._transient_error_since = 0.0
+        self._auth_retry_attempt = 0
+        self._auth_retry_next_at = 0.0
         self.emit_event("logged_in", {})
         day = str(pRspUserLogin.TradingDay)
         if self.trading_day and self.trading_day != day:
@@ -360,6 +410,82 @@ class CtpTraderManager(tdapi.CThostFtdcTraderSpi):
         self.login_error_code = int(info.ErrorID)
         self.login_error = f"{stage} ({self.login_error_code}): {message[:256]}"
         self.emit_event("login_error", {"message": self.login_error, "code": self.login_error_code})
+
+    def _is_transient_error(self) -> bool:
+        return self.login_error_code in TRANSIENT_AUTH_ERROR_CODES
+
+    def _start_auth_retry(self):
+        with self._auth_retry_lock:
+            if self._transient_error_since <= 0:
+                self._transient_error_since = time.time()
+            thread = self._auth_retry_thread
+            if thread is not None and thread.is_alive():
+                return
+            self._auth_retry_stopped = False
+            self._auth_retry_thread = threading.Thread(
+                target=self._auth_retry_loop,
+                name="ctp-auth-retry",
+                daemon=True,
+            )
+            self._auth_retry_thread.start()
+
+    def _auth_retry_loop(self):
+        """Retry a transient auth/login rejection with exponential backoff.
+
+        Only CTP "not ready yet" errors (7/8) reach this loop. Credential
+        rejections stay stopped on purpose: retrying them can lock the account.
+        """
+        delay = AUTH_RETRY_INITIAL_SECONDS
+        while not self._stop_requested and not self._auth_retry_stopped:
+            if self.is_logged_in:
+                return
+            time.sleep(delay)
+            if self._stop_requested or self._auth_retry_stopped or self.is_logged_in:
+                return
+            now = time.time()
+            # A lost response must not block retries forever.
+            if self._auth_request_pending and now - self._auth_request_at > AUTH_REQUEST_TIMEOUT_SECONDS:
+                self._auth_request_pending = False
+            if self._login_request_pending and now - self._login_request_at > AUTH_REQUEST_TIMEOUT_SECONDS:
+                self._login_request_pending = False
+            if self.is_connected and not self.is_authenticated and not self._auth_request_pending:
+                self._auth_retry_attempt += 1
+                self._auth_retry_next_at = now + delay
+                logger.info(
+                    "[穿透认证] 第 %d 次自动重试（上次错误: %s，间隔 %.0fs）",
+                    self._auth_retry_attempt,
+                    self.login_error,
+                    delay,
+                )
+                try:
+                    self._send_authenticate()
+                except Exception as e:
+                    logger.warning("[穿透认证] 重试请求发送失败: %s", e)
+            elif (
+                self.is_connected
+                and self.is_authenticated
+                and not self.is_logged_in
+                and not self._login_request_pending
+            ):
+                self._auth_retry_attempt += 1
+                self._auth_retry_next_at = now + delay
+                logger.info(
+                    "[用户登录] 第 %d 次自动重试（上次错误: %s，间隔 %.0fs）",
+                    self._auth_retry_attempt,
+                    self.login_error,
+                    delay,
+                )
+                try:
+                    self._send_login()
+                except Exception as e:
+                    logger.warning("[用户登录] 重试请求发送失败: %s", e)
+            delay = min(delay * 2, AUTH_RETRY_MAX_SECONDS)
+
+    def _retry_snapshot(self):
+        thread = self._auth_retry_thread
+        pending = thread is not None and thread.is_alive() and not self.is_logged_in
+        elapsed = int(time.time() - self._transient_error_since) if self._transient_error_since else 0
+        return pending, self._auth_retry_attempt, elapsed
 
     def OnRspSettlementInfoConfirm(self, pConfirm, pRspInfo, nRequestID, bIsLast):
         if pRspInfo and pRspInfo.ErrorID != 0:
@@ -591,6 +717,7 @@ class CtpTraderManager(tdapi.CThostFtdcTraderSpi):
 
     def health_snapshot(self):
         with self.lock:
+            retry_pending, retry_attempt, retry_elapsed = self._retry_snapshot()
             return {
                 "service": SERVICE_NAME, "healthy": self.is_ready,
                 "pid": os.getpid(), "uptime": time.time() - SERVER_STARTED_AT,
@@ -607,6 +734,9 @@ class CtpTraderManager(tdapi.CThostFtdcTraderSpi):
                 "trades_updated_at": self.trades_updated_at,
                 "sync_pending": bool(self._pending_queries or self._inflight),
                 "sync_error": self.sync_error,
+                "retry_pending": retry_pending,
+                "retry_attempt": retry_attempt,
+                "retry_elapsed_seconds": retry_elapsed,
             }
 
     def stream_snapshot(self):
@@ -616,11 +746,14 @@ class CtpTraderManager(tdapi.CThostFtdcTraderSpi):
                     "orders": list(self.orders.values()), "trades": list(self.trades), "last_trade_at": self.last_trade_at}
 
     def stop(self):
+        self._auth_retry_stopped = True
         with self._condition:
             self._stop_requested = True
             self._condition.notify_all()
         if self._query_thread:
             self._query_thread.join(timeout=2.0)
+        if self._auth_retry_thread:
+            self._auth_retry_thread.join(timeout=1.0)
 
     # ── 报单状态回报 ──
     def _order_record(self, pOrder):
@@ -876,6 +1009,37 @@ class CtpTraderManager(tdapi.CThostFtdcTraderSpi):
                         logger.exception("报单结果保存失败；初始提交意图仍保留，禁止盲目重报")
             return result
 
+    def submission_journal(self, order_refs):
+        """Return durable evidence about whether custom order refs reached this bridge."""
+        with self.lock:
+            numeric_refs = sorted(
+                int(ref) for ref in self._submitted_requests
+                if str(ref).isdigit()
+            )
+            lower = numeric_refs[0] if numeric_refs else None
+            upper = numeric_refs[-1] if numeric_refs else None
+            records = {}
+            for raw_ref in order_refs:
+                ref = str(raw_ref).strip()
+                record = self._submitted_requests.get(ref)
+                numeric = int(ref) if ref.isdigit() else None
+                records[ref] = {
+                    "found": record is not None,
+                    # A request that failed before reaching this bridge is normally
+                    # the next local sequence number, so it cannot be inside the
+                    # journal's closed range. Accept only a small forward tail;
+                    # larger gaps may indicate a replaced/reset journal.
+                    "covered": numeric is not None and lower is not None
+                    and lower <= numeric <= upper + 100,
+                    "result": record.get("result") if record else None,
+                }
+            return {
+                "journal_count": len(self._submitted_requests),
+                "min_order_ref": str(lower) if lower is not None else None,
+                "max_order_ref": str(upper) if upper is not None else None,
+                "records": records,
+            }
+
     def _send_order(self, *args, **kwargs):
         with self.lock:
             prepared = self._prepare_order(*args, **kwargs)
@@ -1095,11 +1259,13 @@ class CtpMdManager(mdapi.CThostFtdcMdSpi if mdapi else object):
         if pRspInfo and pRspInfo.ErrorID != 0:
             logger.warning(f"[行情订阅] 订阅合约 {inst} 失败 ({pRspInfo.ErrorID}): {pRspInfo.ErrorMsg}")
         else:
-            logger.info(f"[行情订阅] 订阅合约 {inst} 成功")
+            # A batch already has one INFO summary. Per-instrument callbacks are
+            # intentionally DEBUG-only so a broker replay cannot flood journald.
+            logger.debug(f"[行情订阅] 订阅合约 {inst} 成功")
 
     def OnRspUnSubMarketData(self, pSpecificInstrument, pRspInfo, nRequestID, bIsLast):
         inst = getattr(pSpecificInstrument, "InstrumentID", "") if pSpecificInstrument else ""
-        logger.info(f"[行情退订] 退订合约 {inst} 成功")
+        logger.debug(f"[行情退订] 退订合约 {inst} 成功")
 
     def _meta_for(self, inst_id: str) -> Dict[str, Any]:
         meta = self.instruments_meta.get(inst_id)
@@ -1195,8 +1361,22 @@ class CtpMdManager(mdapi.CThostFtdcMdSpi if mdapi else object):
     def subscribe(self, symbols: List[str]) -> bool:
         if not symbols:
             return True
-        symbols_to_sub = [s.strip() for s in symbols if s.strip()]
         with self.lock:
+            existing = {s.upper() for s in self.subscribed_symbols}
+            symbols_to_sub = []
+            for raw in symbols:
+                symbol = str(raw).strip()
+                key = symbol.upper()
+                if not symbol or key in existing:
+                    continue
+                existing.add(key)
+                symbols_to_sub.append(symbol)
+
+            # subscribe() is the idempotency boundary for every caller: the
+            # periodic position reconciliation, trade callback and Rust SSE
+            # reconnect path are all allowed to repeat their desired set.
+            if not symbols_to_sub:
+                return True
             for s in symbols_to_sub:
                 self.subscribed_symbols.add(s)
                 if not self._meta_for(s) and g_trader_mgr:
@@ -1205,14 +1385,29 @@ class CtpMdManager(mdapi.CThostFtdcMdSpi if mdapi else object):
                 encoded = [s.encode("utf-8") for s in symbols_to_sub]
                 ret = self.api.SubscribeMarketData(encoded, len(encoded))
                 logger.info(f"[行情订阅] 订阅合约 {symbols_to_sub}，返回码: {ret}")
+                if ret != 0:
+                    # The SDK rejected the request synchronously. Keep these
+                    # absent so the next reconciliation can retry safely.
+                    for s in symbols_to_sub:
+                        self.subscribed_symbols.discard(s)
                 return ret == 0
         return True
 
     def unsubscribe(self, symbols: List[str]) -> bool:
         if not symbols:
             return True
-        symbols_to_unsub = [s.strip() for s in symbols if s.strip()]
         with self.lock:
+            existing = {s.upper(): s for s in self.subscribed_symbols}
+            symbols_to_unsub = []
+            seen = set()
+            for raw in symbols:
+                key = str(raw).strip().upper()
+                if not key or key in seen or key not in existing:
+                    continue
+                seen.add(key)
+                symbols_to_unsub.append(existing[key])
+            if not symbols_to_unsub:
+                return True
             for s in symbols_to_unsub:
                 self.subscribed_symbols.discard(s)
             if self.is_logged_in and self.api:
@@ -1503,6 +1698,11 @@ class CtpHttpHandler(http.server.BaseHTTPRequestHandler):
             finally:
                 g_trader_mgr._settlement_query_lock.release()
             return self._send_json(200, result)
+        if path == "/order/submissions/query":
+            refs = params.get("order_refs", [])
+            if not isinstance(refs, list) or not refs or len(refs) > 100:
+                return self._send_json(400, {"error": "order_refs must contain 1-100 refs"})
+            return self._send_json(200, g_trader_mgr.submission_journal(refs))
         if path == "/order/insert":
             inst = params.get("instrument_id")
             dir_str = params.get("direction")

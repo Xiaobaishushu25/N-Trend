@@ -65,6 +65,11 @@ pub async fn create(
                     }
                 }
             };
+            // 新实例一律跟随服务端当前活动的全局费用表，不使用可能过期的编译内置表。
+            let fees = ctx.fee_schedule.read().await.fees.clone();
+            let strategy = n_core::trader::candidates::replace_fee_profile(&strategy, &fees)?
+                .map(|replacement| replacement.definition)
+                .unwrap_or(strategy);
             let config = match input.config {
                 Some(c) => c,
                 None => {
@@ -157,6 +162,8 @@ pub enum Action {
         strategy: StrategyDefinition,
         note: Option<String>,
     },
+    /// 只把当前策略版本里的费用表替换为服务端最新参考费用表，其它参数不动。
+    RefreshFees,
     P3RunnerComparison {
         enabled: bool,
     },
@@ -173,6 +180,9 @@ pub enum Action {
         volume: Option<i32>,
         reason: Option<String>,
         note: Option<String>,
+    },
+    ReconcileUnknownOrder {
+        order_ref: String,
     },
     UpdateTradeRecord {
         trade_id: String,
@@ -229,12 +239,60 @@ pub async fn action(
                     strategy,
                     note,
                 } => {
+                    // 费用表是服务端全局表：配置时一律对齐活动版本，避免套用旧预设。
+                    let fees = ctx.fee_schedule.read().await.fees.clone();
+                    let strategy = n_core::trader::candidates::replace_fee_profile(&strategy, &fees)?
+                        .map(|replacement| replacement.definition)
+                        .unwrap_or(strategy);
                     r.engine
                         .configure_strategy_with_note(strategy, config, note)
                         .await?
                 }
                 Action::Configure { config } => r.engine.update_config(config).await?,
-                Action::Strategy { strategy } => r.engine.set_definition(strategy).await?,
+                Action::RefreshFees => {
+                    // 单实例兜底：对齐服务端当前活动的全局费用表，而不是编译内置表。
+                    let fees = ctx.fee_schedule.read().await.fees.clone();
+                    let n_core::trader::candidates::FeeProfileReplacement {
+                        definition,
+                        changed,
+                        previous_fee_version,
+                        fee_version,
+                    } = n_core::trader::candidates::replace_fee_profile(
+                        &r.engine.definition().await,
+                        &fees,
+                    )?
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("该策略未冻结费用表，仅 P2/P3/P4/B5 等候选策略支持刷新")
+                    })?;
+                    if changed {
+                        r.engine
+                            .configure_strategy_with_note(
+                                definition,
+                                r.engine.get_config().await,
+                                Some(format!(
+                                    "刷新费用表：{} → {}",
+                                    previous_fee_version.as_deref().unwrap_or("未知"),
+                                    fee_version
+                                )),
+                            )
+                            .await?;
+                        *r.published.write().await = Default::default();
+                    }
+                    return Ok(json!({
+                        "instance_id": id,
+                        "refreshed": changed,
+                        "previous_fee_version": previous_fee_version,
+                        "fee_version": fee_version,
+                        "strategy": r.engine.definition().await,
+                    }));
+                }
+                Action::Strategy { strategy } => {
+                    let fees = ctx.fee_schedule.read().await.fees.clone();
+                    let strategy = n_core::trader::candidates::replace_fee_profile(&strategy, &fees)?
+                        .map(|replacement| replacement.definition)
+                        .unwrap_or(strategy);
+                    r.engine.set_definition(strategy).await?
+                }
                 Action::P3RunnerComparison { enabled } => {
                     r.engine.set_p3_runner_comparison(enabled).await?;
                     *r.published.write().await = Default::default();
@@ -276,6 +334,36 @@ pub async fn action(
                         .close_managed_position(&position_id, volume, reason, note)
                         .await?;
                     *r.published.write().await = Default::default();
+                }
+                Action::ReconcileUnknownOrder { order_ref } => {
+                    let BrokerClient::Ctp(client) = &r.broker else {
+                        anyhow::bail!("仅 CTP 柜台实例支持幽灵委托核销")
+                    };
+                    let refs = vec![order_ref.clone()];
+                    let journal = client.submission_journal(&refs).await?;
+                    let snapshot = client.snapshot().await?;
+                    r.engine.reconcile(&snapshot).await?;
+                    let proof = journal
+                        .records
+                        .get(&order_ref)
+                        .ok_or_else(|| anyhow::anyhow!("桥接未返回该委托的日志证据"))?;
+                    let changed = r
+                        .engine
+                        .reconcile_unknown_submission(
+                            &order_ref,
+                            &snapshot,
+                            proof,
+                            journal.journal_count,
+                        )
+                        .await?;
+                    *r.snapshot.write().await = snapshot;
+                    *r.published.write().await = Default::default();
+                    return Ok(json!({
+                        "instance_id": id,
+                        "accepted": true,
+                        "reconciled": changed,
+                        "order_ref": order_ref,
+                    }));
                 }
                 Action::UpdateTradeRecord {
                     trade_id,
