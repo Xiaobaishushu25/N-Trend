@@ -1267,12 +1267,18 @@ impl RouteEvaluator {
     ) -> Option<&'a Candidate> {
         candidates.iter().find(|candidate| {
             candidate.source != SourceId::Tianqin
+                // 当前生效源不能作为切换目标：覆盖不足是"这个源拿不到某些合约"，
+                // 切到自己身上既解决不了问题，也会让状态卡在 Switching。
+                && Some(candidate.source) != self.active
                 && candidate.eligible
                 && !self.is_blacklisted(candidate.source, now)
         })
     }
 
     fn eligible_tianqin<'a>(&self, candidates: &'a [Candidate]) -> Option<&'a Candidate> {
+        if self.active == Some(SourceId::Tianqin) {
+            return None;
+        }
         candidates
             .iter()
             .find(|candidate| candidate.source == SourceId::Tianqin && candidate.eligible)
@@ -3041,6 +3047,51 @@ mod tests {
         assert_eq!(view["state"], "idle");
         assert_eq!(view["mode"], "observe");
         assert!(view["candidates"].is_array());
+    }
+
+    /// 当前生效源不能作为切换目标：否则"已降级"时会显示/提交"切到自己"。
+    #[test]
+    fn the_active_source_is_never_offered_as_a_switch_target() {
+        let mut evaluator = RouteEvaluator::new(auto_cfg());
+        evaluator.bind(Some(SourceId::Ctp(8769)));
+        let now = Instant::now();
+        let candidates = vec![
+            Candidate {
+                source: SourceId::Ctp(8769),
+                capability: Capability::Full,
+                connected: true,
+                logged_in: true,
+                eligible: true,
+                reason: String::new(),
+                probe_coverage: None,
+                probe: None,
+            },
+            Candidate {
+                source: SourceId::Ctp(8770),
+                capability: Capability::Full,
+                connected: true,
+                logged_in: true,
+                eligible: true,
+                reason: String::new(),
+                probe_coverage: None,
+                probe: None,
+            },
+        ];
+        let mut decision = RouteDecision::idle();
+        for _ in 0..3 {
+            decision = evaluator.observe(&failed_coverage(), &candidates, false, now);
+        }
+        assert_eq!(decision.shadow_target, Some(SourceId::Ctp(8770)));
+        assert_eq!(decision.switch_to, Some(SourceId::Ctp(8770)));
+
+        // 只有当前源可用时，不再"切到自己"，退到天勤兜底（若可用）。
+        let only_self = vec![candidates[0].clone()];
+        let mut evaluator = RouteEvaluator::new(auto_cfg());
+        evaluator.bind(Some(SourceId::Ctp(8769)));
+        evaluator.failures = 3;
+        let decision = evaluator.observe(&failed_coverage(), &only_self, false, now);
+        assert_ne!(decision.shadow_target, Some(SourceId::Ctp(8769)));
+        assert_eq!(decision.state, RouteState::AlertOnly);
     }
 
     /// 手动切换：绕过冷却/封禁排队目标，提交后 route history 记为 manual。

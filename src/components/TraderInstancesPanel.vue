@@ -90,6 +90,28 @@ const routeCandidates = computed(() => (routeInfo.value?.candidates || []).filte
 const routeExchangePairs = computed(
   () => Object.entries(routeInfo.value?.coverage?.by_exchange || {}) as Array<[string, number]>,
 )
+/** 逐合约判定：非 valid 的合约就是"这个源拿不到的有效新行情"，直接列出来方便定位。 */
+const ROUTE_VERDICT_TEXT: Record<string, string> = {
+  missing: '无 tick',
+  silent: '无新行情',
+  stale: '陈旧快照',
+  baseline: '建立基线',
+}
+const routeUnvalid = computed(() => {
+  const verdicts = routeInfo.value?.coverage?.verdicts
+  if (!verdicts) return [] as Array<{ contract: string; text: string }>
+  return Object.entries(verdicts)
+    .filter(([, verdict]) => verdict !== 'valid')
+    .map(([contract, verdict]) => ({ contract, text: ROUTE_VERDICT_TEXT[verdict] || verdict }))
+})
+const routeUnvalidText = computed(() => {
+  const items = routeUnvalid.value
+  if (!items.length) return ''
+  const head = items.slice(0, 8).map(item => `${item.contract}（${item.text}）`).join('、')
+  return items.length > 8 ? `${head} 等 ${items.length} 个` : head
+})
+/** 影子/自动语义：observe 只观测，不影响交易。 */
+const routeShadowHint = computed(() => (routeInfo.value?.mode === 'auto' ? '' : '仅观测，不改源、不阻断开仓'))
 const routeBusy = ref(false)
 const routeNotice = ref('')
 
@@ -1142,8 +1164,9 @@ watch(
           <span v-else-if="routeInfo.shadow_target" class="route-shadow">auto 会切到 {{ routeSourceLabel(routeInfo.shadow_target) }}</span>
           <span v-if="routeInfo.pending_target" class="route-shadow">待提交 {{ routeInfo.pending_target }}</span>
           <span v-if="routeInfo.failures != null && (routeInfo.fail_threshold || 0) > 0" class="route-dim">
-            失败 {{ routeInfo.failures }}/{{ routeInfo.fail_threshold }}
+            连续失败 {{ routeInfo.failures }} 次（阈值 {{ routeInfo.fail_threshold }}）
           </span>
+          <span v-if="routeShadowHint" class="route-dim">{{ routeShadowHint }}</span>
           <button
             v-if="routeForced"
             type="button"
@@ -1166,6 +1189,10 @@ watch(
           <span v-else-if="routeInfo.coverage.warming" class="route-dim">建立基线中</span>
         </div>
         <div v-else-if="routeInfo.coverage" class="route-line route-dim">当前源没有逐合约遥测（天勤 / 旧桥），不做覆盖判定</div>
+
+        <div v-if="routeUnvalid.length" class="route-line route-warn">
+          缺有效行情：{{ routeUnvalidText }}
+        </div>
 
         <div v-if="routeBlocked.length" class="route-line route-warn">
           阻断新增开仓：{{ routeBlocked.join('、') }}
