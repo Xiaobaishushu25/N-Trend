@@ -1360,6 +1360,8 @@ pub struct ExecutionEngine {
     state: Mutex<ExecutionState>,
     settlement_projection: RwLock<Option<execution_settlement::ProjectionCache>>,
     drive_lock: Mutex<()>,
+    /// 行情路由的入场阻断集合；由 `n-headless` 单向推送，重启后重新计算。
+    route_entry_blocks: RwLock<std::collections::BTreeSet<String>>,
     _state_lock: Option<std::fs::File>,
 }
 
@@ -1546,6 +1548,7 @@ impl ExecutionEngine {
             state: Mutex::new(state),
             settlement_projection: RwLock::new(None),
             drive_lock: Mutex::new(()),
+            route_entry_blocks: RwLock::new(std::collections::BTreeSet::new()),
             _state_lock: state_lock,
         }
     }
@@ -2143,6 +2146,12 @@ impl ExecutionEngine {
         warning_ts: &str,
         evidence: Option<serde_json::Value>,
     ) -> Result<String> {
+        // 检查点 ①：注册即拒。信号在行情已失效时就不该产生候选，
+        // 省掉后续撮合、资金与授权的全部开销。
+        anyhow::ensure!(
+            !self.route_entry_blocked(instrument_id).await,
+            "行情路由已阻断 {instrument_id} 的新增开仓，信号不入场"
+        );
         let payload = serde_json::json!({"id":event_id,"signal_id":format!("{}:{}:{}",symbol,if dir==Dir::Up {"up"}else{"down"},warning_ts),
             "symbol":symbol,"instrument_id":instrument_id,"direction":if dir==Dir::Up {"up"}else{"down"},
             "entry":entry,"stop":stop,"target":target,"entry_score":score,"warning_ts":warning_ts,"source_evidence":evidence});
@@ -2205,6 +2214,8 @@ impl ExecutionEngine {
     }
 
     pub async fn confirm_open(&self, id: &str) -> Result<bool> {
+        // 检查点 ②：授权即拒，挡住"阻断发生前就已排队"的候选。
+        let blocks = self.route_entry_blocks.read().await.clone();
         let mut s = self.state.lock().await;
         if !s
             .conditions
@@ -2212,6 +2223,12 @@ impl ExecutionEngine {
             .is_some_and(|o| o.state == ConditionState::WaitingConfirm)
             || s.entry_stopped(id)
             || s.paused
+        {
+            return Ok(false);
+        }
+        if s.conditions
+            .get(id)
+            .is_some_and(|o| Self::route_blocks_contract(&blocks, &o.instrument_id))
         {
             return Ok(false);
         }
@@ -2236,16 +2253,19 @@ impl ExecutionEngine {
     /// snapshot proving that the request never arrived and no fill occurred.
     pub async fn unknown_submission_refs(&self) -> Vec<String> {
         let s = self.state.lock().await;
-        s.unsettled_orders
+        // The order store is authoritative. `unsettled_orders` is only a
+        // derived acceleration index and an old process/state migration may
+        // leave it incomplete. A missing index entry must not make an
+        // unknown close invisible to the restart audit while the same order
+        // still reserves position quantity through `condition_progress()`.
+        s.orders
             .iter()
-            .filter_map(|reference| {
-                s.orders.get(reference).filter(|order| {
-                    order.reason.is_some()
-                        && matches!(order.phase, OrderPhase::Unknown | OrderPhase::CancelPending)
-                        && order.filled == 0
-                        && order.reported_filled == 0
-                })?;
-                Some(reference.clone())
+            .filter_map(|(reference, order)| {
+                (order.reason.is_some()
+                    && matches!(order.phase, OrderPhase::Unknown | OrderPhase::CancelPending)
+                    && order.filled == 0
+                    && order.reported_filled == 0)
+                    .then(|| reference.clone())
             })
             .collect()
     }
@@ -3506,6 +3526,45 @@ impl ExecutionEngine {
             .collect()
     }
 
+    // ── 行情路由入场栅栏（文档 §7.3） ──
+    //
+    // 路由控制器在 `n-headless`，`n-core` 不能反向依赖它。方向固定为单向向下推送：
+    // `n-headless` 算出被阻断的合约集合，写进这里的临时集合；`n-core` 只查集合，
+    // 不感知路由的存在。阻断粒度是 `contract`（行情是全局的，同一合约不存在
+    // "一个有行情一个没有"），按实例隔离由各实例引擎各自持有集合天然实现。
+
+    /// 由 `n-headless` 写入当前被阻断新增开仓的合约集合。
+    pub async fn set_route_entry_blocks(
+        &self,
+        blocked: std::collections::BTreeSet<String>,
+    ) -> Result<()> {
+        let normalized: std::collections::BTreeSet<String> = blocked
+            .into_iter()
+            .map(|contract| contract.trim().to_ascii_uppercase())
+            .filter(|contract| !contract.is_empty())
+            .collect();
+        *self.route_entry_blocks.write().await = normalized;
+        Ok(())
+    }
+
+    /// 供观测/自检读取当前阻断集合。
+    pub async fn route_entry_blocks(&self) -> std::collections::BTreeSet<String> {
+        self.route_entry_blocks.read().await.clone()
+    }
+
+    /// 单个合约是否被行情路由阻断新增开仓。
+    pub async fn route_entry_blocked(&self, contract: &str) -> bool {
+        let contract = contract.trim().to_ascii_uppercase();
+        !contract.is_empty() && self.route_entry_blocks.read().await.contains(&contract)
+    }
+
+    fn route_blocks_contract(
+        blocks: &std::collections::BTreeSet<String>,
+        contract: &str,
+    ) -> bool {
+        blocks.contains(&contract.trim().to_ascii_uppercase())
+    }
+
     /// A failed poll leaves the event cursor intact. Invalidate executable books
     /// immediately, and let the next stream response establish continuity.
     pub async fn market_poll_failed(&self) {
@@ -4340,6 +4399,8 @@ impl ExecutionEngine {
         execution_timing::record(|timings| timings.drive_lock_wait += lock_started.elapsed());
         let cfg = self.get_config().await;
         let now = self.now_utc().timestamp();
+        // 检查点 ③ 的快照：发单/重试前最后一道闸，O(1) 集合查找。
+        let route_blocks = self.route_entry_blocks.read().await.clone();
         let lock_started = Instant::now();
         let mut s = self.state.lock().await;
         execution_timing::record(|timings| timings.state_lock_wait += lock_started.elapsed());
@@ -4586,6 +4647,7 @@ impl ExecutionEngine {
                     || !s.entry_symbols_ready.contains(&cond.symbol)
                     || !s.authorized_entries.contains(&cond.id)
                     || s.entry_stopped(&cond.id)
+                    || Self::route_blocks_contract(&route_blocks, &cond.instrument_id)
                 // 暂时停用日内亏损熔断限制（后续如需重新启用，解开下方注释即可）：
                 // || (cfg.daily_loss_limit_r > 0.0 && s.loss_r >= cfg.daily_loss_limit_r)
                 {

@@ -1173,13 +1173,85 @@ export interface MarketFeedRow {
   bridge: MarketBridgeHealth | null
 }
 
+/** 行情路由里的一个源标识。 */
+export interface MarketRouteSource {
+  kind: 'ctp' | 'tianqin'
+  port?: number
+}
+
+/** 三层覆盖判定（L1 关键 / L2 逐所 / L3 总体），禁止跨层加权。 */
+export interface MarketRouteCoverage {
+  known: boolean
+  l1?: number
+  l3?: number
+  by_exchange?: Record<string, number>
+  expected?: number
+  valid?: number
+  key_expected?: number
+  key_valid?: number
+  stale_only?: boolean
+  warming?: boolean
+  staleness?: number | null
+  skew?: number | null
+  verdicts?: Record<string, string>
+}
+
+/** 候选源：capability=legacy 只能展示，不会被自动选中。 */
+export interface MarketRouteCandidate {
+  source: MarketRouteSource
+  capability: 'full' | 'legacy'
+  connected: boolean
+  logged_in: boolean
+  eligible: boolean
+  reason: string
+  probe_coverage?: number
+  probe?: Record<string, unknown>
+}
+
+export interface MarketRouteHistoryEntry {
+  at: number
+  from: string | null
+  to: string | null
+  reason: string
+  emergency: boolean
+}
+
+/** 全局执行行情流的路由状态（state/mode 由服务端状态机给出）。 */
+export interface MarketRouteState {
+  source: string
+  port: number | null
+  stream_id: string
+  since: number
+  source_id?: MarketRouteSource | null
+  epoch?: number
+  mode?: string
+  state?: string
+  reason?: string
+  emergency?: boolean
+  shadow_target?: MarketRouteSource | null
+  switch_target?: MarketRouteSource | null
+  pending_target?: string | null
+  failures?: number
+  fail_threshold?: number
+  down?: boolean
+  forced_source?: string
+  forced_ctp_port?: number
+  preferred_ports?: number[]
+  coverage?: MarketRouteCoverage | null
+  blocked_contracts?: string[]
+  candidates?: MarketRouteCandidate[]
+  history?: MarketRouteHistoryEntry[]
+  probe?: Record<string, unknown> | null
+  committed_at?: number | null
+}
+
 export interface MarketHealthResponse {
   server_time: number
   session_open: boolean
   ok_seconds: number
   lag_seconds: number
   /** 全局执行行情流实际使用的源；多实例时可能不是该实例自己的桥接。 */
-  route: { source: string; port: number | null; stream_id: string; since: number } | null
+  route: MarketRouteState | null
   instances: MarketFeedRow[]
 }
 export interface SimnowLoginInput {

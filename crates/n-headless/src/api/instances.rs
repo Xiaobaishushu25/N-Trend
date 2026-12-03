@@ -74,6 +74,111 @@ pub async fn market_health(
     )
 }
 #[derive(Deserialize)]
+pub struct QuoteRouteSwitchRequest {
+    /// "ctp" | "tianqin"
+    pub kind: String,
+    /// `kind=ctp` 时必填：要钉死的行情桥端口。
+    #[serde(default)]
+    pub port: Option<u16>,
+}
+
+/// 手动切换行情源：钉死到指定源并立即生效（绑定 `forced_source` / `forced_ctp_port`）。
+///
+/// 手动动作不受自动路由的冷却/封禁约束，但目标必须当下真的可用：
+/// 桥接要 connected + logged_in；连不上或没有新行情的候选仍会在提交阶段被放弃。
+pub async fn switch_quote_route(
+    State(ctx): State<Arc<ServerContext>>,
+    _: RequireAdmin,
+    Json(request): Json<QuoteRouteSwitchRequest>,
+) -> Json<ApiResponse<Value>> {
+    response(
+        async {
+            let kind = request.kind.trim().to_ascii_lowercase();
+            let target = match kind.as_str() {
+                "ctp" => {
+                    let port = request
+                        .port
+                        .filter(|port| *port > 0)
+                        .ok_or_else(|| anyhow::anyhow!("切换到 CTP 必须指定 port"))?;
+                    let health = tokio::time::timeout(
+                        std::time::Duration::from_millis(800),
+                        n_core::trader::CtpTraderClient::for_port(port).market_health(),
+                    )
+                    .await
+                    .map_err(|_| anyhow::anyhow!("行情桥 {port} 健康检查超时"))?
+                    .map_err(|error| anyhow::anyhow!("行情桥 {port} 不可达: {error}"))?;
+                    anyhow::ensure!(health.connected, "行情桥 {port} 未连接");
+                    anyhow::ensure!(health.logged_in, "行情桥 {port} 未登录");
+                    crate::quote_route::SourceId::Ctp(port)
+                }
+                "tianqin" => {
+                    let config = ctx.services.config().await;
+                    anyhow::ensure!(config.quote_route.allow_tianqin, "quote_route.allow_tianqin=false，禁止切到天勤");
+                    anyhow::ensure!(
+                        ctx.services.data_source.tq_is_available(),
+                        "天勤桥当前不可用"
+                    );
+                    crate::quote_route::SourceId::Tianqin
+                }
+                other => anyhow::bail!("未知的行情源类型: {other}"),
+            };
+
+            let mut config = ctx.services.config().await;
+            if request.kind.trim().eq_ignore_ascii_case("tianqin") {
+                config.quote_route.forced_source = "tianqin".into();
+                config.quote_route.forced_ctp_port = 0;
+            } else {
+                config.quote_route.forced_source = "ctp".into();
+                config.quote_route.forced_ctp_port = target.ctp_port().unwrap_or(0);
+            }
+            let queued = ctx.quote_route.request_manual_switch(target, "manual");
+            ctx.services
+                .apply_config(config)
+                .await
+                .map_err(|error| anyhow::anyhow!("持久化行情路由配置失败: {error}"))?;
+            let revision = n_core::storage::repo::bump_revision(&ctx.db, "settings")
+                .await
+                .unwrap_or(0);
+            tracing::info!(target: "audit", source = %target, "手动切换行情源");
+            Ok(json!({
+                "accepted": true,
+                "queued": queued,
+                "target": target.to_json(),
+                "revision": revision,
+            }))
+        }
+        .await,
+    )
+}
+
+/// 解除手动绑定：清空 `forced_*`，回到 `mode` 决定的选源规则。
+pub async fn release_quote_route(
+    State(ctx): State<Arc<ServerContext>>,
+    _: RequireAdmin,
+) -> Json<ApiResponse<Value>> {
+    response(
+        async {
+            let mut config = ctx.services.config().await;
+            let had_force = !config.quote_route.forced_source.trim().is_empty()
+                || config.quote_route.forced_ctp_port != 0;
+            anyhow::ensure!(had_force, "当前没有手动绑定（forced_* 为空）");
+            config.quote_route.forced_source = String::new();
+            config.quote_route.forced_ctp_port = 0;
+            ctx.services
+                .apply_config(config)
+                .await
+                .map_err(|error| anyhow::anyhow!("持久化行情路由配置失败: {error}"))?;
+            let revision = n_core::storage::repo::bump_revision(&ctx.db, "settings")
+                .await
+                .unwrap_or(0);
+            tracing::info!(target: "audit", "解除行情源手动绑定");
+            Ok(json!({"released": true, "revision": revision}))
+        }
+        .await,
+    )
+}
+
+#[derive(Deserialize)]
 pub struct Create {
     name: String,
     account: Option<AccountDefinition>,
@@ -371,10 +476,18 @@ pub async fn action(
                     reason,
                     note,
                 } => {
-                    r.engine
-                        .close_managed_position(&position_id, volume, reason, note)
-                        .await?;
+                    anyhow::ensure!(
+                        r.engine
+                            .close_managed_position(&position_id, volume, reason, note)
+                            .await?,
+                        "持仓不存在、已经平仓或可平数量为零"
+                    );
                     *r.published.write().await = Default::default();
+                    return Ok(json!({
+                        "instance_id": id,
+                        "accepted": true,
+                        "close_progress": r.engine.close_progress_for(&position_id).await,
+                    }));
                 }
                 Action::ReconcileUnknownOrder { order_ref } => {
                     let BrokerClient::Ctp(client) = &r.broker else {

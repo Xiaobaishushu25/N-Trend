@@ -1,0 +1,3068 @@
+//! 行情源分级与自动切换。
+//!
+//! 对应 `docs/2026-12-03 行情源分级与自动切换方案-v2.md`。这个模块只负责
+//! **判定与决策**，不直接碰事件流：
+//!
+//! 1. [`SourceId`]：把 CTP 端口与天勤统一成一个可排序、可观测的标识，
+//!    执行上仍然分别分支（协议、游标、健康模型都不同）。
+//! 2. [`ctp_port_order`] / [`select_source`]：确定性选源（强制 > 偏好顺序 >
+//!    沿用当前），不再有 `broker_id != "9999"` 这种隐式偏好。
+//! 3. [`Coverage`]：L1(关键 100%) / L2(逐交易所) / L3(总体) 三层覆盖，
+//!    禁止跨层加权平均；分母按逐合约交易时段计算。
+//! 4. [`SourceTelemetry`]：逐合约遥测的基线推进；`R1 序号前进 ∧ R2 交易所
+//!    时间前进` 才算有效新行情，所以陈旧快照不会把"健康"骗过去。
+//! 5. [`ProbeTracker`]：预检的三种结论（强合格 / 弱合格 / 不合格），
+//!    弱合格只放开切换、不放开入场（§3.5）。
+//! 6. [`TickGate`]：排序水位（按 `(源, 合约)`，换源清空）+ 最后已接受指纹
+//!    （按合约，换源保留一条），挡住切换缝上的重复与乱序行情。
+//! 7. [`SubscriptionLease`]：只退订差集，绝不退订正在供数的合约。
+//! 8. [`RouteEvaluator`]：状态机 + 冷却 + 封禁 + route history。
+
+use chrono::{DateTime, Local};
+use n_core::config::{QuoteRouteConfig, QuoteRouteMode};
+use n_core::trader::client::{Capability, CtpMarketHealth, InstrumentHealth};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::time::{Duration, Instant};
+
+// ───────────────────────────── 1. SourceId ─────────────────────────────
+
+/// 统一的行情源标识。
+///
+/// 天勤不是"8765 这个普通端口"：协议（long-poll vs SSE）、游标
+/// （event_id vs seq_id）、健康模型都不同。建模统一、执行分支。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum SourceId {
+    Ctp(u16),
+    Tianqin,
+}
+
+impl SourceId {
+    pub fn ctp_port(self) -> Option<u16> {
+        match self {
+            Self::Ctp(port) => Some(port),
+            Self::Tianqin => None,
+        }
+    }
+
+    /// 日志与 route history 里的稳定标识，例如 `ctp:8769` / `tianqin`。
+    pub fn label(self) -> String {
+        match self {
+            Self::Ctp(port) => format!("ctp:{port}"),
+            Self::Tianqin => "tianqin".into(),
+        }
+    }
+
+    /// `Section 8.3` 的结构化输出：`{"kind":"ctp","port":8769}`。
+    pub fn to_json(self) -> serde_json::Value {
+        match self {
+            Self::Ctp(port) => serde_json::json!({"kind": "ctp", "port": port}),
+            Self::Tianqin => serde_json::json!({"kind": "tianqin"}),
+        }
+    }
+}
+
+impl std::fmt::Display for SourceId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.label())
+    }
+}
+
+/// 一个可被选中的 CTP 端口。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PortCandidate {
+    pub port: u16,
+    pub broker_id: String,
+    /// 端口背后是否有可用的 CTP 账户（禁用账户不参与供数）。
+    pub enabled: bool,
+}
+
+/// SimNow 的柜台标识；只在 `allow_simnow=false` 时参与过滤。
+const SIMNOW_BROKER_ID: &str = "9999";
+/// 没有任何账户配置时的默认桥接端口，保持旧行为。
+const DEFAULT_BRIDGE_PORT: u16 = 8766;
+
+pub fn is_simnow(broker_id: &str) -> bool {
+    broker_id.trim() == SIMNOW_BROKER_ID
+}
+
+/// 选源结果：把"为什么选它"和"有没有被强制"分开，便于观测与审计。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SourceSelection {
+    /// `forced_source` / `forced_ctp_port` 生效。
+    Forced(SourceId),
+    /// 按确定性顺序选出。
+    Chosen(SourceId),
+    /// 没有可用源。
+    Unavailable,
+}
+
+impl SourceSelection {
+    /// 选出的源；`Unavailable` 表示没有可用源。
+    pub fn source(&self) -> Option<SourceId> {
+        match self {
+            Self::Forced(source) | Self::Chosen(source) => Some(*source),
+            Self::Unavailable => None,
+        }
+    }
+}
+
+/// CTP 端口尝试顺序（确定性，无隐式加权）。
+///
+/// - `forced_ctp_port` 非 0：只允许该端口（强制拥有最高优先级）。
+/// - `preferred_ports` 非空：**严格**按配置顺序，只保留确实可用的端口；
+///   没写进配置的桥接不会插到前面，也不会被后半段偷偷用上（行为可审计）。
+/// - 空：沿用当前已生效的端口；没有当前端口时按端口号升序。
+/// - 一个候选都没有（实例尚未初始化）：退回默认桥接端口，保持旧行为。
+pub fn ctp_port_order(
+    cfg: &QuoteRouteConfig,
+    ports: &[PortCandidate],
+    current: Option<u16>,
+) -> Vec<u16> {
+    if let Some(forced) = cfg.forced_port() {
+        return vec![forced];
+    }
+
+    let mut usable: Vec<u16> = ports
+        .iter()
+        .filter(|candidate| candidate.enabled)
+        .filter(|candidate| cfg.allow_simnow || !is_simnow(&candidate.broker_id))
+        .map(|candidate| candidate.port)
+        .collect();
+    usable.sort_unstable();
+    usable.dedup();
+
+    if !cfg.preferred_ports.is_empty() {
+        let mut ordered: Vec<u16> = Vec::new();
+        for port in &cfg.preferred_ports {
+            if usable.contains(port) && !ordered.contains(port) {
+                ordered.push(*port);
+            }
+        }
+        return ordered;
+    }
+
+    let mut ordered = Vec::new();
+    if let Some(current) = current.filter(|port| usable.contains(port)) {
+        ordered.push(current);
+        ordered.extend(usable.iter().copied().filter(|port| *port != current));
+    } else {
+        ordered = usable;
+    }
+    if ordered.is_empty() {
+        ordered.push(DEFAULT_BRIDGE_PORT);
+    }
+    ordered
+}
+
+/// 四层优先级（§9.1）：强制 > disabled > observe > auto。
+///
+/// `disabled` / `observe` 的实际选源规则完全相同，区别只在"要不要真的切"。
+pub fn select_source(
+    cfg: &QuoteRouteConfig,
+    ports: &[PortCandidate],
+    tianqin_available: bool,
+    current: Option<SourceId>,
+) -> SourceSelection {
+    let tianqin_ok = tianqin_available && cfg.allow_tianqin;
+    if cfg.forced_kind() == Some("tianqin") {
+        return if tianqin_ok {
+            SourceSelection::Forced(SourceId::Tianqin)
+        } else {
+            SourceSelection::Unavailable
+        };
+    }
+    let ordered = ctp_port_order(cfg, ports, current.and_then(SourceId::ctp_port));
+    match ordered.first() {
+        Some(port) => {
+            let source = SourceId::Ctp(*port);
+            if cfg.forced_port().is_some() {
+                SourceSelection::Forced(source)
+            } else {
+                SourceSelection::Chosen(source)
+            }
+        }
+        None if tianqin_ok => SourceSelection::Chosen(SourceId::Tianqin),
+        None => SourceSelection::Unavailable,
+    }
+}
+
+// ─────────────────────── 2. 逐合约判定与覆盖 ───────────────────────
+
+/// 单个合约的一次判定结论。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum TickVerdict {
+    /// R1 ∧ R2 ∧ R3 全部满足：有效新行情。
+    Valid,
+    /// 无基线时的第 1 条：只记基线，不计有效（§3.5）。
+    BaselineOnly,
+    /// 有 tick 但交易所时间没前进：陈旧快照（P6）。
+    Stale,
+    /// 窗口内没有新 tick。
+    Silent,
+    /// 桥接遥测里没有这个合约。
+    Missing,
+}
+
+impl TickVerdict {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Valid => "valid",
+            Self::BaselineOnly => "baseline",
+            Self::Stale => "stale",
+            Self::Silent => "silent",
+            Self::Missing => "missing",
+        }
+    }
+}
+
+/// 一个待判定的合约，以及它在风险分层里的位置。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ContractExpectation {
+    /// 合约代码（大写比较）。
+    pub contract: String,
+    /// 交易所（SHFE / DCE / CZCE / CFFEX / INE / GFEX）。
+    pub exchange: String,
+    /// L1 风险关键合约（持仓 / 活动委托 / 挂单）。
+    pub key: bool,
+    /// 哨兵合约（各活跃交易所的高流动性主力），不允许弱合格。
+    pub sentinel: bool,
+}
+
+impl ContractExpectation {
+    pub fn new(
+        contract: impl Into<String>,
+        exchange: impl Into<String>,
+        key: bool,
+        sentinel: bool,
+    ) -> Self {
+        Self {
+            contract: contract.into().trim().to_ascii_uppercase(),
+            exchange: exchange.into().trim().to_ascii_uppercase(),
+            key,
+            sentinel,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ExchangeCoverage {
+    pub required: usize,
+    pub valid: usize,
+    pub ratio: f64,
+}
+
+impl ExchangeCoverage {
+    fn new(required: usize, valid: usize) -> Self {
+        Self {
+            required,
+            valid,
+            ratio: if required == 0 {
+                1.0
+            } else {
+                valid as f64 / required as f64
+            },
+        }
+    }
+}
+
+/// 一次健康判定的完整结果。
+///
+/// `known=false` 表示这个源没有逐合约遥测（天勤 / 旧桥），此时不做覆盖判定：
+/// 拿全局水位冒充逐合约覆盖，正是 P4 的错误。
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Coverage {
+    pub known: bool,
+    /// L1：风险关键合约覆盖率。
+    pub l1: f64,
+    /// L3：总体覆盖率。
+    pub l3: f64,
+    pub by_exchange: BTreeMap<String, ExchangeCoverage>,
+    pub per_contract: BTreeMap<String, TickVerdict>,
+    /// 受影响的合约（L1 缺失 ∪ 失效交易所的全部合约）。
+    pub blocked: BTreeSet<String>,
+    /// 有新 tick，但全部是陈旧快照。
+    pub stale_only: bool,
+    /// 基线尚未建立（启动/换源后的首轮），此轮不判故障。
+    pub warming: bool,
+    /// 仅诊断：`now - max(last_recv_at)`。
+    pub staleness: Option<f64>,
+    /// 仅诊断：`last_recv_at - last_exchange_ts`。
+    pub skew: Option<f64>,
+    pub expected: usize,
+    pub valid: usize,
+    pub key_expected: usize,
+    pub key_valid: usize,
+}
+
+impl Coverage {
+    /// 无逐合约遥测的源：覆盖率未知，不参与判定。
+    pub fn unknown() -> Self {
+        Self {
+            known: false,
+            l1: 1.0,
+            l3: 1.0,
+            ..Self::default()
+        }
+    }
+
+    pub fn ok(&self, cfg: &QuoteRouteConfig) -> bool {
+        if !self.known || self.warming {
+            return true;
+        }
+        if self.l1 + 1e-9 < cfg.key_coverage_min() {
+            return false;
+        }
+        if self
+            .by_exchange
+            .values()
+            .any(|row| row.ratio + 1e-9 < cfg.exchange_coverage_min())
+        {
+            return false;
+        }
+        self.l3 + 1e-9 >= cfg.overall_coverage_min()
+    }
+
+    /// 判定不合格的原因（稳定字符串，可直接进 audit）。
+    pub fn reasons(&self, cfg: &QuoteRouteConfig) -> Vec<String> {
+        let mut reasons = Vec::new();
+        if !self.known {
+            return reasons;
+        }
+        if self.key_expected > 0 && self.l1 + 1e-9 < cfg.key_coverage_min() {
+            reasons.push("l1_coverage_missing".to_string());
+        }
+        for (exchange, row) in &self.by_exchange {
+            if row.required > 0 && row.ratio + 1e-9 < cfg.exchange_coverage_min() {
+                reasons.push(format!("exchange_coverage_missing:{exchange}"));
+            }
+        }
+        if self.expected > 0 && self.l3 + 1e-9 < cfg.overall_coverage_min() {
+            reasons.push("overall_coverage_missing".to_string());
+        }
+        if self.stale_only {
+            reasons.push("stale_snapshots_only".to_string());
+        }
+        reasons
+    }
+
+    pub fn to_json(&self) -> serde_json::Value {
+        if !self.known {
+            return serde_json::json!({"known": false});
+        }
+        let by_exchange: BTreeMap<&str, f64> = self
+            .by_exchange
+            .iter()
+            .map(|(exchange, row)| (exchange.as_str(), row.ratio))
+            .collect();
+        let verdicts: BTreeMap<&str, &str> = self
+            .per_contract
+            .iter()
+            .map(|(contract, verdict)| (contract.as_str(), verdict.as_str()))
+            .collect();
+        serde_json::json!({
+            "known": true,
+            "l1": self.l1,
+            "l3": self.l3,
+            "by_exchange": by_exchange,
+            "expected": self.expected,
+            "valid": self.valid,
+            "key_expected": self.key_expected,
+            "key_valid": self.key_valid,
+            "stale_only": self.stale_only,
+            "warming": self.warming,
+            "staleness": self.staleness,
+            "skew": self.skew,
+            "verdicts": verdicts,
+        })
+    }
+}
+
+/// 逐合约遥测的滚动基线：每个源一份。
+///
+/// 基线比较的是"同一合约上一份状态"，不与本机时钟对时（§3.4），
+/// 因此本机与交易所的时钟偏差不会造成误判。
+#[derive(Clone, Debug, Default)]
+pub struct SourceTelemetry {
+    baseline: BTreeMap<String, InstrumentHealth>,
+}
+
+impl SourceTelemetry {
+    pub fn reset(&mut self) {
+        self.baseline.clear();
+    }
+
+    /// 用一份最新 health 求逐合约判定，并推进基线。
+    pub fn observe(&mut self, health: &CtpMarketHealth) -> BTreeMap<String, TickVerdict> {
+        let mut verdicts = BTreeMap::new();
+        for row in &health.instruments {
+            let key = row.id.trim().to_ascii_uppercase();
+            if key.is_empty() {
+                continue;
+            }
+            // 订阅了但一条 tick 都没收到：没有可用基线，不能拿它当"订阅前状态"，
+            // 否则第一条陈旧缓存会因为 "ts > 0" 被误判为前进（P6）。
+            let usable_baseline = row.count > 0 && row.last_exchange_ts > 0.0;
+            let verdict = if !usable_baseline {
+                TickVerdict::Missing
+            } else {
+                match self.baseline.get(&key) {
+                    None => {
+                        // 无基线：无论看起来多新，第一条只记基线。
+                        TickVerdict::BaselineOnly
+                    }
+                    Some(previous) => {
+                        if row.advanced_since(previous) {
+                            TickVerdict::Valid
+                        } else if row.last_recv_at > previous.last_recv_at {
+                            // 收到了新包，但交易所时间没前进：陈旧快照。
+                            TickVerdict::Stale
+                        } else {
+                            TickVerdict::Silent
+                        }
+                    }
+                }
+            };
+            verdicts.insert(key.clone(), verdict);
+            if usable_baseline {
+                self.baseline.insert(key, row.clone());
+            }
+        }
+        verdicts
+    }
+}
+
+/// 三层覆盖判定（§4.1）。分母只含当前确实处于交易时段的合约（§4.2）。
+pub fn evaluate_coverage(
+    cfg: &QuoteRouteConfig,
+    expected: &[ContractExpectation],
+    verdicts: &BTreeMap<String, TickVerdict>,
+    health: Option<&CtpMarketHealth>,
+    now: f64,
+    local: &DateTime<Local>,
+) -> Coverage {
+    let mut coverage = Coverage {
+        known: true,
+        ..Coverage::default()
+    };
+    let mut stale_seen = false;
+    let mut valid_seen = false;
+    let mut silent_seen = false;
+    let mut baseline_seen = false;
+    let mut exchanges: BTreeMap<String, (usize, usize)> = BTreeMap::new();
+
+    for row in expected {
+        // 休市/已收盘合约不判故障，也不进分母。
+        if !n_core::scheduler::is_symbol_trading_time(&row.contract, local) {
+            continue;
+        }
+        let verdict = verdicts
+            .get(&row.contract)
+            .copied()
+            .unwrap_or(TickVerdict::Missing);
+        coverage.per_contract.insert(row.contract.clone(), verdict);
+        coverage.expected += 1;
+        if row.key {
+            coverage.key_expected += 1;
+        }
+        let entry = exchanges
+            .entry(row.exchange.clone())
+            .or_insert((0_usize, 0_usize));
+        entry.0 += 1;
+        match verdict {
+            TickVerdict::Valid => {
+                coverage.valid += 1;
+                entry.1 += 1;
+                valid_seen = true;
+                if row.key {
+                    coverage.key_valid += 1;
+                }
+            }
+            TickVerdict::Stale => {
+                stale_seen = true;
+            }
+            TickVerdict::BaselineOnly => baseline_seen = true,
+            TickVerdict::Silent => silent_seen = true,
+            TickVerdict::Missing => {}
+        }
+    }
+
+    // 没有任何应交易合约：休市，不判故障。
+    if coverage.expected == 0 {
+        coverage.l1 = 1.0;
+        coverage.l3 = 1.0;
+        coverage.warming = false;
+        return coverage;
+    }
+
+    coverage.l1 = if coverage.key_expected == 0 {
+        1.0
+    } else {
+        coverage.key_valid as f64 / coverage.key_expected as f64
+    };
+    coverage.l3 = coverage.valid as f64 / coverage.expected as f64;
+    for (exchange, (required, valid)) in exchanges {
+        coverage
+            .by_exchange
+            .insert(exchange, ExchangeCoverage::new(required, valid));
+    }
+    coverage.stale_only = stale_seen && !valid_seen;
+    // 启动/换源后的首轮：已经收到 tick、但还没有可比较的基线。
+    // 如果连一条 tick 都没有（全是 Missing），那是真故障，不能借 warming 拖延。
+    coverage.warming =
+        baseline_seen && !valid_seen && !stale_seen && !silent_seen;
+
+    // 受影响合约 = L1 缺失 ∪ 失效交易所的全部合约。
+    let failing_exchanges: BTreeSet<&str> = coverage
+        .by_exchange
+        .iter()
+        .filter(|(_, row)| row.ratio + 1e-9 < cfg.exchange_coverage_min())
+        .map(|(exchange, _)| exchange.as_str())
+        .collect();
+    for row in expected {
+        let Some(verdict) = coverage.per_contract.get(&row.contract) else {
+            continue;
+        };
+        let l1_missing = row.key && *verdict != TickVerdict::Valid;
+        let exchange_failing = failing_exchanges.contains(row.exchange.as_str());
+        if l1_missing || exchange_failing {
+            coverage.blocked.insert(row.contract.clone());
+        }
+    }
+
+    if let Some(health) = health {
+        let mut latest_recv = 0.0_f64;
+        let mut worst_skew: Option<f64> = None;
+        for row in &health.instruments {
+            if row.last_recv_at > 0.0 {
+                latest_recv = latest_recv.max(row.last_recv_at);
+            }
+            if row.last_recv_at > 0.0 && row.last_exchange_ts > 0.0 {
+                let skew = row.last_recv_at - row.last_exchange_ts;
+                worst_skew = Some(worst_skew.map_or(skew, |current| current.max(skew)));
+            }
+        }
+        if latest_recv > 0.0 && now >= latest_recv {
+            coverage.staleness = Some(now - latest_recv);
+        }
+        coverage.skew = worst_skew;
+    }
+
+    coverage
+}
+
+// ───────────────────────── 3. 预检（探针） ─────────────────────────
+
+/// 预检单个样本的结论。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProbeVerdict {
+    /// 强合格：已有基线且前进，或无基线时窗口内拿到了第 2 条前进的 tick。
+    Strong,
+    /// 弱合格：无基线、窗口内只有 1 条且在绝对时间窗内。
+    /// 允许切换提交，但**不解除该合约的入场阻断**。
+    Weak,
+    /// 不合格。
+    Fail,
+}
+
+impl ProbeVerdict {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Strong => "strong",
+            Self::Weak => "weak",
+            Self::Fail => "fail",
+        }
+    }
+
+    pub fn passed(self) -> bool {
+        !matches!(self, Self::Fail)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ProbeSample {
+    pub contract: String,
+    pub key: bool,
+    pub sentinel: bool,
+    pub verdict: ProbeVerdict,
+    pub detail: String,
+}
+
+impl ProbeSample {
+    fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "contract": self.contract,
+            "key": self.key,
+            "sentinel": self.sentinel,
+            "verdict": self.verdict.as_str(),
+            "detail": self.detail,
+        })
+    }
+}
+
+/// 一次预检窗口内的逐样本追踪器。
+#[derive(Clone, Debug, Default)]
+pub struct ProbeTracker {
+    samples: Vec<ProbeState>,
+    stale_limit_secs: f64,
+}
+
+#[derive(Clone, Debug)]
+struct ProbeState {
+    contract: String,
+    key: bool,
+    sentinel: bool,
+    /// 订阅前读到的基线（None = 该源从未见过这个合约）。
+    baseline: Option<InstrumentHealth>,
+    /// 窗口内第一次观测。
+    first: Option<InstrumentHealth>,
+    latest: Option<InstrumentHealth>,
+    verdict: ProbeVerdict,
+    detail: String,
+}
+
+/// 哨兵的绝对时间检查：时间戳必须真的接近现在。
+///
+/// "时间在走但成交量冻结"的假活、以及停在几个小时前的缓存快照，
+/// 都不能用来证明"通道活着"。
+fn sentinel_is_fresh(last_exchange_ts: f64, now: f64, stale_limit_secs: f64) -> bool {
+    last_exchange_ts > 0.0 && now - last_exchange_ts <= stale_limit_secs
+}
+
+impl ProbeTracker {
+    pub fn new(
+        expected: &[ContractExpectation],
+        health_before: Option<&CtpMarketHealth>,
+        stale_limit_secs: f64,
+    ) -> Self {
+        let samples = expected
+            .iter()
+            .map(|row| ProbeState {
+                contract: row.contract.clone(),
+                key: row.key,
+                sentinel: row.sentinel,
+                // 订阅了但一条 tick 都没有的合约没有可用基线：
+                // 拿它当基线会让订阅后第一条陈旧缓存直接"前进"（P6）。
+                baseline: health_before
+                    .and_then(|health| health.instrument(&row.contract))
+                    .filter(|row| row.count > 0 && row.last_exchange_ts > 0.0)
+                    .cloned(),
+                first: None,
+                latest: None,
+                verdict: ProbeVerdict::Fail,
+                detail: "no_tick".into(),
+            })
+            .collect();
+        Self {
+            samples,
+            stale_limit_secs: stale_limit_secs.max(0.0),
+        }
+    }
+
+    /// 用窗口内的一次 health 采样推进判定。可以反复调用，结论只升不降。
+    pub fn observe(&mut self, health: &CtpMarketHealth, now: f64) {
+        for sample in &mut self.samples {
+            let Some(current) = health.instrument(&sample.contract).cloned() else {
+                if sample.verdict != ProbeVerdict::Fail {
+                    continue;
+                }
+                sample.detail = "missing".into();
+                continue;
+            };
+            if current.count == 0 {
+                sample.detail = "no_tick".into();
+                sample.latest = Some(current);
+                continue;
+            }
+            let verdict = match (&sample.baseline, &sample.first) {
+                // 已有基线：R1 ∧ R2，一次前进即强合格。
+                (Some(baseline), _) => {
+                    if current.advanced_since(baseline) {
+                        sample.detail = "advanced_since_baseline".into();
+                        ProbeVerdict::Strong
+                    } else if current.last_recv_at > baseline.last_recv_at {
+                        sample.detail = "stale_snapshot".into();
+                        ProbeVerdict::Fail
+                    } else {
+                        sample.detail = "no_new_tick".into();
+                        ProbeVerdict::Fail
+                    }
+                }
+                // 无基线：第 1 条只记基线；第 2 条前进才算强合格；
+                // 窗口内只有 1 条时按绝对时间窗给弱合格（哨兵不允许）。
+                (None, None) => {
+                    sample.first = Some(current.clone());
+                    sample.detail = "baseline_recorded".into();
+                    if current.last_exchange_ts > 0.0
+                        && now - current.last_exchange_ts <= self.stale_limit_secs
+                        && !sample.sentinel
+                    {
+                        // 先给弱合格：若窗口内等不到第 2 条，这就是最终结论。
+                        sample.detail = "weak_single_tick".into();
+                        ProbeVerdict::Weak
+                    } else {
+                        ProbeVerdict::Fail
+                    }
+                }
+                (None, Some(first)) => {
+                    if current.count > first.count && current.last_exchange_ts > first.last_exchange_ts {
+                        sample.detail = "second_tick_advanced".into();
+                        ProbeVerdict::Strong
+                    } else if current.last_exchange_ts > 0.0
+                        && now - current.last_exchange_ts <= self.stale_limit_secs
+                        && !sample.sentinel
+                    {
+                        sample.detail = "weak_single_tick".into();
+                        ProbeVerdict::Weak
+                    } else {
+                        sample.detail = "stale_snapshot".into();
+                        ProbeVerdict::Fail
+                    }
+                }
+            };
+            // 只升不降：强合格一旦达成不会被后续噪声打回；
+            // 弱合格则必须随窗口过期而降级（§3.5 的绝对时间窗）。
+            sample.verdict = match (sample.verdict, verdict) {
+                (ProbeVerdict::Strong, _) | (_, ProbeVerdict::Strong) => ProbeVerdict::Strong,
+                (_, verdict) => verdict,
+            };
+            // 哨兵的绝对量纲检查（§3.4）：通道活不活不能用相对基线证明。
+            // 时间戳停在几个小时前的"假活"（时间在走、成交量冻结）必须被拦下。
+            if sample.sentinel
+                && sample.verdict == ProbeVerdict::Strong
+                && !sentinel_is_fresh(current.last_exchange_ts, now, self.stale_limit_secs)
+            {
+                sample.verdict = ProbeVerdict::Fail;
+                sample.detail = "sentinel_stale_timestamp".into();
+            }
+            sample.latest = Some(current);
+        }
+    }
+
+    /// 哨兵必须强合格；关键合约与普通合约允许弱合格。
+    pub fn passed(&self) -> bool {
+        !self.samples.is_empty()
+            && self.samples.iter().all(|sample| match sample.verdict {
+                ProbeVerdict::Strong => true,
+                ProbeVerdict::Weak => !sample.sentinel,
+                ProbeVerdict::Fail => false,
+            })
+    }
+
+    pub fn coverage(&self) -> f64 {
+        if self.samples.is_empty() {
+            return 0.0;
+        }
+        let passed = self.samples.iter().filter(|sample| sample.verdict.passed()).count();
+        passed as f64 / self.samples.len() as f64
+    }
+
+    /// 弱合格通过的合约：可以切过去，但这些合约必须继续保持入场阻断（§3.5）。
+    pub fn weak_contracts(&self) -> BTreeSet<String> {
+        self.samples
+            .iter()
+            .filter(|sample| sample.verdict == ProbeVerdict::Weak)
+            .map(|sample| sample.contract.clone())
+            .collect()
+    }
+
+    pub fn rows(&self) -> Vec<ProbeSample> {
+        self.samples
+            .iter()
+            .map(|sample| ProbeSample {
+                contract: sample.contract.clone(),
+                key: sample.key,
+                sentinel: sample.sentinel,
+                verdict: sample.verdict,
+                detail: sample.detail.clone(),
+            })
+            .collect()
+    }
+
+    pub fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "coverage": self.coverage(),
+            "passed": self.passed(),
+            "samples": self.rows().iter().map(ProbeSample::to_json).collect::<Vec<_>>(),
+        })
+    }
+}
+
+// ───────────────────────── 4. TickGate ─────────────────────────
+
+/// 一笔行情的去重指纹。
+///
+/// `volume=None` 表示该源不提供成交量（天勤事件流），此时指纹退化为
+/// `(交易所时间, 价格)`，仍然能挡住"完全重复"的那一拍。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TickFingerprint {
+    pub exchange_ts: f64,
+    pub volume: Option<f64>,
+    pub price: f64,
+}
+
+impl TickFingerprint {
+    pub fn new(exchange_ts: f64, volume: Option<f64>, price: f64) -> Self {
+        Self {
+            exchange_ts,
+            volume,
+            price,
+        }
+    }
+
+    fn same_tick(&self, other: &Self) -> bool {
+        const EPS: f64 = 1e-9;
+        (self.exchange_ts - other.exchange_ts).abs() < EPS
+            && (self.price - other.price).abs() < EPS
+            && match (self.volume, other.volume) {
+                (Some(left), Some(right)) => (left - right).abs() < 1e-9,
+                // 一方没有成交量时只比时间与价格：宁可多挡一次重复。
+                _ => true,
+            }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GateVerdict {
+    Accept,
+    /// 与最后一条已接受的行情完全相同（跨源仍然拦截）。
+    Duplicate,
+    /// `exchange_ts` 回退：乱序 tick。
+    OutOfOrder,
+}
+
+/// 去重状态拆成两份（§6.3）：
+///
+/// - `order`：排序水位，按 `(源, 合约)`；换源时**清空**，否则天勤首帧会被
+///   CTP 的水位整批丢掉，表现成"切过去没数据"。
+/// - `last_accepted`：最后已接受指纹，按合约；换源时**保留一条**，否则
+///   新源首条与旧源末条完全相同会被当成新 bar 放行。
+#[derive(Debug, Default)]
+pub struct TickGate {
+    order: HashMap<(SourceId, String), TickFingerprint>,
+    last_accepted: HashMap<String, TickFingerprint>,
+}
+
+impl TickGate {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn accept(
+        &mut self,
+        source: SourceId,
+        contract: &str,
+        fingerprint: TickFingerprint,
+    ) -> GateVerdict {
+        let contract = normalize_gate_contract(contract);
+        if let Some(last) = self.last_accepted.get(&contract) {
+            if last.same_tick(&fingerprint) {
+                return GateVerdict::Duplicate;
+            }
+        }
+        if let Some(mark) = self.order.get(&(source, contract.clone())) {
+            if fingerprint.exchange_ts < mark.exchange_ts {
+                return GateVerdict::OutOfOrder;
+            }
+        }
+        self.order
+            .insert((source, contract.clone()), fingerprint);
+        self.last_accepted.insert(contract, fingerprint);
+        GateVerdict::Accept
+    }
+
+    /// 换源提交：清排序水位，保留一条最后指纹。
+    pub fn on_source_commit(&mut self) {
+        self.order.clear();
+    }
+}
+
+/// 跨源统一的合约键：天勤事件可能带 `SHFE.rb2701` 这样的前缀，
+/// 而 CTP 只给 `rb2701`。不归一化的话，"跨源保留最后指纹"就形同虚设。
+fn normalize_gate_contract(contract: &str) -> String {
+    contract
+        .trim()
+        .rsplit('.')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_uppercase()
+}
+
+// ─────────────────────── 5. 订阅租约 ───────────────────────
+
+/// 探针/预订阅租约。
+///
+/// 探针结束（成功或失败）只退订 `租约集合 - 目标集合` 的差集，
+/// 绝不退订正在供数的合约；失败的候选到期强制清理，避免坏源堆积订阅。
+#[derive(Clone, Debug)]
+pub struct SubscriptionLease {
+    pub source: SourceId,
+    pub contracts: BTreeSet<String>,
+    pub expires_at: Instant,
+}
+
+impl SubscriptionLease {
+    pub fn new(
+        source: SourceId,
+        contracts: impl IntoIterator<Item = String>,
+        ttl: Duration,
+        now: Instant,
+    ) -> Self {
+        Self {
+            source,
+            contracts: contracts.into_iter().collect(),
+            expires_at: now + ttl,
+        }
+    }
+
+    pub fn expired(&self, now: Instant) -> bool {
+        now >= self.expires_at
+    }
+
+    /// 应当退订的合约：租约里有、但目标集合里没有（大小写不敏感）。
+    pub fn release_diff(&self, desired: &BTreeSet<String>) -> Vec<String> {
+        let desired: BTreeSet<String> = desired
+            .iter()
+            .map(|contract| contract.trim().to_ascii_uppercase())
+            .collect();
+        self.contracts
+            .iter()
+            .filter(|contract| !desired.contains(&contract.to_ascii_uppercase()))
+            .cloned()
+            .collect()
+    }
+}
+
+// ─────────────────────── 6. 候选与状态机 ───────────────────────
+
+/// 一个候选源的观测与资格。
+#[derive(Clone, Debug, PartialEq)]
+pub struct Candidate {
+    pub source: SourceId,
+    pub capability: Capability,
+    pub connected: bool,
+    pub logged_in: bool,
+    pub eligible: bool,
+    /// 不合格原因；合格时为空串。
+    pub reason: String,
+    pub probe_coverage: Option<f64>,
+    pub probe: Option<serde_json::Value>,
+}
+
+impl Candidate {
+    /// 由桥接 health 生成候选；`capability=legacy` 只展示、不可被自动选中。
+    pub fn from_health(
+        source: SourceId,
+        health: Option<&CtpMarketHealth>,
+        blacklisted: bool,
+    ) -> Self {
+        let Some(health) = health else {
+            return Self {
+                source,
+                capability: Capability::Legacy,
+                connected: false,
+                logged_in: false,
+                eligible: false,
+                reason: "unreachable".into(),
+                probe_coverage: None,
+                probe: None,
+            };
+        };
+        let (eligible, reason) = if health.capability == Capability::Legacy {
+            (false, "capability_legacy")
+        } else if !health.connected {
+            (false, "disconnected")
+        } else if !health.logged_in {
+            (false, "not_logged_in")
+        } else if blacklisted {
+            (false, "blacklisted")
+        } else {
+            (true, "")
+        };
+        Self {
+            source,
+            capability: health.capability,
+            connected: health.connected,
+            logged_in: health.logged_in,
+            eligible,
+            reason: reason.to_string(),
+            probe_coverage: None,
+            probe: None,
+        }
+    }
+
+    pub fn to_json(&self) -> serde_json::Value {
+        let mut value = serde_json::json!({
+            "source": self.source.to_json(),
+            "capability": self.capability.as_str(),
+            "connected": self.connected,
+            "logged_in": self.logged_in,
+            "eligible": self.eligible,
+            "reason": self.reason,
+        });
+        if let Some(coverage) = self.probe_coverage {
+            value["probe_coverage"] = serde_json::json!(coverage);
+        }
+        if let Some(probe) = &self.probe {
+            value["probe"] = probe.clone();
+        }
+        value
+    }
+}
+
+/// 路由状态机（§6.1）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RouteState {
+    /// 没有订阅，不需要行情。
+    Idle,
+    /// 当前源健康。
+    Active,
+    /// 当前源不达标（连续失败达阈值）。
+    Degraded,
+    /// 已选定目标，正在等首条有效 tick。
+    Switching,
+    /// 全部 CTP 候选不合格，退到天勤。
+    FallbackTianqin,
+    /// 无路可走，只告警。
+    AlertOnly,
+}
+
+impl RouteState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::Active => "active",
+            Self::Degraded => "degraded",
+            Self::Switching => "switching",
+            Self::FallbackTianqin => "fallback_tianqin",
+            Self::AlertOnly => "alert_only",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct RouteHistoryEntry {
+    pub at: i64,
+    pub from: Option<SourceId>,
+    pub to: Option<SourceId>,
+    pub reason: String,
+    pub emergency: bool,
+}
+
+impl RouteHistoryEntry {
+    pub fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "at": self.at,
+            "from": self.from.map(SourceId::label),
+            "to": self.to.map(SourceId::label),
+            "reason": self.reason,
+            "emergency": self.emergency,
+        })
+    }
+}
+
+/// 冷却/封禁拒绝原因。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SwitchBlocked {
+    Blacklisted,
+    Cooldown,
+    EmergencyCooldown,
+}
+
+impl SwitchBlocked {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Blacklisted => "blacklisted",
+            Self::Cooldown => "cooldown",
+            Self::EmergencyCooldown => "emergency_cooldown",
+        }
+    }
+}
+
+/// 一次采样后的路由决策。
+#[derive(Clone, Debug, PartialEq)]
+pub struct RouteDecision {
+    pub state: RouteState,
+    /// `observe`/`disabled` 下"若 auto 会切到谁"；不改变实际源。
+    pub shadow_target: Option<SourceId>,
+    /// `auto` 下真正要切过去的目标。
+    pub switch_to: Option<SourceId>,
+    pub reason: String,
+    pub emergency: bool,
+    pub blocked: BTreeSet<String>,
+}
+
+impl RouteDecision {
+    pub fn idle() -> Self {
+        Self {
+            state: RouteState::Idle,
+            shadow_target: None,
+            switch_to: None,
+            reason: String::new(),
+            emergency: false,
+            blocked: BTreeSet::new(),
+        }
+    }
+}
+
+/// 路由状态机。
+pub struct RouteEvaluator {
+    cfg: QuoteRouteConfig,
+    mode: QuoteRouteMode,
+    state: RouteState,
+    epoch: u64,
+    active: Option<SourceId>,
+    failures: u32,
+    last_switch_at: Option<Instant>,
+    last_from: Option<SourceId>,
+    blacklist: HashMap<SourceId, Instant>,
+    history: VecDeque<RouteHistoryEntry>,
+    max_history: usize,
+}
+
+impl RouteEvaluator {
+    /// 模式由配置决定；`auto` 缺少显式候选顺序时降级为 `observe`（§9.2）。
+    pub fn new(cfg: QuoteRouteConfig) -> Self {
+        let mode = cfg.effective_mode().0;
+        Self {
+            cfg,
+            mode,
+            state: RouteState::Idle,
+            epoch: 0,
+            active: None,
+            failures: 0,
+            last_switch_at: None,
+            last_from: None,
+            blacklist: HashMap::new(),
+            history: VecDeque::new(),
+            max_history: 32,
+        }
+    }
+
+    /// 配置热更新：阈值/冷却即时生效，模式重新按 §9.2 归一化。
+    pub fn set_config(&mut self, cfg: QuoteRouteConfig) {
+        self.mode = cfg.effective_mode().0;
+        self.cfg = cfg;
+    }
+
+    /// 从磁盘快照恢复 epoch 与 route history（重启后观测连续）。
+    pub fn restore(&mut self, epoch: u64, history: Vec<RouteHistoryEntry>) {
+        self.epoch = self.epoch.max(epoch);
+        self.history = history
+            .into_iter()
+            .rev()
+            .take(self.max_history)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+    }
+
+    #[cfg(test)]
+    pub fn mode(&self) -> QuoteRouteMode {
+        self.mode
+    }
+
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    pub fn active(&self) -> Option<SourceId> {
+        self.active
+    }
+
+    #[cfg(test)]
+    pub fn failures(&self) -> u32 {
+        self.failures
+    }
+
+    pub fn history(&self) -> &VecDeque<RouteHistoryEntry> {
+        &self.history
+    }
+
+    /// 首次绑定（启动时恢复上次生效的源）：不写 history、不推进 epoch。
+    pub fn bind(&mut self, source: Option<SourceId>) {
+        self.active = source;
+        self.failures = 0;
+        self.state = if source.is_some() {
+            RouteState::Active
+        } else {
+            RouteState::Idle
+        };
+        if self.epoch == 0 && source.is_some() {
+            self.epoch = 1;
+        }
+    }
+
+    pub fn blacklist(&mut self, source: SourceId, now: Instant) {
+        self.blacklist.insert(source, now);
+    }
+
+    pub fn is_blacklisted(&self, source: SourceId, now: Instant) -> bool {
+        self.blacklist.get(&source).is_some_and(|at| {
+            now.duration_since(*at) < Duration::from_secs(self.cfg.blacklist_secs)
+        })
+    }
+
+    /// 冷却语义（§6.4）：常规迁移受冷却约束，断流/持续失效绕过并标记 emergency；
+    /// 同源反复切回始终受 `emergency_cooldown_secs` 约束，防抖动。
+    pub fn can_switch(
+        &self,
+        target: SourceId,
+        now: Instant,
+        emergency: bool,
+    ) -> Result<(), SwitchBlocked> {
+        if self.is_blacklisted(target, now) {
+            return Err(SwitchBlocked::Blacklisted);
+        }
+        if self.last_from == Some(target) {
+            if let Some(at) = self.last_switch_at {
+                if now.duration_since(at) < Duration::from_secs(self.cfg.emergency_cooldown_secs) {
+                    return Err(SwitchBlocked::EmergencyCooldown);
+                }
+            }
+        }
+        if emergency {
+            return Ok(());
+        }
+        if let Some(at) = self.last_switch_at {
+            if now.duration_since(at) < Duration::from_secs(self.cfg.cooldown_secs) {
+                return Err(SwitchBlocked::Cooldown);
+            }
+        }
+        Ok(())
+    }
+
+    /// 切换提交成功。
+    pub fn commit(&mut self, target: SourceId, reason: &str, emergency: bool, at: i64) {
+        let from = self.active;
+        self.history.push_back(RouteHistoryEntry {
+            at,
+            from,
+            to: Some(target),
+            reason: reason.to_string(),
+            emergency,
+        });
+        while self.history.len() > self.max_history {
+            self.history.pop_front();
+        }
+        self.active = Some(target);
+        self.epoch = self.epoch.saturating_add(1);
+        self.last_switch_at = Some(Instant::now());
+        self.last_from = from;
+        self.failures = 0;
+        self.state = RouteState::Active;
+    }
+
+    /// 放弃候选：封禁一段时间，状态回到 Degraded。
+    pub fn abandon(&mut self, target: SourceId, now: Instant) {
+        self.blacklist(target, now);
+        self.state = RouteState::Degraded;
+    }
+
+    fn eligible_ctp_candidate<'a>(
+        &self,
+        candidates: &'a [Candidate],
+        now: Instant,
+    ) -> Option<&'a Candidate> {
+        candidates.iter().find(|candidate| {
+            candidate.source != SourceId::Tianqin
+                && candidate.eligible
+                && !self.is_blacklisted(candidate.source, now)
+        })
+    }
+
+    fn eligible_tianqin<'a>(&self, candidates: &'a [Candidate]) -> Option<&'a Candidate> {
+        candidates
+            .iter()
+            .find(|candidate| candidate.source == SourceId::Tianqin && candidate.eligible)
+    }
+
+    /// 一次采样后的状态推进与"该切到谁"。
+    ///
+    /// `current_down`：当前源本身断流（连接失败 / 未登录 / 事件流断开），
+    /// 这种情形必须绕过冷却（§6.4）。
+    pub fn observe(
+        &mut self,
+        coverage: &Coverage,
+        candidates: &[Candidate],
+        current_down: bool,
+        now: Instant,
+    ) -> RouteDecision {
+        let mut decision = RouteDecision {
+            state: self.state,
+            shadow_target: None,
+            switch_to: None,
+            reason: String::new(),
+            emergency: false,
+            blocked: BTreeSet::new(),
+        };
+        if self.active.is_none() {
+            // 还没有生效源：交给选源路径，状态机不介入。
+            decision.state = RouteState::Idle;
+            return decision;
+        }
+
+        let healthy = coverage.ok(&self.cfg);
+        // 基线尚未建立（启动/换源首轮）不累计失败，避免自己把自己判死。
+        if coverage.known && !coverage.warming && !healthy {
+            self.failures = self.failures.saturating_add(1);
+        } else if healthy {
+            self.failures = 0;
+        }
+        let threshold = self.cfg.fail_threshold();
+        let degraded = self.failures >= threshold;
+
+        if !degraded {
+            // 恢复健康即回到 Active：未提交的 Switching/Degraded 一律作废，
+            // 真正的切换提交由 runtime 在拿到首条有效 tick 后调用 `commit`。
+            self.state = RouteState::Active;
+            decision.state = self.state;
+            return decision;
+        }
+
+        self.state = RouteState::Degraded;
+        decision.state = self.state;
+        decision.blocked = coverage.blocked.clone();
+        decision.reason = coverage
+            .reasons(&self.cfg)
+            .first()
+            .cloned()
+            .unwrap_or_else(|| "coverage_below_threshold".into());
+        let emergency = current_down || self.failures >= threshold;
+
+        let Some(candidate) = self.eligible_ctp_candidate(candidates, now) else {
+            // 全部 CTP 候选不合格：天勤兜底只在天勤可用且允许时。
+            let fallback = self.eligible_tianqin(candidates);
+            if fallback.is_some() && self.cfg.allow_tianqin {
+                self.state = RouteState::FallbackTianqin;
+                decision.state = self.state;
+                decision.shadow_target = Some(SourceId::Tianqin);
+                if self.mode == QuoteRouteMode::Auto
+                    && self.can_switch(SourceId::Tianqin, now, true).is_ok()
+                {
+                    decision.switch_to = Some(SourceId::Tianqin);
+                    decision.emergency = true;
+                }
+            } else {
+                self.state = RouteState::AlertOnly;
+                decision.state = self.state;
+                decision.reason = "no_eligible_candidate".into();
+            }
+            return decision;
+        };
+
+        let target = candidate.source;
+        decision.shadow_target = Some(target);
+        match self.can_switch(target, now, emergency) {
+            Ok(()) => {
+                decision.emergency = emergency;
+                if self.mode == QuoteRouteMode::Auto {
+                    self.state = RouteState::Switching;
+                    decision.state = self.state;
+                    decision.switch_to = Some(target);
+                }
+            }
+            Err(blocked) => {
+                decision.shadow_target = None;
+                decision.reason = format!("{}:{}", decision.reason, blocked.as_str());
+            }
+        }
+        decision
+    }
+
+    /// `Section 8.3` 的 route 观测对象；保留旧的 `source`/`port` 字段兼容前端。
+    pub fn view(
+        &self,
+        coverage: &Coverage,
+        candidates: &[Candidate],
+        decision: &RouteDecision,
+        stream_id: &str,
+    ) -> serde_json::Value {
+        let (source_kind, port) = match self.active {
+            Some(SourceId::Ctp(port)) => ("ctp", Some(port)),
+            Some(SourceId::Tianqin) => ("tianqin", None),
+            None => ("", None),
+        };
+        serde_json::json!({
+            // 兼容字段：前端按字符串 source + 数字 port 判断"由谁供数"。
+            "source": source_kind,
+            "port": port,
+            "stream_id": stream_id,
+            "source_id": self.active.map(SourceId::to_json),
+            "epoch": self.epoch,
+            "mode": self.mode.as_str(),
+            "forced_source": self.cfg.forced_source,
+            "forced_ctp_port": self.cfg.forced_ctp_port,
+            "preferred_ports": self.cfg.preferred_ports,
+            "state": decision.state.as_str(),
+            "reason": decision.reason,
+            "emergency": decision.emergency,
+            "shadow_target": decision.shadow_target.map(SourceId::to_json),
+            "switch_target": decision.switch_to.map(SourceId::to_json),
+            "failures": self.failures,
+            "fail_threshold": self.cfg.fail_threshold(),
+            "coverage": coverage.to_json(),
+            "blocked_contracts": coverage.blocked.iter().cloned().collect::<Vec<_>>(),
+            "candidates": candidates.iter().map(Candidate::to_json).collect::<Vec<_>>(),
+            "history": self.history.iter().map(RouteHistoryEntry::to_json).collect::<Vec<_>>(),
+            "since": chrono::Utc::now().timestamp(),
+        })
+    }
+}
+
+impl Default for RouteState {
+    fn default() -> Self {
+        RouteState::Idle
+    }
+}
+
+/// 合约代码 → 交易所。与 `python-bridge/ctp_trader.py` 的前缀表一致。
+pub fn exchange_of_contract(contract: &str) -> &'static str {
+    let prefix = n_core::session::SessionCalendar::contract_prefix(contract);
+    match prefix.as_str() {
+        "CU" | "AL" | "ZN" | "PB" | "NI" | "SN" | "AU" | "AG" | "RB" | "WR" | "HC" | "SS"
+        | "BU" | "RU" | "SP" | "FU" => "SHFE",
+        "SC" | "NR" | "LU" | "BC" | "EC" => "INE",
+        "C" | "CS" | "A" | "B" | "M" | "Y" | "P" | "FB" | "BB" | "JD" | "RR" | "L" | "V"
+        | "PP" | "J" | "JM" | "I" | "EG" | "EB" | "PG" | "LH" => "DCE",
+        "SR" | "CF" | "CY" | "PM" | "WH" | "RI" | "LR" | "JR" | "OI" | "RS" | "RM" | "TA"
+        | "MA" | "FG" | "SF" | "SM" | "UR" | "SA" | "CZ" | "PF" | "PK" | "SH" | "PX" | "AP"
+        | "CJ" => "CZCE",
+        "IF" | "IH" | "IC" | "IM" | "TF" | "T" | "TS" | "TL" => "CFFEX",
+        "SI" | "LC" => "GFEX",
+        _ => "SHFE",
+    }
+}
+
+// ─────────────────── 7. 运行时：配置快照 + 单向推送 ───────────────────
+
+/// 运行时与观测两侧共享的路由状态。
+///
+/// 数据流严格单向：
+/// - runtime（供数侧）只写"我现在连的是谁 / 现在断没断"；
+/// - watch（判定侧）只写"状态机结论 / 阻断集合 / 切换指令"。
+///
+/// 两侧都不持有对方的锁，避免在行情热路径上出现锁等待。
+pub struct RouteRuntime {
+    inner: std::sync::Mutex<RuntimeInner>,
+    snapshot_path: Option<std::path::PathBuf>,
+}
+
+impl Default for RouteRuntime {
+    fn default() -> Self {
+        Self::new(None)
+    }
+}
+
+struct RuntimeInner {
+    cfg: QuoteRouteConfig,
+    evaluator: RouteEvaluator,
+    telemetry: SourceTelemetry,
+    coverage: Coverage,
+    candidates: Vec<Candidate>,
+    decision: RouteDecision,
+    /// runtime 报告的生效源。
+    active: Option<SourceId>,
+    stream_id: String,
+    /// 当前源断流（连接/登录/事件流中断）。
+    down: bool,
+    /// watch 已经预检通过、等 runtime 提交的目标。
+    pending: Option<SourceId>,
+    pending_reason: String,
+    pending_emergency: bool,
+    /// 预检留下的订阅租约：提交后只退订差集。
+    leases: Vec<SubscriptionLease>,
+    blocks: BTreeSet<String>,
+    /// 逐合约解除阻断的连续有效 tick 计数（§7.2）。
+    warm: HashMap<String, u32>,
+    /// 曾被阻断过的合约：只有它们需要走 warmup 解冻流程。
+    was_blocked: BTreeSet<String>,
+    probe: Option<serde_json::Value>,
+    committed_at: Option<Instant>,
+}
+
+impl RuntimeInner {
+    fn fresh(cfg: QuoteRouteConfig, active: Option<SourceId>) -> Self {
+        let mut evaluator = RouteEvaluator::new(cfg.clone());
+        evaluator.bind(active);
+        Self {
+            cfg,
+            evaluator,
+            telemetry: SourceTelemetry::default(),
+            coverage: Coverage::unknown(),
+            candidates: Vec::new(),
+            decision: RouteDecision::idle(),
+            active,
+            stream_id: String::new(),
+            down: false,
+            pending: None,
+            pending_reason: String::new(),
+            pending_emergency: false,
+            leases: Vec::new(),
+            blocks: BTreeSet::new(),
+            warm: HashMap::new(),
+            was_blocked: BTreeSet::new(),
+            probe: None,
+            committed_at: None,
+        }
+    }
+}
+
+impl RouteRuntime {
+    pub fn new(data_dir: Option<&std::path::Path>) -> Self {
+        let snapshot_path = data_dir.map(|dir| dir.join("quote_route.json"));
+        let mut inner = RuntimeInner::fresh(QuoteRouteConfig::default(), None);
+        if let Some(path) = snapshot_path.as_deref() {
+            if let Some((active, epoch, history)) = load_route_snapshot(path) {
+                inner.active = active;
+                inner.evaluator.bind(active);
+                inner.evaluator.restore(epoch, history);
+            }
+        }
+        Self {
+            inner: std::sync::Mutex::new(inner),
+            snapshot_path,
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, RuntimeInner> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    // ── runtime 侧 ──
+
+    /// 强制源（`forced_source`）；`None` 表示沿用实例配置。
+    pub fn forced_quote_source(&self) -> Option<n_core::trader::QuoteSource> {
+        let inner = self.lock();
+        match inner.cfg.forced_kind() {
+            Some("ctp") => Some(n_core::trader::QuoteSource::Ctp),
+            Some("tianqin") => Some(n_core::trader::QuoteSource::Tianqin),
+            _ => None,
+        }
+    }
+
+    /// 当前生效的 CTP 端口；用于"空 preferred_ports 时沿用当前源"。
+    pub fn current_port(&self) -> Option<u16> {
+        self.lock().active.and_then(SourceId::ctp_port)
+    }
+
+    /// 待提交的切换目标（含强制源以外的 auto 指令）。
+    pub fn pending_target(&self) -> Option<SourceId> {
+        self.lock().pending
+    }
+
+    /// 运维手动切换：把目标排进待提交队列。
+    ///
+    /// 手动动作绕过冷却与封禁（人的决定优先），但仍然要过 runtime 的
+    /// `commit_timeout_ms` 提交检查——连不上或没有新行情照样会放弃。
+    /// 返回 `false` 表示目标已经是当前生效源。
+    pub fn request_manual_switch(&self, target: SourceId, reason: &str) -> bool {
+        let mut inner = self.lock();
+        if inner.active == Some(target) {
+            return false;
+        }
+        inner.pending = Some(target);
+        inner.pending_reason = reason.to_string();
+        inner.pending_emergency = false;
+        true
+    }
+
+    /// 流连上后回报：返回 `true` 表示源发生了变化（调用方应重置 TickGate 水位）。
+    pub fn note_active(&self, source: SourceId, stream_id: &str) -> bool {
+        let mut inner = self.lock();
+        inner.stream_id = stream_id.to_string();
+        inner.down = false;
+        if inner.active == Some(source) {
+            inner.pending = None;
+            return false;
+        }
+        let reason = if inner.pending == Some(source) {
+            std::mem::take(&mut inner.pending_reason)
+        } else {
+            "source_reconnect".to_string()
+        };
+        let emergency = inner.pending_emergency && inner.pending == Some(source);
+        inner.pending = None;
+        inner.pending_emergency = false;
+        inner.active = Some(source);
+        inner.telemetry.reset();
+        inner.evaluator.commit(source, &reason, emergency, chrono::Utc::now().timestamp());
+        inner.committed_at = Some(Instant::now());
+        inner.coverage = Coverage::unknown();
+        save_snapshot(
+            self.snapshot_path.as_deref(),
+            inner.evaluator.active(),
+            inner.evaluator.epoch(),
+            inner.evaluator.history(),
+        );
+        true
+    }
+
+    /// 事件流/连接状态变化。
+    pub fn note_current_down(&self, down: bool) {
+        self.lock().down = down;
+    }
+
+    pub fn active(&self) -> Option<SourceId> {
+        self.lock().active
+    }
+
+    /// 候选是否处在封禁期（`blacklist_secs`）。
+    pub fn is_blacklisted(&self, source: SourceId) -> bool {
+        let inner = self.lock();
+        inner.evaluator.is_blacklisted(source, Instant::now())
+    }
+
+    /// 切换目标在 `commit_timeout_ms` 内没有新行情：放弃候选、清掉待提交状态，
+    /// 并让它的预检租约立即到期（下一次外层循环按差集退订）。
+    pub fn abandon_target(&self, target: SourceId) {
+        let mut inner = self.lock();
+        if inner.pending == Some(target) {
+            inner.pending = None;
+            inner.pending_reason.clear();
+            inner.pending_emergency = false;
+        }
+        let now = Instant::now();
+        for lease in inner.leases.iter_mut() {
+            if lease.source == target {
+                lease.expires_at = now;
+            }
+        }
+        inner.evaluator.abandon(target, now);
+    }
+
+    /// 用最新一份桥接 health 推进逐合约基线，返回本轮判定。
+    pub fn observe_telemetry(
+        &self,
+        health: &CtpMarketHealth,
+    ) -> BTreeMap<String, TickVerdict> {
+        self.lock().telemetry.observe(health)
+    }
+
+    /// 当前应阻断新增开仓的合约集合（由 watch 计算）。
+    pub fn blocks(&self) -> BTreeSet<String> {
+        self.lock().blocks.clone()
+    }
+
+    // ── watch 侧 ──
+
+    /// 一次采样：推进状态机、重算阻断集合与观测对象。
+    pub fn apply_sample(
+        &self,
+        cfg: QuoteRouteConfig,
+        coverage: Coverage,
+        candidates: Vec<Candidate>,
+        now: Instant,
+    ) -> RouteDecision {
+        let mut inner = self.lock();
+        inner.cfg = cfg.clone();
+        inner.evaluator.set_config(cfg.clone());
+        let active = inner.active;
+        if inner.evaluator.active() != active {
+            inner.evaluator.bind(active);
+        }
+        inner.coverage = coverage.clone();
+        inner.candidates = candidates.clone();
+        let down = inner.down;
+        let decision = inner
+            .evaluator
+            .observe(&coverage, &candidates, down, now);
+        inner.decision = decision.clone();
+        let blocks = compute_blocks(&mut *inner, &cfg, &decision);
+        inner.blocks = blocks;
+        decision
+    }
+
+    /// 预检结束：通过则排队切换指令，失败则封禁该候选。
+    pub fn note_probe_result(
+        &self,
+        target: SourceId,
+        passed: bool,
+        reason: &str,
+        emergency: bool,
+        probe: serde_json::Value,
+        lease: Option<SubscriptionLease>,
+        weak: BTreeSet<String>,
+        now: Instant,
+    ) {
+        let mut inner = self.lock();
+        inner.probe = Some(probe);
+        if passed {
+            inner.pending = Some(target);
+            inner.pending_reason = reason.to_string();
+            inner.pending_emergency = emergency;
+            if let Some(lease) = lease {
+                inner.leases.push(lease);
+            }
+            if !weak.is_empty() {
+                for contract in weak {
+                    inner.blocks.insert(contract);
+                }
+            }
+        } else {
+            inner.evaluator.abandon(target, now);
+        }
+    }
+
+    /// 提交后清理预检租约：只退订差集，绝不退订正在供数的合约。
+    pub fn take_expired_leases(&self, desired: &BTreeSet<String>, now: Instant) -> Vec<(SourceId, Vec<String>)> {
+        let mut inner = self.lock();
+        let active = inner.active;
+        let mut releases = Vec::new();
+        inner.leases.retain(|lease| {
+            let committed = active == Some(lease.source);
+            if committed || lease.expired(now) {
+                let diff = lease.release_diff(desired);
+                if !diff.is_empty() {
+                    releases.push((lease.source, diff));
+                }
+                false
+            } else {
+                true
+            }
+        });
+        releases
+    }
+
+    /// 当前观测对象（route）。
+    pub fn view(&self) -> serde_json::Value {
+        let inner = self.lock();
+        let mut view = inner.evaluator.view(
+            &inner.coverage,
+            &inner.candidates,
+            &inner.decision,
+            &inner.stream_id,
+        );
+        view["blocked_contracts"] = serde_json::json!(
+            inner.blocks.iter().cloned().collect::<Vec<_>>()
+        );
+        view["pending_target"] = serde_json::json!(inner.pending.map(SourceId::label));
+        view["down"] = serde_json::json!(inner.down);
+        if let Some(probe) = &inner.probe {
+            view["probe"] = probe.clone();
+        }
+        view["committed_at"] = serde_json::json!(inner
+            .committed_at
+            .map(|at| at.elapsed().as_secs()));
+        view
+    }
+}
+
+fn compute_blocks(inner: &mut RuntimeInner, cfg: &QuoteRouteConfig, decision: &RouteDecision) -> BTreeSet<String> {
+    if cfg.effective_mode().0 != QuoteRouteMode::Auto {
+        // observe / disabled 只观测，绝不改变入场行为（§9.3 升级不变性）。
+        inner.warm.clear();
+        inner.was_blocked.clear();
+        return BTreeSet::new();
+    }
+    let mut blocks = BTreeSet::new();
+    if decision.state == RouteState::Active {
+        // 恢复栅栏：逐合约连续 warmup_ticks 条有效 tick + 该所 L2 达标才解冻（§7.2）。
+        // 从未被阻断过的合约不进入这个流程，避免启动后无谓地冻结几秒。
+        let warmup = cfg.warmup_ticks.max(1);
+        for (contract, verdict) in inner.coverage.per_contract.iter() {
+            if !inner.was_blocked.contains(contract) {
+                continue;
+            }
+            let counter = inner.warm.entry(contract.clone()).or_insert(0);
+            if *verdict == TickVerdict::Valid {
+                *counter = counter.saturating_add(1);
+            } else {
+                *counter = 0;
+            }
+            if *counter < warmup {
+                blocks.insert(contract.clone());
+            } else {
+                inner.was_blocked.remove(contract);
+                inner.warm.remove(contract);
+            }
+        }
+        inner
+            .warm
+            .retain(|contract, _| inner.coverage.per_contract.contains_key(contract));
+        for (exchange, row) in inner.coverage.by_exchange.iter() {
+            if row.ratio + 1e-9 < cfg.exchange_coverage_min() {
+                for contract in inner.coverage.per_contract.keys() {
+                    if exchange_of_contract(contract) == exchange.as_str() {
+                        blocks.insert(contract.clone());
+                        inner.was_blocked.insert(contract.clone());
+                    }
+                }
+            }
+        }
+    } else {
+        blocks = inner.coverage.blocked.clone();
+        for contract in blocks.iter() {
+            inner.was_blocked.insert(contract.clone());
+        }
+        inner.warm.clear();
+    }
+    blocks
+}
+
+fn save_snapshot(
+    path: Option<&std::path::Path>,
+    active: Option<SourceId>,
+    epoch: u64,
+    history: &VecDeque<RouteHistoryEntry>,
+) {
+    let Some(path) = path else { return };
+    let value = serde_json::json!({
+        "active": active.map(SourceId::label),
+        "epoch": epoch,
+        "history": history.iter().map(RouteHistoryEntry::to_json).collect::<Vec<_>>(),
+    });
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(text) = serde_json::to_string_pretty(&value) {
+        let _ = std::fs::write(path, text);
+    }
+}
+
+fn load_route_snapshot(
+    path: &std::path::Path,
+) -> Option<(Option<SourceId>, u64, Vec<RouteHistoryEntry>)> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let value: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let active = value["active"].as_str().and_then(parse_source_label);
+    let epoch = value["epoch"].as_u64().unwrap_or(0);
+    let history = value["history"]
+        .as_array()
+        .map(|rows| {
+            rows.iter()
+                .filter_map(|row| {
+                    Some(RouteHistoryEntry {
+                        at: row["at"].as_i64().unwrap_or(0),
+                        from: row["from"].as_str().and_then(parse_source_label),
+                        to: row["to"].as_str().and_then(parse_source_label),
+                        reason: row["reason"].as_str().unwrap_or_default().to_string(),
+                        emergency: row["emergency"].as_bool().unwrap_or(false),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    Some((active, epoch, history))
+}
+
+fn parse_source_label(label: &str) -> Option<SourceId> {
+    let label = label.trim();
+    if label.eq_ignore_ascii_case("tianqin") {
+        return Some(SourceId::Tianqin);
+    }
+    label
+        .strip_prefix("ctp:")
+        .and_then(|port| port.parse::<u16>().ok())
+        .map(SourceId::Ctp)
+}
+
+// ─────────────────── 8. watch：采样、判定、预检、推送 ───────────────────
+
+/// 与 `market_watch` 相同的采样节奏：交易时段 2s，休市 15s。
+fn route_sample_interval() -> Duration {
+    if n_core::scheduler::is_trading_time(&Local::now()) {
+        Duration::from_secs(2)
+    } else {
+        Duration::from_secs(15)
+    }
+}
+
+/// 周期性判定路由健康并单向推送结论。
+pub fn spawn_route_watch(ctx: std::sync::Arc<crate::state::ServerContext>) {
+    tokio::spawn(async move {
+        let mut clients: HashMap<u16, n_core::trader::CtpTraderClient> = HashMap::new();
+        loop {
+            tokio::time::sleep(route_sample_interval()).await;
+            if ctx
+                .is_shutting_down
+                .load(std::sync::atomic::Ordering::Relaxed)
+            {
+                break;
+            }
+            if let Err(error) = route_tick(&ctx, &mut clients).await {
+                tracing::warn!("行情路由采样失败: {error:#}");
+            }
+        }
+    });
+}
+
+async fn collect_ports(ctx: &crate::state::ServerContext) -> Vec<PortCandidate> {
+    use n_core::trader::instances::AccountKind;
+    let mut ports = Vec::new();
+    if let Some(manager) = ctx.instances.get() {
+        for runtime in manager.all().await {
+            if matches!(
+                runtime.broker,
+                n_core::trader::broker::BrokerClient::Disabled(_)
+            ) {
+                continue;
+            }
+            if let AccountKind::Ctp { port, broker_id, .. } = &runtime.account.kind {
+                if *port == 0 {
+                    continue;
+                }
+                let snapshot_broker = runtime
+                    .snapshot
+                    .read()
+                    .await
+                    .get("health")
+                    .and_then(|health| health["broker_id"].as_str())
+                    .map(str::to_owned)
+                    .unwrap_or_default();
+                ports.push(PortCandidate {
+                    port: *port,
+                    broker_id: if snapshot_broker.is_empty() {
+                        broker_id.clone()
+                    } else {
+                        snapshot_broker
+                    },
+                    enabled: true,
+                });
+            }
+        }
+    }
+    ports
+}
+
+/// L1 关键合约（持仓 / 活动委托 / 挂单）与全部订阅合约。
+async fn collect_expected(
+    ctx: &crate::state::ServerContext,
+    health: Option<&CtpMarketHealth>,
+) -> Vec<ContractExpectation> {
+    let mut engines = vec![ctx.execution_engine.clone()];
+    if let Some(manager) = ctx.instances.get() {
+        for runtime in manager.all().await {
+            engines.push(runtime.engine.clone());
+        }
+    }
+    let mut keys = BTreeSet::new();
+    let mut subscribed = BTreeSet::new();
+    for engine in engines {
+        for contract in engine.requested_contracts().await {
+            let contract = contract.trim().to_ascii_uppercase();
+            if !contract.is_empty() && n_core::trader::model::is_actual_futures_contract(&contract)
+            {
+                keys.insert(contract);
+            }
+        }
+        for sub in engine.market_subscriptions().await {
+            let contract = sub.symbol.trim().to_ascii_uppercase();
+            if !contract.is_empty() && n_core::trader::model::is_actual_futures_contract(&contract)
+            {
+                subscribed.insert(contract);
+            }
+        }
+    }
+    // 哨兵：每个交易所选一个成交量最大的合约（遥测缺省时按代码序取第一个）。
+    let mut sentinels: BTreeMap<&'static str, (f64, String)> = BTreeMap::new();
+    for contract in keys.iter().chain(subscribed.iter()) {
+        let exchange = exchange_of_contract(contract);
+        let volume = health
+            .and_then(|health| health.instrument(contract))
+            .map(|row| row.last_volume)
+            .unwrap_or(0.0);
+        let entry = sentinels
+            .entry(exchange)
+            .or_insert_with(|| (volume, contract.clone()));
+        if volume > entry.0 {
+            *entry = (volume, contract.clone());
+        }
+    }
+    let sentinel_contracts: BTreeSet<String> =
+        sentinels.into_values().map(|(_, contract)| contract).collect();
+
+    let mut expectations = Vec::new();
+    for contract in keys.iter().chain(subscribed.iter()) {
+        let expectation = ContractExpectation::new(
+            contract.clone(),
+            exchange_of_contract(contract),
+            keys.contains(contract),
+            sentinel_contracts.contains(contract),
+        );
+        if !expectations.contains(&expectation) {
+            expectations.push(expectation);
+        }
+    }
+    expectations
+}
+
+async fn route_tick(
+    ctx: &std::sync::Arc<crate::state::ServerContext>,
+    clients: &mut HashMap<u16, n_core::trader::CtpTraderClient>,
+) -> anyhow::Result<()> {
+    use futures_util::future::join_all;
+
+    let cfg = ctx.services.config().await.quote_route;
+    let ports = collect_ports(ctx).await;
+    let order = ctp_port_order(&cfg, &ports, ctx.quote_route.current_port());
+    clients.retain(|port, _| order.contains(port) && ports.iter().any(|row| row.port == *port));
+
+    let sampled_at = now_secs();
+    let samples = join_all(order.iter().take(8).map(|port| {
+        let client = clients
+            .entry(*port)
+            .or_insert_with(|| n_core::trader::CtpTraderClient::for_port(*port))
+            .clone();
+        let port = *port;
+        async move {
+            let health = tokio::time::timeout(Duration::from_millis(800), client.market_health())
+                .await
+                .ok()
+                .and_then(Result::ok);
+            (port, health)
+        }
+    }))
+    .await;
+
+    let active = ctx.quote_route.active();
+    let mut candidates = Vec::new();
+    let mut health_by_port = BTreeMap::new();
+    for (port, health) in samples {
+        let source = SourceId::Ctp(port);
+        let blacklisted = ctx.quote_route.is_blacklisted(source);
+        candidates.push(Candidate::from_health(source, health.as_ref(), blacklisted));
+        if let Some(health) = health {
+            health_by_port.insert(port, health);
+        }
+    }
+    // 天勤候选：没有逐合约遥测，只按可用性判定。
+    if cfg.allow_tianqin && ctx.services.data_source.tq_is_available() {
+        candidates.push(Candidate {
+            source: SourceId::Tianqin,
+            capability: Capability::Legacy,
+            connected: true,
+            logged_in: true,
+            eligible: true,
+            reason: String::new(),
+            probe_coverage: None,
+            probe: None,
+        });
+    }
+
+    let active_health = active
+        .and_then(SourceId::ctp_port)
+        .and_then(|port| health_by_port.get(&port));
+    let expected = collect_expected(ctx, active_health).await;
+    let local = Local::now();
+    let coverage = match (active, active_health) {
+        (Some(SourceId::Ctp(_)), Some(health)) => {
+            let verdicts = ctx.quote_route.observe_telemetry(health);
+            evaluate_coverage(&cfg, &expected, &verdicts, Some(health), sampled_at, &local)
+        }
+        // 新源刚接上、还没有采样：warming，不判故障。
+        (Some(SourceId::Ctp(_)), None) => Coverage {
+            known: true,
+            l1: 1.0,
+            l3: 1.0,
+            warming: true,
+            ..Coverage::default()
+        },
+        _ => Coverage::unknown(),
+    };
+
+    let decision = ctx
+        .quote_route
+        .apply_sample(cfg.clone(), coverage, candidates.clone(), Instant::now());
+
+    // auto：预检并排队切换指令；observe 只输出影子决策。
+    // 已有待提交目标时不重复预检，避免每 2s 订阅/退订同一个候选。
+    if let (Some(target), None) = (decision.switch_to, ctx.quote_route.pending_target()) {
+        let passed = probe_and_schedule(
+            ctx,
+            &cfg,
+            target,
+            &expected,
+            decision.reason.clone(),
+            decision.emergency,
+            clients,
+        )
+        .await;
+        if !passed {
+            tracing::warn!(target = %target, reason = %decision.reason, "候选源预检不合格，已封禁并继续尝试其它候选");
+        }
+    }
+
+    // 单向推送：观测对象 + 入场阻断集合。
+    ctx.market_watch.set_route(ctx.quote_route.view()).await;
+    let blocks = ctx.quote_route.blocks();
+    let mut engines = vec![ctx.execution_engine.clone()];
+    if let Some(manager) = ctx.instances.get() {
+        for runtime in manager.all().await {
+            engines.push(runtime.engine.clone());
+        }
+    }
+    for engine in engines {
+        if let Err(error) = engine.set_route_entry_blocks(blocks.clone()).await {
+            tracing::warn!("行情路由入场阻断写入失败: {error:#}");
+        }
+    }
+    Ok(())
+}
+
+/// 预检一个候选源并登记结果。返回是否通过。
+#[allow(clippy::too_many_arguments)]
+async fn probe_and_schedule(
+    ctx: &crate::state::ServerContext,
+    cfg: &QuoteRouteConfig,
+    target: SourceId,
+    expected: &[ContractExpectation],
+    reason: String,
+    emergency: bool,
+    clients: &mut HashMap<u16, n_core::trader::CtpTraderClient>,
+) -> bool {
+    let now = Instant::now();
+    // 天勤没有逐合约遥测：只按"能拉到事件流"判定，不套用 CTP 的预检语义。
+    if target == SourceId::Tianqin {
+        ctx.quote_route.note_probe_result(
+            target,
+            true,
+            &reason,
+            true,
+            serde_json::json!({"kind": "tianqin", "coverage": 1.0}),
+            None,
+            BTreeSet::new(),
+            now,
+        );
+        return true;
+    }
+    let Some(port) = target.ctp_port() else {
+        return false;
+    };
+    let client = clients
+        .entry(port)
+        .or_insert_with(|| n_core::trader::CtpTraderClient::for_port(port))
+        .clone();
+
+    // 样本 = 哨兵 ∪ L1 关键合约。关键合约全量纳入（L1 不能抽样），
+    // `probe_contracts_max` 只限制额外的哨兵样本数量（§5.1）。
+    let mut samples: Vec<ContractExpectation> = expected
+        .iter()
+        .filter(|row| row.key)
+        .cloned()
+        .collect();
+    let mut sentinels: Vec<ContractExpectation> = expected
+        .iter()
+        .filter(|row| row.sentinel && !row.key)
+        .cloned()
+        .collect();
+    sentinels.truncate(cfg.probe_contracts_max.max(1));
+    samples.extend(sentinels);
+    if samples.is_empty() {
+        // 没有持仓也没有关键合约：用候选源自己的高流动性合约做哨兵。
+        if let Ok(health) = client.market_health().await {
+            let mut by_exchange: BTreeMap<&'static str, (f64, String)> = BTreeMap::new();
+            for row in &health.instruments {
+                let exchange = exchange_of_contract(&row.id);
+                let entry = by_exchange
+                    .entry(exchange)
+                    .or_insert_with(|| (row.last_volume, row.id.to_ascii_uppercase()));
+                if row.last_volume > entry.0 {
+                    *entry = (row.last_volume, row.id.to_ascii_uppercase());
+                }
+            }
+            for (_, (_, contract)) in by_exchange {
+                samples.push(ContractExpectation::new(
+                    contract.clone(),
+                    exchange_of_contract(&contract),
+                    false,
+                    true,
+                ));
+            }
+        }
+    }
+
+    let desired: BTreeSet<String> = expected
+        .iter()
+        .map(|row| row.contract.to_ascii_uppercase())
+        .collect();
+
+    let baseline = tokio::time::timeout(Duration::from_millis(800), client.market_health())
+        .await
+        .ok()
+        .and_then(Result::ok);
+    // 探测基线必须是"订阅前该源自己的状态"；没有基线就走 §3.5 的弱合格通道。
+    let mut tracker = ProbeTracker::new(&samples, baseline.as_ref(), cfg.first_probe_stale_limit_secs);
+    let already: BTreeSet<String> = baseline
+        .as_ref()
+        .map(|health| {
+            health
+                .subscribed
+                .iter()
+                .map(|contract| contract.to_ascii_uppercase())
+                .collect()
+        })
+        .unwrap_or_default();
+    let to_subscribe: Vec<String> = samples
+        .iter()
+        .map(|row| row.contract.clone())
+        .filter(|contract| !already.contains(&contract.to_ascii_uppercase()))
+        .collect();
+    if !to_subscribe.is_empty() && client.subscribe_market(&to_subscribe).await.is_err() {
+        ctx.quote_route.note_probe_result(
+            target,
+            false,
+            "subscribe_failed",
+            emergency,
+            serde_json::json!({"coverage": 0.0, "passed": false, "reason": "subscribe_failed"}),
+            None,
+            BTreeSet::new(),
+            now,
+        );
+        return false;
+    }
+
+    let deadline = Instant::now() + cfg.probe_window();
+    while Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let Ok(Ok(health)) =
+            tokio::time::timeout(Duration::from_millis(800), client.market_health()).await
+        else {
+            continue;
+        };
+        tracker.observe(&health, now_secs());
+    }
+
+    let passed = tracker.passed();
+    let view = tracker.to_json();
+    let lease = SubscriptionLease::new(
+        target,
+        to_subscribe,
+        Duration::from_secs(cfg.blacklist_secs.max(1)),
+        now,
+    );
+    // 预检失败立即按差集退订，好源不动、坏源不堆订阅。
+    if !passed {
+        let diff = lease.release_diff(&desired);
+        if !diff.is_empty() {
+            let _ = client.unsubscribe_market(&diff).await;
+        }
+        ctx.quote_route.note_probe_result(
+            target,
+            false,
+            &reason,
+            emergency,
+            view,
+            None,
+            BTreeSet::new(),
+            now,
+        );
+        return false;
+    }
+    ctx.quote_route.note_probe_result(
+        target,
+        true,
+        &reason,
+        emergency,
+        view,
+        Some(lease),
+        tracker.weak_contracts(),
+        now,
+    );
+    true
+}
+
+/// 单调时钟之外的墙钟秒。
+pub fn now_secs() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs_f64()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::TimeZone;
+
+    fn local_dt(y: i32, m: u32, d: u32, h: u32, min: u32) -> DateTime<Local> {
+        Local.with_ymd_and_hms(y, m, d, h, min, 0).unwrap()
+    }
+
+    fn instrument(
+        id: &str,
+        count: u64,
+        seq: u64,
+        recv_at: f64,
+        exchange_ts: f64,
+        volume: f64,
+    ) -> InstrumentHealth {
+        InstrumentHealth {
+            id: id.into(),
+            exchange: exchange_of(id).into(),
+            subscribed_at: 1_000.0,
+            last_recv_at: recv_at,
+            last_exchange_ts: exchange_ts,
+            last_volume: volume,
+            last_price: 3000.0,
+            seq,
+            count,
+        }
+    }
+
+    fn exchange_of(contract: &str) -> &'static str {
+        let prefix = n_core::session::SessionCalendar::contract_prefix(contract);
+        match prefix.as_str() {
+            "RB" | "HC" | "BU" | "RU" | "AU" | "AG" | "CU" | "AL" | "ZN" | "NI" | "SN" => "SHFE",
+            "MA" | "TA" | "SR" | "CF" | "FG" | "SA" | "UR" | "SF" | "SM" => "CZCE",
+            "I" | "J" | "JM" | "PP" | "L" | "V" | "EG" | "JD" | "M" | "Y" | "P" | "C" | "CS" => "DCE",
+            _ => "OTHER",
+        }
+    }
+
+    fn health(instruments: Vec<InstrumentHealth>) -> CtpMarketHealth {
+        CtpMarketHealth {
+            connected: true,
+            logged_in: true,
+            stream_id: "s1".into(),
+            latest_seq_id: 100,
+            buffer_size: 1,
+            subscribed_count: instruments.len(),
+            subscribed: instruments.iter().map(|row| row.id.clone()).collect(),
+            last_tick_time: 1_000.0,
+            capability: Capability::Full,
+            instruments,
+        }
+    }
+
+    fn expectation(contract: &str, key: bool, sentinel: bool) -> ContractExpectation {
+        ContractExpectation::new(contract, exchange_of(contract), key, sentinel)
+    }
+
+    fn base_cfg() -> QuoteRouteConfig {
+        QuoteRouteConfig::default()
+    }
+
+    /// `auto` 必须具备显式候选顺序（§9.2），否则会被降级成 observe。
+    fn auto_cfg() -> QuoteRouteConfig {
+        QuoteRouteConfig {
+            mode: QuoteRouteMode::Auto,
+            preferred_ports: vec![8766, 8770],
+            ..base_cfg()
+        }
+    }
+
+    fn port(port: u16, broker: &str) -> PortCandidate {
+        PortCandidate {
+            port,
+            broker_id: broker.into(),
+            enabled: true,
+        }
+    }
+
+    // ── 选源 ──
+
+    #[test]
+    fn preferred_ports_are_strict_and_have_no_implicit_simnow_bias() {
+        let cfg = QuoteRouteConfig {
+            preferred_ports: vec![8766, 8770, 8769],
+            ..base_cfg()
+        };
+        let ports = vec![
+            port(8769, "9999"), // SimNow
+            port(8766, "1234"),
+            port(8770, "5678"),
+            port(8767, "1234"),
+        ];
+        // 只保留配置里写到、且确实可用的端口；8767 没写就不参与。
+        assert_eq!(ctp_port_order(&cfg, &ports, None), vec![8766, 8770, 8769]);
+        // 当前端口不影响显式配置顺序。
+        assert_eq!(
+            ctp_port_order(&cfg, &ports, Some(8767)),
+            vec![8766, 8770, 8769]
+        );
+        // 删除隐式"非 SimNow 优先"：配置让 8769 先，就 8769 先。
+        let simnow_first = QuoteRouteConfig {
+            preferred_ports: vec![8769, 8766],
+            ..base_cfg()
+        };
+        assert_eq!(
+            ctp_port_order(&simnow_first, &ports, None),
+            vec![8769, 8766]
+        );
+    }
+
+    #[test]
+    fn empty_preferred_ports_keep_the_current_source() {
+        let mut cfg = base_cfg();
+        cfg.preferred_ports.clear();
+        let ports = vec![port(8766, "1234"), port(8769, "9999"), port(8770, "5678")];
+        // 有当前源：沿用当前源。
+        assert_eq!(
+            ctp_port_order(&cfg, &ports, Some(8770)),
+            vec![8770, 8766, 8769]
+        );
+        // 没有当前源：端口升序。
+        assert_eq!(ctp_port_order(&cfg, &ports, None), vec![8766, 8769, 8770]);
+        // 只有单个可用端口时不再隐式补 8766。
+        let only_one = vec![port(8769, "9999")];
+        assert_eq!(ctp_port_order(&cfg, &only_one, None), vec![8769]);
+        // 一个候选都没有（实例尚未初始化）才退回默认桥接。
+        assert_eq!(ctp_port_order(&cfg, &[], None), vec![8766]);
+    }
+
+    #[test]
+    fn allow_simnow_filters_candidates_without_implicit_ordering() {
+        let mut cfg = base_cfg();
+        cfg.allow_simnow = false;
+        let ports = vec![port(8766, "9999"), port(8767, "1234")];
+        assert_eq!(ctp_port_order(&cfg, &ports, None), vec![8767]);
+        // 强制端口不受 allow_simnow 影响：强制就是强制。
+        cfg.forced_ctp_port = 8766;
+        assert_eq!(ctp_port_order(&cfg, &ports, None), vec![8766]);
+    }
+
+    #[test]
+    fn forced_source_wins_over_every_mode() {
+        let mut cfg = QuoteRouteConfig {
+            mode: QuoteRouteMode::Auto,
+            preferred_ports: vec![8766],
+            forced_source: "tianqin".into(),
+            ..base_cfg()
+        };
+        let ports = vec![port(8766, "1234"), port(8770, "5678")];
+        assert_eq!(
+            select_source(&cfg, &ports, true, Some(SourceId::Ctp(8766))),
+            SourceSelection::Forced(SourceId::Tianqin)
+        );
+        // 天勤不可用时强制源不可用，绝不偷偷换成 CTP。
+        assert_eq!(
+            select_source(&cfg, &ports, false, Some(SourceId::Ctp(8766))),
+            SourceSelection::Unavailable
+        );
+        cfg.forced_source = "ctp".into();
+        cfg.forced_ctp_port = 8770;
+        assert_eq!(
+            select_source(&cfg, &ports, true, None),
+            SourceSelection::Forced(SourceId::Ctp(8770))
+        );
+    }
+
+    #[test]
+    fn default_config_never_moves_the_source() {
+        // 默认配置 + 当前源 8770：选源结果仍是 8770。
+        let cfg = QuoteRouteConfig::default();
+        let ports = vec![port(8766, "1234"), port(8770, "5678")];
+        assert_eq!(
+            select_source(&cfg, &ports, true, Some(SourceId::Ctp(8770))),
+            SourceSelection::Chosen(SourceId::Ctp(8770))
+        );
+        let evaluator = RouteEvaluator::new(cfg);
+        assert_eq!(evaluator.mode(), QuoteRouteMode::Observe);
+    }
+
+    // ── 逐合约判定 ──
+
+    #[test]
+    fn stale_snapshot_is_not_counted_as_a_new_tick() {
+        let mut telemetry = SourceTelemetry::default();
+        let first = health(vec![instrument("RB2701", 1, 10, 1_000.0, 900.0, 100.0)]);
+        let verdicts = telemetry.observe(&first);
+        assert_eq!(verdicts["RB2701"], TickVerdict::BaselineOnly);
+        // 订阅后立刻推的旧缓存：recv 前进，exchange_ts 不动。
+        let stale = health(vec![instrument("RB2701", 2, 11, 1_002.0, 900.0, 100.0)]);
+        let verdicts = telemetry.observe(&stale);
+        assert_eq!(verdicts["RB2701"], TickVerdict::Stale);
+        // 真正前进的 tick。
+        let fresh = health(vec![instrument("RB2701", 3, 12, 1_004.0, 904.0, 120.0)]);
+        assert_eq!(telemetry.observe(&fresh)["RB2701"], TickVerdict::Valid);
+        // 没有新包。
+        assert_eq!(telemetry.observe(&fresh)["RB2701"], TickVerdict::Silent);
+    }
+
+    #[test]
+    fn subscribed_but_never_ticked_is_not_a_baseline() {
+        let mut telemetry = SourceTelemetry::default();
+        // 桥接知道这个合约（订阅了），但一条 tick 都没推过。
+        let empty = health(vec![instrument("RB2701", 0, 0, 0.0, 0.0, 0.0)]);
+        assert_eq!(telemetry.observe(&empty)["RB2701"], TickVerdict::Missing);
+        // 然后推来一条陈旧缓存：只能记基线，不能算有效新行情（P6）。
+        let stale = health(vec![instrument("RB2701", 1, 5, 1_999.0, 1_000.0, 0.0)]);
+        assert_eq!(telemetry.observe(&stale)["RB2701"], TickVerdict::BaselineOnly);
+        // 第 2 条前进才算有效。
+        let fresh = health(vec![instrument("RB2701", 2, 6, 2_001.0, 2_000.0, 10.0)]);
+        assert_eq!(telemetry.observe(&fresh)["RB2701"], TickVerdict::Valid);
+    }
+
+    #[test]
+    fn zero_count_baseline_does_not_vouch_for_a_stale_snapshot() {
+        let before = health(vec![instrument("RB2701", 0, 0, 0.0, 0.0, 0.0)]);
+        let expected = vec![expectation("RB2701", true, false)];
+        let mut tracker = ProbeTracker::new(&expected, Some(&before), 180.0);
+        // 时间戳停在 1000s 前，超过弱合格窗 → 必须判不合格。
+        let stale = health(vec![instrument("RB2701", 1, 5, 2_000.0, 1_000.0, 0.0)]);
+        tracker.observe(&stale, 2_001.0);
+        assert!(!tracker.passed());
+        assert!(!tracker.rows()[0].verdict.passed());
+    }
+
+    #[test]
+    fn coverage_layers_cannot_be_averaged_away() {
+        let mut cfg = base_cfg();
+        cfg.exchange_coverage_min = 0.9;
+        cfg.overall_coverage_min = 0.8;
+        let expected = vec![
+            expectation("RB2701", true, false),
+            expectation("MA701", false, false),
+            expectation("SR701", false, false),
+            expectation("I2701", false, false),
+        ];
+        let verdicts: BTreeMap<String, TickVerdict> = [
+            ("RB2701", TickVerdict::Valid),
+            ("MA701", TickVerdict::Silent),
+            ("SR701", TickVerdict::Silent),
+            ("I2701", TickVerdict::Valid),
+        ]
+        .into_iter()
+        .map(|(contract, verdict)| (contract.to_string(), verdict))
+        .collect();
+        let local = local_dt(2026, 12, 3, 10, 0);
+        let coverage = evaluate_coverage(&cfg, &expected, &verdicts, None, 1_000.0, &local);
+        // 总体 2/4 = 0.5 不合格；L1 只有 RB2701，合格。
+        assert_eq!(coverage.l3, 0.5);
+        assert_eq!(coverage.l1, 1.0);
+        assert!(!coverage.ok(&cfg));
+        // CZCE 整体断供必须逐所暴露，不能被 SHFE 拉平。
+        assert_eq!(coverage.by_exchange["CZCE"].ratio, 0.0);
+        assert_eq!(coverage.by_exchange["SHFE"].ratio, 1.0);
+        assert!(coverage.blocked.contains("MA701"));
+    }
+
+    #[test]
+    fn missing_key_contract_fails_even_with_high_overall_coverage() {
+        let cfg = base_cfg();
+        let expected = vec![
+            expectation("RB2701", false, false),
+            expectation("MA701", false, false),
+            expectation("SR701", false, false),
+            expectation("CF701", false, false),
+            expectation("TA701", false, false),
+            expectation("I2701", false, false),
+            expectation("J2701", false, false),
+            expectation("JM2701", false, false),
+            expectation("PP2701", false, false),
+            expectation("L2701", false, false),
+            expectation("AU2702", true, false),
+        ];
+        let mut verdicts = BTreeMap::new();
+        for row in &expected {
+            verdicts.insert(
+                row.contract.clone(),
+                if row.contract == "AU2702" {
+                    TickVerdict::Silent
+                } else {
+                    TickVerdict::Valid
+                },
+            );
+        }
+        let local = local_dt(2026, 12, 3, 10, 0);
+        let coverage = evaluate_coverage(&cfg, &expected, &verdicts, None, 1_000.0, &local);
+        assert!(coverage.l3 > 0.9);
+        assert_eq!(coverage.l1, 0.0);
+        assert!(!coverage.ok(&cfg));
+        assert!(coverage.blocked.contains("AU2702"));
+    }
+
+    #[test]
+    fn closed_exchanges_are_removed_from_the_denominator() {
+        let cfg = base_cfg();
+        // 23:30：AU 仍在交易，CZCE/DCE 已收盘。
+        let local = local_dt(2026, 12, 3, 23, 30);
+        let expected = vec![
+            expectation("AU2702", true, false),
+            expectation("MA701", false, false),
+            expectation("I2701", false, false),
+        ];
+        let verdicts: BTreeMap<String, TickVerdict> = [
+            ("AU2702", TickVerdict::Valid),
+            ("MA701", TickVerdict::Silent),
+            ("I2701", TickVerdict::Silent),
+        ]
+        .into_iter()
+        .map(|(contract, verdict)| (contract.to_string(), verdict))
+        .collect();
+        let coverage = evaluate_coverage(&cfg, &expected, &verdicts, None, 1_000.0, &local);
+        // 分母只剩 AU：不应因为 CZCE/DCE 收盘而报失效。
+        assert_eq!(coverage.expected, 1);
+        assert!(coverage.ok(&cfg));
+        assert!(!coverage.blocked.contains("MA701"));
+    }
+
+    #[test]
+    fn stale_only_source_is_named_explicitly() {
+        let cfg = base_cfg();
+        let expected = vec![expectation("RB2701", false, true)];
+        let verdicts: BTreeMap<String, TickVerdict> =
+            [("RB2701", TickVerdict::Stale)]
+                .into_iter()
+                .map(|(contract, verdict)| (contract.to_string(), verdict))
+                .collect();
+        let local = local_dt(2026, 12, 3, 10, 0);
+        let coverage = evaluate_coverage(&cfg, &expected, &verdicts, None, 1_000.0, &local);
+        assert!(coverage.stale_only);
+        assert!(!coverage.ok(&cfg));
+        assert!(coverage
+            .reasons(&cfg)
+            .contains(&"stale_snapshots_only".to_string()));
+    }
+
+    #[test]
+    fn first_round_after_startup_is_warming_not_failing() {
+        let cfg = base_cfg();
+        let expected = vec![expectation("RB2701", true, true)];
+        let verdicts: BTreeMap<String, TickVerdict> =
+            [("RB2701", TickVerdict::BaselineOnly)]
+                .into_iter()
+                .map(|(contract, verdict)| (contract.to_string(), verdict))
+                .collect();
+        let local = local_dt(2026, 12, 3, 10, 0);
+        let coverage = evaluate_coverage(&cfg, &expected, &verdicts, None, 1_000.0, &local);
+        assert!(coverage.warming);
+        assert!(coverage.ok(&cfg));
+    }
+
+    /// 一条 tick 都没有（桥接根本没有这个合约）不能借 warming 拖住判定。
+    #[test]
+    fn no_ticks_at_all_is_a_failure_not_a_warmup_round() {
+        let cfg = base_cfg();
+        let expected = vec![expectation("RB2701", true, true)];
+        let verdicts: BTreeMap<String, TickVerdict> =
+            [("RB2701", TickVerdict::Missing)]
+                .into_iter()
+                .map(|(contract, verdict)| (contract.to_string(), verdict))
+                .collect();
+        let local = local_dt(2026, 12, 3, 10, 0);
+        let coverage = evaluate_coverage(&cfg, &expected, &verdicts, None, 1_000.0, &local);
+        assert!(!coverage.warming);
+        assert!(!coverage.ok(&cfg));
+    }
+
+    /// 入场阻断只在 auto 下存在，并且逐合约经过 warmup 才解冻（§7.2）。
+    #[test]
+    fn entry_blocks_only_exist_in_auto_and_need_a_per_contract_warmup() {
+        let degraded = RouteDecision {
+            state: RouteState::Degraded,
+            ..RouteDecision::idle()
+        };
+        let active = RouteDecision {
+            state: RouteState::Active,
+            ..RouteDecision::idle()
+        };
+
+        // observe：无论多坏都不阻断入场。
+        let mut observe_inner = RuntimeInner::fresh(base_cfg(), Some(SourceId::Ctp(8769)));
+        observe_inner.coverage = failed_coverage();
+        assert!(compute_blocks(&mut observe_inner, &base_cfg(), &degraded).is_empty());
+
+        // auto + degraded：受影响合约全阻断。
+        let cfg = auto_cfg();
+        let mut inner = RuntimeInner::fresh(cfg.clone(), Some(SourceId::Ctp(8769)));
+        inner.coverage = failed_coverage();
+        let blocks = compute_blocks(&mut inner, &cfg, &degraded);
+        assert!(blocks.contains("RB2701"), "{blocks:?}");
+
+        // 恢复后必须连续 warmup_ticks 条有效 tick 才逐合约解冻。
+        for round in 1..cfg.warmup_ticks {
+            inner.coverage = healthy_coverage();
+            let blocks = compute_blocks(&mut inner, &cfg, &active);
+            assert!(
+                blocks.contains("RB2701"),
+                "第 {round} 轮不该提前解冻: {blocks:?}"
+            );
+        }
+        inner.coverage = healthy_coverage();
+        let blocks = compute_blocks(&mut inner, &cfg, &active);
+        assert!(!blocks.contains("RB2701"), "warmup 完成后应解冻: {blocks:?}");
+
+        // 从未被阻断过的合约不做无谓的冻结。
+        let mut fresh = RuntimeInner::fresh(cfg.clone(), Some(SourceId::Ctp(8769)));
+        fresh.coverage = healthy_coverage();
+        assert!(compute_blocks(&mut fresh, &cfg, &active).is_empty());
+    }
+
+    // ── 预检 §3.5 ──
+
+    #[test]
+    fn first_tick_without_baseline_only_records_the_baseline() {
+        let expected = vec![expectation("MA701", true, true)];
+        let before = health(vec![]);
+        let mut tracker = ProbeTracker::new(&expected, Some(&before), 180.0);
+        // 窗口里只有一条陈旧缓存：陈旧到超过弱合格窗。
+        let now = 2_000.0;
+        let stale = health(vec![instrument("MA701", 1, 5, 1_999.0, 1_000.0, 0.0)]);
+        tracker.observe(&stale, now);
+        let rows = tracker.rows();
+        assert_eq!(rows[0].verdict, ProbeVerdict::Fail);
+        assert!(!tracker.passed());
+    }
+
+    #[test]
+    fn second_tick_advancing_is_a_strong_pass_without_baseline() {
+        let expected = vec![expectation("MA701", true, false)];
+        let mut tracker = ProbeTracker::new(&expected, None, 180.0);
+        let first = health(vec![instrument("MA701", 1, 5, 1_999.0, 1_900.0, 10.0)]);
+        tracker.observe(&first, 2_000.0);
+        assert_eq!(tracker.rows()[0].verdict, ProbeVerdict::Weak);
+        let second = health(vec![instrument("MA701", 2, 6, 2_001.0, 1_998.0, 24.0)]);
+        tracker.observe(&second, 2_002.0);
+        assert_eq!(tracker.rows()[0].verdict, ProbeVerdict::Strong);
+        assert!(tracker.passed());
+        assert!(tracker.weak_contracts().is_empty());
+    }
+
+    #[test]
+    fn single_recent_tick_is_weak_and_never_unblocks_entries() {
+        let expected = vec![expectation("MA701", true, false)];
+        let mut tracker = ProbeTracker::new(&expected, None, 180.0);
+        let single = health(vec![instrument("MA701", 1, 5, 1_999.0, 1_950.0, 10.0)]);
+        // 时间差 50s，仍在 180s 弱合格窗内。
+        tracker.observe(&single, 2_000.0);
+        assert!(tracker.passed());
+        assert_eq!(tracker.weak_contracts(), ["MA701".to_string()].into());
+        // 超过窗口：不合格。
+        tracker.observe(&single, 2_200.0);
+        assert!(!tracker.passed());
+    }
+
+    #[test]
+    fn sentinel_is_never_allowed_to_pass_weakly() {
+        let expected = vec![expectation("RB2701", false, true)];
+        let mut tracker = ProbeTracker::new(&expected, None, 180.0);
+        let single = health(vec![instrument("RB2701", 1, 5, 1_999.0, 1_950.0, 10.0)]);
+        tracker.observe(&single, 2_000.0);
+        assert!(!tracker.passed());
+        // 第 2 条前进后强合格。
+        let second = health(vec![instrument("RB2701", 2, 6, 2_001.0, 1_999.0, 20.0)]);
+        tracker.observe(&second, 2_002.0);
+        assert!(tracker.passed());
+    }
+
+    /// §3.4：R2 是"相对基线前进"，所以比订阅前更新一点就算前进；
+    /// 哨兵额外的绝对量纲检查必须把"时间戳停在很久以前"的假活拦下来。
+    #[test]
+    fn stale_baseline_progress_is_strong_for_keys_but_rejected_for_sentinels() {
+        let before = health(vec![instrument("RB2701", 10, 5, 1_000.0, 900.0, 100.0)]);
+        let stale = health(vec![instrument("RB2701", 11, 6, 2_000.0, 901.0, 100.0)]);
+
+        let key_expected = vec![expectation("RB2701", true, false)];
+        let mut key_tracker = ProbeTracker::new(&key_expected, Some(&before), 180.0);
+        key_tracker.observe(&stale, 2_001.0);
+        assert_eq!(key_tracker.rows()[0].verdict, ProbeVerdict::Strong);
+
+        let sentinel_expected = vec![expectation("RB2701", false, true)];
+        let mut sentinel_tracker = ProbeTracker::new(&sentinel_expected, Some(&before), 180.0);
+        sentinel_tracker.observe(&stale, 2_001.0);
+        assert_eq!(sentinel_tracker.rows()[0].verdict, ProbeVerdict::Fail);
+        assert!(!sentinel_tracker.passed());
+    }
+
+    // ── TickGate ──
+
+    #[test]
+    fn out_of_order_ticks_are_dropped() {
+        let mut gate = TickGate::new();
+        let source = SourceId::Ctp(8769);
+        assert_eq!(
+            gate.accept(source, "RB2701", TickFingerprint::new(100.0, Some(10.0), 3000.0)),
+            GateVerdict::Accept
+        );
+        assert_eq!(
+            gate.accept(source, "RB2701", TickFingerprint::new(99.0, Some(9.0), 2999.0)),
+            GateVerdict::OutOfOrder
+        );
+        // 同一时间戳、不同成交量：是新行情。
+        assert_eq!(
+            gate.accept(source, "RB2701", TickFingerprint::new(100.0, Some(11.0), 3000.0)),
+            GateVerdict::Accept
+        );
+        // 同一时间戳、同量、同价：完全重复。
+        assert_eq!(
+            gate.accept(source, "RB2701", TickFingerprint::new(100.0, Some(11.0), 3000.0)),
+            GateVerdict::Duplicate
+        );
+    }
+
+    #[test]
+    fn source_commit_clears_watermarks_but_keeps_one_fingerprint() {
+        let mut gate = TickGate::new();
+        let old = SourceId::Ctp(8769);
+        let new = SourceId::Ctp(8766);
+        assert_eq!(
+            gate.accept(old, "RB2701", TickFingerprint::new(100.0, Some(10.0), 3000.0)),
+            GateVerdict::Accept
+        );
+        gate.on_source_commit();
+        // 新源首条与旧源末条完全相同：仍然被最后指纹拦下。
+        assert_eq!(
+            gate.accept(new, "RB2701", TickFingerprint::new(100.0, Some(10.0), 3000.0)),
+            GateVerdict::Duplicate
+        );
+        // 新源首条 exchange_ts 略早于旧源：排序水位已清，保留。
+        assert_eq!(
+            gate.accept(new, "RB2701", TickFingerprint::new(99.5, Some(10.0), 2999.5)),
+            GateVerdict::Accept
+        );
+    }
+
+    #[test]
+    fn missing_volume_still_catches_duplicates() {
+        let mut gate = TickGate::new();
+        let tq = SourceId::Tianqin;
+        assert_eq!(
+            gate.accept(tq, "RB0", TickFingerprint::new(100.0, None, 3000.0)),
+            GateVerdict::Accept
+        );
+        assert_eq!(
+            gate.accept(tq, "RB0", TickFingerprint::new(100.0, None, 3000.0)),
+            GateVerdict::Duplicate
+        );
+        assert_eq!(
+            gate.accept(tq, "RB0", TickFingerprint::new(101.0, None, 3001.0)),
+            GateVerdict::Accept
+        );
+    }
+
+    // ── 订阅租约 ──
+
+    #[test]
+    fn lease_release_only_unsubscribes_the_difference() {
+        let lease = SubscriptionLease::new(
+            SourceId::Ctp(8766),
+            ["RB2701".to_string(), "MA701".to_string(), "I2701".to_string()],
+            Duration::from_secs(5),
+            Instant::now(),
+        );
+        let desired: BTreeSet<String> = ["rb2701".to_string()].into();
+        assert_eq!(
+            lease.release_diff(&desired),
+            vec!["I2701".to_string(), "MA701".to_string()]
+        );
+        assert!(!lease.expired(Instant::now()));
+    }
+
+    // ── 状态机与冷却 ──
+
+    fn failed_coverage() -> Coverage {
+        let cfg = base_cfg();
+        let expected = vec![expectation("RB2701", true, false)];
+        let verdicts: BTreeMap<String, TickVerdict> =
+            [("RB2701", TickVerdict::Silent)]
+                .into_iter()
+                .map(|(contract, verdict)| (contract.to_string(), verdict))
+                .collect();
+        let local = local_dt(2026, 12, 3, 10, 0);
+        evaluate_coverage(&cfg, &expected, &verdicts, None, 1_000.0, &local)
+    }
+
+    fn healthy_coverage() -> Coverage {
+        let cfg = base_cfg();
+        let expected = vec![expectation("RB2701", true, false)];
+        let verdicts: BTreeMap<String, TickVerdict> =
+            [("RB2701", TickVerdict::Valid)]
+                .into_iter()
+                .map(|(contract, verdict)| (contract.to_string(), verdict))
+                .collect();
+        let local = local_dt(2026, 12, 3, 10, 0);
+        evaluate_coverage(&cfg, &expected, &verdicts, None, 1_000.0, &local)
+    }
+
+    fn eligible_candidates() -> Vec<Candidate> {
+        vec![
+            Candidate {
+                source: SourceId::Ctp(8770),
+                capability: Capability::Full,
+                connected: true,
+                logged_in: true,
+                eligible: true,
+                reason: String::new(),
+                probe_coverage: Some(1.0),
+                probe: None,
+            },
+            Candidate {
+                source: SourceId::Tianqin,
+                capability: Capability::Legacy,
+                connected: true,
+                logged_in: true,
+                eligible: true,
+                reason: String::new(),
+                probe_coverage: None,
+                probe: None,
+            },
+        ]
+    }
+
+    #[test]
+    fn degradation_needs_consecutive_failures() {
+        let mut evaluator = RouteEvaluator::new(auto_cfg());
+        evaluator.bind(Some(SourceId::Ctp(8769)));
+        let candidates = eligible_candidates();
+        let now = Instant::now();
+        // 前两次只是计数，状态仍是 Active。
+        for expected_failures in 1..=2 {
+            let decision = evaluator.observe(&failed_coverage(), &candidates, false, now);
+            assert_eq!(decision.state, RouteState::Active);
+            assert_eq!(decision.switch_to, None);
+            assert_eq!(evaluator.failures(), expected_failures);
+        }
+        // 达到 fail_threshold 才降级并切换；持续失效的切换属于紧急逃生。
+        let decision = evaluator.observe(&failed_coverage(), &candidates, false, now);
+        assert_eq!(decision.state, RouteState::Switching);
+        assert_eq!(decision.switch_to, Some(SourceId::Ctp(8770)));
+        assert!(decision.emergency);
+    }
+
+    #[test]
+    fn observe_mode_only_shadows_the_decision() {
+        let mut evaluator = RouteEvaluator::new(base_cfg());
+        evaluator.bind(Some(SourceId::Ctp(8769)));
+        let candidates = eligible_candidates();
+        let now = Instant::now();
+        let mut decision = RouteDecision::idle();
+        for _ in 0..3 {
+            decision = evaluator.observe(&failed_coverage(), &candidates, false, now);
+        }
+        assert_eq!(decision.shadow_target, Some(SourceId::Ctp(8770)));
+        assert_eq!(decision.switch_to, None);
+        assert_eq!(evaluator.active(), Some(SourceId::Ctp(8769)));
+    }
+
+    #[test]
+    fn cooldown_blocks_regular_migration_but_not_emergency() {
+        let mut evaluator = RouteEvaluator::new(auto_cfg());
+        evaluator.bind(Some(SourceId::Ctp(8769)));
+        let now = Instant::now();
+        evaluator.commit(SourceId::Ctp(8769), "initial", false, 1);
+
+        // 常规迁移处在冷却期：拒绝。
+        assert_eq!(
+            evaluator.can_switch(SourceId::Ctp(8770), now, false),
+            Err(SwitchBlocked::Cooldown)
+        );
+        // 紧急逃生：允许。
+        assert_eq!(evaluator.can_switch(SourceId::Ctp(8770), now, true), Ok(()));
+        // 同源反复切回：即使紧急也受 emergency_cooldown 约束。
+        assert_eq!(
+            evaluator.can_switch(SourceId::Ctp(8769), now, true),
+            Err(SwitchBlocked::EmergencyCooldown)
+        );
+    }
+
+    #[test]
+    fn emergency_switch_bypasses_cooldown_and_is_flagged() {
+        let mut evaluator = RouteEvaluator::new(auto_cfg());
+        evaluator.bind(Some(SourceId::Ctp(8769)));
+        evaluator.commit(SourceId::Ctp(8769), "initial", false, 1);
+        let candidates = eligible_candidates();
+        let now = Instant::now();
+        // 当前源断流：冷却期内也立即放行，并标记 emergency。
+        evaluator.failures = 3;
+        let decision = evaluator.observe(&failed_coverage(), &candidates, true, now);
+        assert_eq!(decision.switch_to, Some(SourceId::Ctp(8770)));
+        assert!(decision.emergency);
+        evaluator.commit(SourceId::Ctp(8770), "ctp_disconnected", true, 2);
+        assert!(evaluator.history().back().unwrap().emergency);
+        // bind 计入首个 epoch（1），两次提交后 epoch = 3。
+        assert_eq!(evaluator.epoch(), 3);
+    }
+
+    #[test]
+    fn legacy_bridge_is_never_a_switch_target() {
+        let legacy = CtpMarketHealth {
+            capability: Capability::Legacy,
+            ..health(vec![])
+        };
+        let candidate = Candidate::from_health(SourceId::Ctp(8770), Some(&legacy), false);
+        assert!(!candidate.eligible);
+        assert_eq!(candidate.reason, "capability_legacy");
+
+        let mut evaluator = RouteEvaluator::new(auto_cfg());
+        evaluator.bind(Some(SourceId::Ctp(8769)));
+        let candidates = vec![candidate];
+        let now = Instant::now();
+        let mut decision = RouteDecision::idle();
+        for _ in 0..3 {
+            decision = evaluator.observe(&failed_coverage(), &candidates, false, now);
+        }
+        // 全部候选 legacy：保持现状 + 告警，不踢。
+        assert_eq!(decision.switch_to, None);
+        assert_eq!(evaluator.active(), Some(SourceId::Ctp(8769)));
+        assert_eq!(decision.state, RouteState::AlertOnly);
+    }
+
+    #[test]
+    fn recovery_returns_to_active() {
+        let mut evaluator = RouteEvaluator::new(auto_cfg());
+        evaluator.bind(Some(SourceId::Ctp(8769)));
+        let candidates = eligible_candidates();
+        let now = Instant::now();
+        for _ in 0..3 {
+            evaluator.observe(&failed_coverage(), &candidates, false, now);
+        }
+        let decision = evaluator.observe(&healthy_coverage(), &candidates, false, now);
+        assert_eq!(decision.state, RouteState::Active);
+        assert_eq!(evaluator.failures(), 0);
+    }
+
+    #[test]
+    fn abandoned_candidate_is_blacklisted_for_the_configured_window() {
+        let mut evaluator = RouteEvaluator::new(auto_cfg());
+        let now = Instant::now();
+        evaluator.abandon(SourceId::Ctp(8770), now);
+        let candidates = eligible_candidates();
+        // 没有生效源时状态机不介入。
+        let decision = evaluator.observe(&failed_coverage(), &candidates, true, now);
+        assert_eq!(decision.state, RouteState::Idle);
+        assert!(evaluator.is_blacklisted(SourceId::Ctp(8770), now));
+
+        evaluator.bind(Some(SourceId::Ctp(8769)));
+        evaluator.failures = 3;
+        let decision = evaluator.observe(&failed_coverage(), &candidates, true, now);
+        // 8770 被封禁 → 退到天勤兜底，并标记 emergency。
+        assert_eq!(decision.state, RouteState::FallbackTianqin);
+        assert_eq!(decision.shadow_target, Some(SourceId::Tianqin));
+        assert_eq!(decision.switch_to, Some(SourceId::Tianqin));
+        assert!(decision.emergency);
+    }
+
+    #[test]
+    fn route_view_keeps_legacy_fields_for_the_frontend() {
+        let evaluator = RouteEvaluator::new(base_cfg());
+        let view = evaluator.view(
+            &healthy_coverage(),
+            &eligible_candidates(),
+            &RouteDecision::idle(),
+            "s1",
+        );
+        assert_eq!(view["source"], "");
+        assert!(view["port"].is_null());
+        assert_eq!(view["state"], "idle");
+        assert_eq!(view["mode"], "observe");
+        assert!(view["candidates"].is_array());
+    }
+
+    /// 手动切换：绕过冷却/封禁排队目标，提交后 route history 记为 manual。
+    #[test]
+    fn manual_switch_queues_target_and_commits_with_manual_reason() {
+        let runtime = RouteRuntime::new(None);
+        assert!(runtime.note_active(SourceId::Ctp(8769), "stream-a"));
+        assert!(runtime.request_manual_switch(SourceId::Ctp(8770), "manual"));
+        assert_eq!(runtime.pending_target(), Some(SourceId::Ctp(8770)));
+
+        // 目标成为新生效源后，pending 清空，history 记 manual。
+        assert!(runtime.note_active(SourceId::Ctp(8770), "stream-b"));
+        assert_eq!(runtime.pending_target(), None);
+        assert_eq!(runtime.active(), Some(SourceId::Ctp(8770)));
+        let view = runtime.view();
+        assert_eq!(view["history"][0]["reason"], "source_reconnect");
+        assert_eq!(view["history"][1]["reason"], "manual");
+        assert_eq!(view["history"][1]["to"], "ctp:8770");
+        assert_eq!(view["epoch"], 2);
+
+        // 已经是当前源：不再排队。
+        assert!(!runtime.request_manual_switch(SourceId::Ctp(8770), "manual"));
+        assert_eq!(runtime.pending_target(), None);
+    }
+}

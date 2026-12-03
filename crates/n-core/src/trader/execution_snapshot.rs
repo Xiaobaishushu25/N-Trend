@@ -102,7 +102,7 @@ pub struct ExecutionSnapshotCache {
 }
 
 impl ExecutionState {
-    fn close_progress(&self, now: i64) -> Value {
+    pub(super) fn close_progress(&self, now: i64) -> Value {
         let mut rows = Vec::new();
         for (id, task) in &self.closes {
             let Some(position) = self
@@ -118,14 +118,14 @@ impl ExecutionState {
             }
             let mut reserved = 0i32;
             let mut pending = None;
-            for reference in &self.unsettled_orders {
-                let Some(order) = self
-                    .orders
-                    .get(reference)
-                    .filter(|order| order.condition_id == *id && order.reason.is_some())
-                else {
+            // Use the authoritative order store here as well as in the
+            // reservation calculation. Otherwise a stale derived
+            // `unsettled_orders` index can block a close without exposing the
+            // blocking order or its error to the UI.
+            for (reference, order) in self.orders.iter() {
+                if order.condition_id != *id || order.reason.is_none() {
                     continue;
-                };
+                }
                 let quantity = order.reserved_quantity();
                 if quantity == 0 {
                     continue;
@@ -202,6 +202,19 @@ impl ExecutionState {
 }
 
 impl ExecutionEngine {
+    /// Return the close task status immediately after an operator action.
+    /// This lets the UI distinguish "accepted locally" from "submitted to
+    /// the broker" without waiting for a full account snapshot refresh.
+    pub async fn close_progress_for(&self, position_id: &str) -> Option<Value> {
+        let now = self.now_utc().timestamp();
+        let s = self.state.lock().await;
+        s.close_progress(now)
+            .as_array()?
+            .iter()
+            .find(|row| row["position_id"].as_str() == Some(position_id))
+            .cloned()
+    }
+
     pub async fn snapshot_fields(
         &self,
         cache: &mut ExecutionSnapshotCache,

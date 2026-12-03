@@ -44,6 +44,8 @@ pub struct ServerContext {
     pub(crate) history_cache: crate::instance_runtime::HistoryCache,
     /// 实例级行情健康：把"桥接登录成功"和"行情真的在推"分开观测。
     pub market_watch: crate::market_watch::MarketWatch,
+    /// 行情源分级与自动切换：配置快照 + 状态机 + 逐合约判定（单向推送入场阻断）。
+    pub quote_route: crate::quote_route::RouteRuntime,
 }
 
 impl ServerContext {
@@ -107,6 +109,7 @@ impl ServerContext {
             engine.disable_loading(error);
         }
         let execution_engine = Arc::new(engine);
+        let quote_route = crate::quote_route::RouteRuntime::new(Some(&data_dir));
         Arc::new(Self {
             review: Arc::new(n_core::review::ReviewEngine::new(review_db)),
             db,
@@ -135,6 +138,7 @@ impl ServerContext {
             backup_download: Arc::new(tokio::sync::Semaphore::new(1)),
             history_cache: Default::default(),
             market_watch: crate::market_watch::MarketWatch::new(),
+            quote_route,
         })
     }
 

@@ -6,6 +6,7 @@ mod ctp_sidecar;
 mod instance_runtime;
 mod lock;
 mod market_watch;
+mod quote_route;
 mod realtime;
 mod runtime;
 mod secrets;

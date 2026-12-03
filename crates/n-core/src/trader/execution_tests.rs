@@ -2306,7 +2306,31 @@ async fn unknown_close_reconciliation_requires_journal_broker_and_position_proof
         .as_str()
         .unwrap()
         .to_owned();
-    let submitted_at = engine.state.lock().await.orders[&reference].submitted_at;
+    let submitted_at = {
+        let mut state = engine.state.lock().await;
+        let submitted_at = state.orders[&reference].submitted_at;
+        assert!(ExecutionState::close_reservation(
+            &state.orders.condition_progress(),
+            &id
+        ) > 0);
+        // Reproduce an incomplete derived index from an older persisted
+        // runtime. The authoritative order still reserves the close.
+        assert!(state.unsettled_orders.remove(&reference));
+        let progress = state.close_progress(submitted_at);
+        let row = progress
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["position_id"] == id)
+            .unwrap();
+        assert_eq!(row["order_ref"], reference);
+        assert_eq!(row["status"], "waiting_ack");
+        submitted_at
+    };
+    assert!(engine
+        .unknown_submission_refs()
+        .await
+        .contains(&reference));
     let snapshot = json!({
         "bridge_online":true,
         "health":{
@@ -4290,4 +4314,76 @@ async fn reconcile_produces_fill_and_close_events() {
     assert_eq!(close.realized_pnl_pts, 53.0);
     assert!(close.pnl_diff_amount.is_some());
     assert!(close.pnl_diff_amount.unwrap() > 0.0);
+}
+
+/// 行情路由的入场栅栏必须在三个检查点各自生效（文档 §7.3）。
+#[tokio::test]
+async fn route_entry_blocks_reject_registration_authorization_and_submission() {
+    let counter = Counter::new();
+    let engine = counter.engine(ExecutionMode::SemiAuto, 2);
+    ready(&engine, vec![], vec![]).await;
+
+    let blocks = |contract: &str| [contract.to_string()].into_iter().collect();
+
+    // ① 注册检查点：被阻断的合约注册即拒，不产生候选。
+    engine
+        .set_route_entry_blocks(blocks("PB2611"))
+        .await
+        .unwrap();
+    assert!(engine.route_entry_blocked("pb2611").await);
+    assert_eq!(
+        engine.route_entry_blocks().await,
+        blocks("PB2611"),
+        "阻断集合按大写规范化后回读"
+    );
+    let rejected = engine
+        .register_condition(
+            Some(123),
+            "PB0",
+            "pb2611",
+            Dir::Up,
+            1010.0,
+            1000.0,
+            1200.0,
+            3.6,
+            "2026-10-16 10:00:00",
+        )
+        .await;
+    assert!(rejected.is_err(), "阻断期注册必须失败");
+
+    // 解除后可以注册；半自动模式下一条行情把它推进到"待确认"。
+    engine
+        .set_route_entry_blocks(Default::default())
+        .await
+        .unwrap();
+    let id = register(&engine, 1010.0, 1000.0).await;
+    quote(&engine, 1010.0).await;
+    assert!(counter.inserts().is_empty());
+
+    // ② 授权检查点：阻断发生后才点确认，必须被拒。
+    engine.set_route_entry_blocks(blocks("pb2611")).await.unwrap();
+    assert!(!engine.confirm_open(&id).await.unwrap());
+    engine
+        .set_route_entry_blocks(Default::default())
+        .await
+        .unwrap();
+    assert!(engine.confirm_open(&id).await.unwrap());
+
+    // ③ 发单前检查点：已授权但尚未发出，阻断期间绝不报单。
+    engine.set_route_entry_blocks(blocks("PB2611")).await.unwrap();
+    age(&engine).await;
+    quote(&engine, 1010.0).await;
+    assert!(
+        counter.inserts().is_empty(),
+        "阻断期间不得发出任何入场委托"
+    );
+
+    // 解除阻断后同一条件可以正常报单（栅栏只挡新增开仓，不破坏既有流程）。
+    engine
+        .set_route_entry_blocks(Default::default())
+        .await
+        .unwrap();
+    age(&engine).await;
+    quote(&engine, 1010.0).await;
+    assert_eq!(counter.inserts().len(), 1);
 }

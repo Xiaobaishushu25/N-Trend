@@ -1378,6 +1378,9 @@ class CtpMdManager(mdapi.CThostFtdcMdSpi if mdapi else object):
         self.ring_buffer_cond = threading.Condition(self.ring_buffer_lock)
         self._stop_requested = False
         self.last_tick_time = 0.0
+        # 逐合约遥测：订阅时刻、本地接收时刻、交易所时间戳、序号与累计条数。
+        # 只回答"这个合约有没有新行情"，不再用全局 last_tick_time 代表整条流。
+        self.instrument_state: Dict[str, Dict[str, Any]] = {}
 
     def get_req_id(self) -> int:
         with self.lock:
@@ -1548,7 +1551,38 @@ class CtpMdManager(mdapi.CThostFtdcMdSpi if mdapi else object):
             if len(self.ring_buffer) > self.max_buffer_size:
                 self.ring_buffer.pop(0)
             self.last_tick_time = time.time()
+            self._record_instrument_state(inst_id, exchange_id, tick)
             self.ring_buffer_cond.notify_all()
+
+    def _record_instrument_state(self, inst_id: str, exchange_id: str, tick: Dict[str, Any]) -> None:
+        """在入环形缓冲区之前记录该合约的遥测（调用方必须持有 ring_buffer_cond）。
+
+        基线是"订阅前那份状态"，所以 subscribed_at 只在订阅时写一次；
+        这里只推进 last_recv_at / last_exchange_ts / seq / count。
+        """
+        key = inst_id.upper()
+        state = self.instrument_state.get(key)
+        if state is None:
+            state = {
+                "id": inst_id,
+                "exchange": exchange_id,
+                "subscribed_at": float(tick.get("recv_time", 0.0) or 0.0),
+                "last_recv_at": 0.0,
+                "last_exchange_ts": 0.0,
+                "last_volume": 0.0,
+                "last_price": 0.0,
+                "seq": 0,
+                "count": 0,
+            }
+            self.instrument_state[key] = state
+        if exchange_id:
+            state["exchange"] = exchange_id
+        state["last_recv_at"] = float(tick.get("recv_time", 0.0) or 0.0)
+        state["last_exchange_ts"] = float(tick.get("timestamp", 0.0) or 0.0)
+        state["last_volume"] = float(tick.get("volume", 0.0) or 0.0)
+        state["last_price"] = float(tick.get("last_price", 0.0) or 0.0)
+        state["seq"] = int(tick.get("seq_id", 0) or 0)
+        state["count"] = int(state.get("count", 0)) + 1
 
     def subscribe(self, symbols: List[str]) -> bool:
         if not symbols:
@@ -1576,6 +1610,7 @@ class CtpMdManager(mdapi.CThostFtdcMdSpi if mdapi else object):
                 self.subscribed_symbols.add(s)
                 if not self._meta_for(s) and g_trader_mgr:
                     g_trader_mgr.request_instrument_query(s)
+            self._mark_subscribed(symbols_to_sub)
             if self.is_logged_in and self.api:
                 encoded = [s.encode("utf-8") for s in symbols_to_sub]
                 ret = self.api.SubscribeMarketData(encoded, len(encoded))
@@ -1588,6 +1623,44 @@ class CtpMdManager(mdapi.CThostFtdcMdSpi if mdapi else object):
                         self.subscribed_symbols.discard(s)
                 return ret == 0
         return True
+
+    def _mark_subscribed(self, symbols: List[str]) -> None:
+        """订阅（含重新订阅）时刷新基线时刻；不重置已有遥测。
+
+        重新订阅**不能**清掉 last_exchange_ts / count：那份状态正是探测端
+        用来判断"比我订阅前更新了吗"的基线。清掉它等于把陈旧快照重新变成基线。
+        """
+        now = time.time()
+        with self.ring_buffer_cond:
+            for raw in symbols:
+                inst = str(raw).strip()
+                if not inst:
+                    continue
+                key = inst.upper()
+                state = self.instrument_state.get(key)
+                if state is None:
+                    meta = self._meta_for(inst) or {}
+                    state = {
+                        "id": inst,
+                        "exchange": str(meta.get("exchange_id", "") or ""),
+                        "subscribed_at": now,
+                        "last_recv_at": 0.0,
+                        "last_exchange_ts": 0.0,
+                        "last_volume": 0.0,
+                        "last_price": 0.0,
+                        "seq": 0,
+                        "count": 0,
+                    }
+                    self.instrument_state[key] = state
+                state["subscribed_at"] = now
+            # 遥测只服务"最近关心过"的合约；换月/滚动不能让它无界增长。
+            if len(self.instrument_state) > 2000:
+                ordered = sorted(
+                    self.instrument_state.items(),
+                    key=lambda item: item[1].get("last_recv_at", 0.0),
+                    reverse=True,
+                )
+                self.instrument_state = dict(ordered[:2000])
 
     def unsubscribe(self, symbols: List[str]) -> bool:
         if not symbols:
@@ -1649,7 +1722,33 @@ class CtpMdManager(mdapi.CThostFtdcMdSpi if mdapi else object):
                     "subscribed_count": len(self.subscribed_symbols),
                     "subscribed": list(self.subscribed_symbols),
                     "last_tick_time": self.last_tick_time,
+                    # full = 具备逐合约遥测，可参与自动选源；legacy 缺少 instruments。
+                    "capability": "full",
+                    "instruments": self._instrument_health(),
                 }
+
+    def _instrument_health(self) -> List[Dict[str, Any]]:
+        """全部已订阅合约的遥测快照（调用方必须持有 ring_buffer_lock）。
+
+        不做时间窗过滤：把"从未收到"和"最后一次在何时"分开才能判断缺哪个合约。
+        """
+        subscribed = {s.upper(): s for s in self.subscribed_symbols}
+        rows: List[Dict[str, Any]] = []
+        for key, raw in subscribed.items():
+            state = self.instrument_state.get(key) or {}
+            rows.append({
+                "id": raw,
+                "exchange": str(state.get("exchange", "") or ""),
+                "subscribed_at": float(state.get("subscribed_at", 0.0) or 0.0),
+                "last_recv_at": float(state.get("last_recv_at", 0.0) or 0.0),
+                "last_exchange_ts": float(state.get("last_exchange_ts", 0.0) or 0.0),
+                "last_volume": float(state.get("last_volume", 0.0) or 0.0),
+                "last_price": float(state.get("last_price", 0.0) or 0.0),
+                "seq": int(state.get("seq", 0) or 0),
+                "count": int(state.get("count", 0) or 0),
+            })
+        rows.sort(key=lambda row: row["id"].upper())
+        return rows
 
 
 # ── HTTP Server Request Handler ──

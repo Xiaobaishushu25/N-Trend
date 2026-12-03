@@ -260,6 +260,7 @@ pub fn spawn_runtime_tasks(ctx: Arc<ServerContext>, close_scan_mode: CloseScanMo
     spawn_tq_warmup(ctx.clone());
     spawn_trader_stream(ctx.clone());
     spawn_execution(ctx.clone());
+    crate::quote_route::spawn_route_watch(ctx.clone());
     spawn_entry_factor_history(ctx.clone());
     spawn_p3_shadow_history(ctx.clone());
     crate::instance_runtime::spawn(ctx);
@@ -736,31 +737,70 @@ fn advance_ctp_cursor(cursor: u64, event: &n_core::trader::CtpMarketEvent) -> u6
     cursor.max(event.seq_id())
 }
 
-fn select_ctp_port_candidates(candidates: &[(u16, String, bool, bool)]) -> Vec<u16> {
-    let mut ranked: Vec<_> = candidates
-        .iter()
-        .map(|(port, broker_id, uses_ctp, is_full_auto)| {
-            let is_real = !broker_id.is_empty() && broker_id != "9999";
-            (
-                std::cmp::Reverse((is_real, *uses_ctp, *is_full_auto)),
-                *port,
-            )
-        })
-        .collect();
-    ranked.sort();
-    let mut ports = Vec::new();
-    for (_, port) in ranked {
-        if !ports.contains(&port) {
-            ports.push(port);
+/// CTP 端口候选：被禁用/停用的账户不参与供数。
+async fn ctp_port_candidates(quote_ctx: &ServerContext) -> Vec<crate::quote_route::PortCandidate> {
+    let mut candidates = Vec::new();
+    if let Some(manager) = quote_ctx.instances.get() {
+        for r in manager.all().await {
+            if matches!(
+                r.broker,
+                n_core::trader::broker::BrokerClient::Disabled(_)
+            ) {
+                continue;
+            }
+            let n_core::trader::instances::AccountKind::Ctp {
+                port, broker_id, ..
+            } = &r.account.kind
+            else {
+                continue;
+            };
+            if *port == 0 {
+                continue;
+            }
+            // 桥接自报的 broker_id 优先：账户文件里的可能是模板值（如 9999）。
+            let snapshot_broker = r
+                .snapshot
+                .read()
+                .await
+                .get("health")
+                .and_then(|h| h["broker_id"].as_str())
+                .map(str::to_owned)
+                .unwrap_or_default();
+            candidates.push(crate::quote_route::PortCandidate {
+                port: *port,
+                broker_id: if snapshot_broker.is_empty() {
+                    broker_id.clone()
+                } else {
+                    snapshot_broker
+                },
+                enabled: true,
+            });
         }
     }
-    if !ports.contains(&8766) {
-        ports.push(8766);
+    candidates
+}
+
+/// 确定性端口顺序（文档 §9.2）：强制端口 > `preferred_ports` > 沿用当前源 > 端口升序。
+///
+/// 这里不再有任何"实盘优先于 SimNow"的隐式加权：顺序只由配置和当前生效源决定。
+async fn ordered_ctp_ports(quote_ctx: &ServerContext, pinned: Option<u16>) -> Vec<u16> {
+    let cfg = quote_ctx.services.config().await.quote_route;
+    let candidates = ctp_port_candidates(quote_ctx).await;
+    let current = quote_ctx.quote_route.current_port();
+    let mut ports = crate::quote_route::ctp_port_order(&cfg, &candidates, pinned.or(current));
+    if let Some(pinned) = pinned {
+        // 已预检通过的切换目标拥有最高执行优先级。
+        ports.retain(|port| *port != pinned);
+        ports.insert(0, pinned);
     }
     ports
 }
 
 async fn resolve_quote_source(quote_ctx: &ServerContext) -> n_core::trader::QuoteSource {
+    // 强制源是最高优先级，任何 mode 都不得覆盖。
+    if let Some(source) = quote_ctx.quote_route.forced_quote_source() {
+        return source;
+    }
     if let Ok(val) = std::env::var("NTREND_QUOTE_SOURCE") {
         if val.eq_ignore_ascii_case("ctp") {
             return n_core::trader::QuoteSource::Ctp;
@@ -783,73 +823,69 @@ async fn resolve_quote_source(quote_ctx: &ServerContext) -> n_core::trader::Quot
         if !has_ctp_account {
             return n_core::trader::QuoteSource::Tianqin;
         }
-        for r in runtimes {
+        let mut wants_ctp = false;
+        for r in &runtimes {
             if r.engine.get_config().await.quote_source == n_core::trader::QuoteSource::Ctp {
-                return n_core::trader::QuoteSource::Ctp;
+                wants_ctp = true;
+                break;
             }
         }
-        n_core::trader::QuoteSource::Tianqin
+        if !wants_ctp {
+            return n_core::trader::QuoteSource::Tianqin;
+        }
+        // 实例要 CTP 时，再由确定性选源决定 CTP 是否真的可用
+        // （例如 allow_simnow=false 且只剩 SimNow 账户 → 才退天勤）。
+        let cfg = quote_ctx.services.config().await.quote_route;
+        let candidates = ctp_port_candidates(quote_ctx).await;
+        let tianqin = quote_ctx.services.data_source.tq_is_available();
+        let selection = crate::quote_route::select_source(
+            &cfg,
+            &candidates,
+            tianqin,
+            quote_ctx.quote_route.current_port().map(crate::quote_route::SourceId::Ctp),
+        );
+        if selection.source() == Some(crate::quote_route::SourceId::Tianqin) {
+            n_core::trader::QuoteSource::Tianqin
+        } else {
+            n_core::trader::QuoteSource::Ctp
+        }
     } else {
         quote_ctx.execution_engine.get_config().await.quote_source
     }
 }
 
+/// 切换提交超时（文档 §9 `commit_timeout_ms`，默认 3000ms）。
+async fn pending_commit_timeout(quote_ctx: &ServerContext) -> Duration {
+    quote_ctx
+        .services
+        .config()
+        .await
+        .quote_route
+        .commit_timeout()
+}
+
 /// 记录当前全局执行行情流实际使用的源与端口。
 ///
-/// 多实例共用一个执行行情流：某个实例选 CTP 时，真正供数的可能是另一个实例的桥接，
-/// 界面必须能同时看到"配置的源"和"实际供数的桥接"。
+/// 这里只把"谁在供数"回报给路由运行时；`route` 观测对象的渲染由
+/// `quote_route::spawn_route_watch` 独占，避免两处同时写快照。
 async fn record_quote_route(
     ctx: &ServerContext,
     source: &n_core::trader::QuoteSource,
     port: Option<u16>,
     stream_id: &str,
-) {
-    let source = match source {
-        n_core::trader::QuoteSource::Ctp => "ctp",
-        n_core::trader::QuoteSource::Tianqin => "tianqin",
+) -> bool {
+    let source = match (source, port) {
+        (n_core::trader::QuoteSource::Ctp, Some(port)) => crate::quote_route::SourceId::Ctp(port),
+        // 端口未知时不代表"已经提交了某个源"。
+        (n_core::trader::QuoteSource::Ctp, None) => return false,
+        (n_core::trader::QuoteSource::Tianqin, _) => crate::quote_route::SourceId::Tianqin,
     };
-    ctx.market_watch
-        .set_route(serde_json::json!({
-            "source": source,
-            "port": port,
-            "stream_id": stream_id,
-            "since": chrono::Utc::now().timestamp(),
-        }))
-        .await;
-}
-
-async fn prioritized_ctp_ports(quote_ctx: &ServerContext) -> Vec<u16> {
-    let mut candidates = Vec::new();
-    if let Some(manager) = quote_ctx.instances.get() {
-        for r in manager.all().await {
-            if matches!(r.broker, n_core::trader::broker::BrokerClient::Disabled(_)) {
-                continue;
-            }
-            if let n_core::trader::instances::AccountKind::Ctp {
-                port, broker_id, ..
-            } = &r.account.kind
-            {
-                let snap_broker = r
-                    .snapshot
-                    .read()
-                    .await
-                    .get("health")
-                    .and_then(|h| h["broker_id"].as_str())
-                    .map(str::to_owned)
-                    .unwrap_or_default();
-                let effective_broker = if !snap_broker.is_empty() {
-                    snap_broker
-                } else {
-                    broker_id.clone()
-                };
-                let cfg = r.engine.get_config().await;
-                let uses_ctp = cfg.quote_source == n_core::trader::QuoteSource::Ctp;
-                let is_full_auto = cfg.mode == n_core::trader::ExecutionMode::FullAuto;
-                candidates.push((*port, effective_broker, uses_ctp, is_full_auto));
-            }
-        }
+    let changed = ctx.quote_route.note_active(source, stream_id);
+    if changed {
+        tracing::info!(source = %source, "执行行情源已提交，重置 TickGate 排序水位");
+        tracing::info!(target: "audit", source = %source, "执行行情源提交");
     }
-    select_ctp_port_candidates(&candidates)
+    changed
 }
 
 async fn collect_ctp_subscriptions(
@@ -1246,6 +1282,11 @@ fn spawn_execution(ctx: Arc<ServerContext>) {
         let mut stream_connect_log = RepeatLimiter::new(Duration::from_secs(60));
         let mut stream_error_log = RepeatLimiter::new(Duration::from_secs(30));
         let mut sse_digest = SseDigest::new();
+        // 排序水位 + 最后指纹：挡住切换缝上的重复与乱序行情（文档 §6.3）。
+        let mut tick_gate = crate::quote_route::TickGate::new();
+        let mut gate_duplicates = 0u64;
+        let mut gate_out_of_order = 0u64;
+        let mut gate_log = RepeatLimiter::new(Duration::from_secs(60));
 
         loop {
             if quote_ctx
@@ -1271,7 +1312,13 @@ fn spawn_execution(ctx: Arc<ServerContext>) {
                 continue;
             }
 
-            let quote_source = resolve_quote_source(&quote_ctx).await;
+            // 路由已预检通过的目标优先于"从实例配置推导出来的源"。
+            let pending = quote_ctx.quote_route.pending_target();
+            let quote_source = match pending {
+                Some(crate::quote_route::SourceId::Tianqin) => n_core::trader::QuoteSource::Tianqin,
+                Some(crate::quote_route::SourceId::Ctp(_)) => n_core::trader::QuoteSource::Ctp,
+                None => resolve_quote_source(&quote_ctx).await,
+            };
 
             if active_source != Some(quote_source) {
                 tracing::info!(?quote_source, "执行行情源已切换，重置事件流游标");
@@ -1286,9 +1333,24 @@ fn spawn_execution(ctx: Arc<ServerContext>) {
                 stream_id.clear();
                 cursor = 0;
                 ctp_disconnected = false;
-                record_quote_route(&quote_ctx, &quote_source, None, "").await;
+                if record_quote_route(&quote_ctx, &quote_source, None, "").await {
+                    tick_gate.on_source_commit();
+                }
             }
-
+            // TTL 到期的预检租约按差集退订，绝不退订正在供数的合约。
+            let desired: std::collections::BTreeSet<String> =
+                plan.subscribe_contracts.iter().cloned().collect();
+            for (source, contracts) in quote_ctx
+                .quote_route
+                .take_expired_leases(&desired, Instant::now())
+            {
+                if let Some(port) = source.ctp_port() {
+                    let client = n_core::trader::CtpTraderClient::for_port(port);
+                    if client.unsubscribe_market(&contracts).await.is_ok() {
+                        tracing::info!(port, contracts = contracts.len(), "预检租约到期，已退订差集");
+                    }
+                }
+            }
             match quote_source {
                 n_core::trader::QuoteSource::Tianqin => {
                     let tq = quote_ctx.services.data_source.tq_client().await;
@@ -1332,37 +1394,58 @@ fn spawn_execution(ctx: Arc<ServerContext>) {
                             }
                             stream_id = id.into();
                             cursor = next;
+                            quote_ctx.quote_route.note_current_down(false);
                             if routed_stream != stream_id {
                                 routed_stream = stream_id.clone();
-                                record_quote_route(
+                                if record_quote_route(
                                     &quote_ctx,
                                     &n_core::trader::QuoteSource::Tianqin,
                                     None,
                                     &stream_id,
                                 )
-                                .await;
+                                .await
+                                {
+                                    tick_gate.on_source_commit();
+                                }
                             }
                             handle_market_recovered(&quote_ctx).await;
 
-                            let events: Vec<_> = events
-                                .iter()
-                                .map(|event| {
-                                    let code = event["code"].as_str().unwrap_or("");
-                                    (
-                                        code.to_uppercase(),
-                                        n_core::fetch::tq_client::TqBridgeClient::decode_execution_quote(
-                                            code,
-                                            &event["quote"],
-                                        ),
-                                    )
-                                })
-                                .collect();
+                            let mut quotes = Vec::new();
+                            for event in events {
+                                let code = event["code"].as_str().unwrap_or("");
+                                let quote =
+                                    n_core::fetch::tq_client::TqBridgeClient::decode_execution_quote(
+                                        code,
+                                        &event["quote"],
+                                    );
+                                // 天勤事件流不提供成交量：指纹退化为 (交易所时间, 价格)。
+                                match tick_gate.accept(
+                                    crate::quote_route::SourceId::Tianqin,
+                                    code,
+                                    crate::quote_route::TickFingerprint::new(
+                                        quote.timestamp as f64,
+                                        None,
+                                        quote.last,
+                                    ),
+                                ) {
+                                    crate::quote_route::GateVerdict::Accept => {
+                                        quotes.push((code.to_uppercase(), quote));
+                                    }
+                                    crate::quote_route::GateVerdict::Duplicate => {
+                                        gate_duplicates += 1;
+                                    }
+                                    crate::quote_route::GateVerdict::OutOfOrder => {
+                                        gate_out_of_order += 1;
+                                    }
+                                }
+                            }
                             let checkpoint = market_checkpoint(&mut last_checkpoint, poll_started);
-                            dispatch_quote_events(&quote_ctx, events, received_at, checkpoint)
+                            dispatch_quote_events(&quote_ctx, quotes, received_at, checkpoint)
                                 .await;
                             last_complete_poll = Some(poll_started);
                         }
                         Err(e) => {
+                            quote_ctx.quote_route.note_current_down(true);
                             handle_market_poll_failed(&quote_ctx).await;
                             tracing::warn!("天勤执行行情连接失败: {e}");
                             tokio::time::sleep(Duration::from_secs(3)).await;
@@ -1373,7 +1456,11 @@ fn spawn_execution(ctx: Arc<ServerContext>) {
                     let mut contract_to_symbol = plan.contract_to_symbol;
                     let mut main_contract_to_symbol = plan.main_contract_to_symbol;
                     if ctp_stream.is_none() {
-                        let ports = prioritized_ctp_ports(&quote_ctx).await;
+                        let ports = ordered_ctp_ports(
+                            &quote_ctx,
+                            pending.and_then(crate::quote_route::SourceId::ctp_port),
+                        )
+                        .await;
                         let mut chosen = None;
                         for port in ports {
                             let client = n_core::trader::CtpTraderClient::for_port(port);
@@ -1388,6 +1475,7 @@ fn spawn_execution(ctx: Arc<ServerContext>) {
                             }
                         }
                         let Some((port, ctp, health)) = chosen else {
+                            quote_ctx.quote_route.note_current_down(true);
                             if n_core::scheduler::is_trading_time(&Local::now()) {
                                 if !ctp_disconnected {
                                     tracing::warn!("未找到已登录的 CTP 行情前置，标记行情暂不可用");
@@ -1467,20 +1555,66 @@ fn spawn_execution(ctx: Arc<ServerContext>) {
                                 if after_id.is_none() {
                                     cursor = health.latest_seq_id;
                                 }
+                                // 文档 §6.2 步骤 5：切换目标必须在 commit_timeout 内
+                                // 出现"新行情"才提交，超时即放弃该候选（不抖动、不提交）。
+                                if pending.and_then(crate::quote_route::SourceId::ctp_port)
+                                    == Some(port)
+                                {
+                                    let commit_timeout = pending_commit_timeout(&quote_ctx).await;
+                                    let baseline_seq = cursor;
+                                    let deadline = Instant::now() + commit_timeout;
+                                    let mut ready = false;
+                                    while Instant::now() < deadline {
+                                        tokio::time::sleep(Duration::from_millis(250)).await;
+                                        let Ok(Ok(health)) = tokio::time::timeout(
+                                            Duration::from_millis(800),
+                                            ctp.market_health(),
+                                        )
+                                        .await
+                                        else {
+                                            continue;
+                                        };
+                                        if health.latest_seq_id > baseline_seq {
+                                            ready = true;
+                                            break;
+                                        }
+                                    }
+                                    if !ready {
+                                        tracing::warn!(
+                                            port,
+                                            timeout_ms = commit_timeout.as_millis() as u64,
+                                            "切换目标在提交超时内没有新行情，放弃该候选"
+                                        );
+                                        tracing::warn!(
+                                            target: "audit",
+                                            port,
+                                            "切换候选提交超时"
+                                        );
+                                        quote_ctx
+                                            .quote_route
+                                            .abandon_target(crate::quote_route::SourceId::Ctp(port));
+                                        continue;
+                                    }
+                                }
                                 active_port = Some(port);
                                 ctp_disconnected = false;
                                 handle_market_recovered(&quote_ctx).await;
-                                record_quote_route(
+                                if record_quote_route(
                                     &quote_ctx,
                                     &n_core::trader::QuoteSource::Ctp,
                                     Some(port),
                                     &stream_id,
                                 )
-                                .await;
+                                .await
+                                {
+                                    // 换源成功：清排序水位，保留最后一条指纹（§6.3）。
+                                    tick_gate.on_source_commit();
+                                }
                                 ctp_stream = Some((port, ctp, stream));
                             }
                             Err(e) => {
                                 sse_digest.connect_failures += 1;
+                                quote_ctx.quote_route.note_current_down(true);
                                 if n_core::scheduler::is_trading_time(&Local::now()) {
                                     handle_market_poll_failed(&quote_ctx).await;
                                 }
@@ -1557,6 +1691,7 @@ fn spawn_execution(ctx: Arc<ServerContext>) {
                                                         // 桥接端恢复时会继续在同一条流上推送 logged_in / tick。
                                                         // 旧实现每次断线都立刻重连，而重放快照仍带着 disconnected，
                                                         // 形成每秒数百次的重连风暴（曾一天刷出 1.3GB 日志）。
+                                                        quote_ctx.quote_route.note_current_down(true);
                                                         if !ctp_disconnected {
                                                             ctp_disconnected = true;
                                                             tracing::warn!(port, "收到 CTP 行情前置断开事件，标记行情不可用（保留事件流，等待恢复）");
@@ -1567,6 +1702,7 @@ fn spawn_execution(ctx: Arc<ServerContext>) {
                                                     } else if status == "logged_in" {
                                                         tracing::info!(port, "收到 CTP 行情前置登录成功事件");
                                                         ctp_disconnected = false;
+                                                        quote_ctx.quote_route.note_current_down(false);
                                                         handle_market_recovered(&quote_ctx).await;
                                                     }
                                                 }
@@ -1576,6 +1712,7 @@ fn spawn_execution(ctx: Arc<ServerContext>) {
                                                     volume,
                                                     open_interest,
                                                     ref trading_day,
+                                                    timestamp,
                                                     ..
                                                 } => {
                                                     let inst_upper = instrument_id.to_uppercase();
@@ -1623,7 +1760,27 @@ fn spawn_execution(ctx: Arc<ServerContext>) {
                                                     if let Some(mut quote) = ev.to_execution_quote() {
                                                         quote.underlying_symbol = mapped_symbol.clone();
                                                         if quote.valid_at(quote.timestamp) {
-                                                            events.push((mapped_symbol, quote));
+                                                            // 排序水位 + 最后指纹：重复/乱序的 tick
+                                                            // 绝不进入 quote_sequences（那会被当成新 bar）。
+                                                            match tick_gate.accept(
+                                                                crate::quote_route::SourceId::Ctp(port),
+                                                                instrument_id,
+                                                                crate::quote_route::TickFingerprint::new(
+                                                                    timestamp,
+                                                                    Some(volume as f64),
+                                                                    quote.last,
+                                                                ),
+                                                            ) {
+                                                                crate::quote_route::GateVerdict::Accept => {
+                                                                    events.push((mapped_symbol, quote));
+                                                                }
+                                                                crate::quote_route::GateVerdict::Duplicate => {
+                                                                    gate_duplicates += 1;
+                                                                }
+                                                                crate::quote_route::GateVerdict::OutOfOrder => {
+                                                                    gate_out_of_order += 1;
+                                                                }
+                                                            }
                                                         }
                                                     }
                                                 }
@@ -1651,6 +1808,7 @@ fn spawn_execution(ctx: Arc<ServerContext>) {
                                     }
                                     Err(e) => {
                                         sse_digest.stream_errors += 1;
+                                        quote_ctx.quote_route.note_current_down(true);
                                         let delay = stream_backoff.next();
                                         if let Some(suppressed) = stream_error_log.allow(&format!("{port}:{e}")) {
                                             tracing::warn!(
@@ -1675,10 +1833,55 @@ fn spawn_execution(ctx: Arc<ServerContext>) {
                                     ctp_stream = None;
                                     break;
                                 }
+                                // 强制源是最高优先级：配置热更新后必须立刻生效，
+                                // 不能等下一次断流（否则手动钉端口要等到重连才看见）。
+                                {
+                                    let route_cfg = quote_ctx.services.config().await.quote_route;
+                                    let forced = route_cfg.forced_port();
+                                    let forced_tianqin =
+                                        route_cfg.forced_kind() == Some("tianqin");
+                                    if forced_tianqin || forced.is_some_and(|p| p != port) {
+                                        tracing::warn!(
+                                            port,
+                                            forced = ?forced,
+                                            forced_tianqin,
+                                            "强制行情源已变更，关闭当前事件流并立即切换"
+                                        );
+                                        ctp_stream = None;
+                                        ctp_subscribed.clear();
+                                        break;
+                                    }
+                                }
+                                // 路由已预检通过的切换目标：只有它和当前端口不同才需要重建流。
+                                if let Some(target) = quote_ctx.quote_route.pending_target() {
+                                    if target != crate::quote_route::SourceId::Ctp(port) {
+                                        tracing::warn!(
+                                            from = %crate::quote_route::SourceId::Ctp(port),
+                                            to = %target,
+                                            "行情路由要求切换行情源，关闭当前事件流"
+                                        );
+                                        ctp_stream = None;
+                                        ctp_subscribed.clear();
+                                        break;
+                                    }
+                                }
                                 if resolve_quote_source(&quote_ctx).await != n_core::trader::QuoteSource::Ctp {
                                     ctp_stream = None;
                                     ctp_subscribed.clear();
                                     break;
+                                }
+                                if let Some(suppressed) = gate_log.allow(&format!(
+                                    "dup={gate_duplicates},ooo={gate_out_of_order}"
+                                )) {
+                                    if gate_duplicates + gate_out_of_order > 0 {
+                                        tracing::info!(
+                                            port,
+                                            duplicates = gate_duplicates,
+                                            out_of_order = gate_out_of_order,
+                                            suppressed,
+                                            "TickGate 已丢弃重复/乱序行情"
+                                        );
+                                    }
                                 }
                                 let next_plan = collect_ctp_subscriptions(&quote_ctx, &mut continuous_cache).await;
                                 contract_to_symbol = next_plan.contract_to_symbol;
@@ -3244,17 +3447,48 @@ mod quote_delivery_tests {
         );
     }
 
+    /// P1 的回归：端口顺序只由配置决定，不再有"实盘优先于 SimNow"的隐式排序。
     #[test]
-    fn ctp_port_candidates_prefer_real_broker_over_simnow_and_include_fallback() {
-        let candidates = vec![
-            (8767, "9999".to_string(), true, true),
-            (8768, "9999".to_string(), false, false),
-            (8769, "2071".to_string(), false, true),
-            (8770, "7090".to_string(), true, true),
+    fn ctp_port_order_is_configured_not_inferred_from_broker() {
+        use crate::quote_route::{ctp_port_order, PortCandidate};
+        let ports = vec![
+            PortCandidate {
+                port: 8767,
+                broker_id: "9999".into(),
+                enabled: true,
+            },
+            PortCandidate {
+                port: 8768,
+                broker_id: "9999".into(),
+                enabled: false,
+            },
+            PortCandidate {
+                port: 8769,
+                broker_id: "2071".into(),
+                enabled: true,
+            },
+            PortCandidate {
+                port: 8770,
+                broker_id: "7090".into(),
+                enabled: true,
+            },
         ];
+        // 默认配置（空 preferred_ports）且没有当前源：端口升序。
+        let cfg = n_core::config::QuoteRouteConfig::default();
+        assert_eq!(ctp_port_order(&cfg, &ports, None), vec![8767, 8769, 8770]);
+        // 当前源优先（升级不变性：重启不会换源）。
         assert_eq!(
-            super::select_ctp_port_candidates(&candidates),
-            vec![8770, 8769, 8767, 8768, 8766]
+            ctp_port_order(&cfg, &ports, Some(8770)),
+            vec![8770, 8767, 8769]
+        );
+        // 显式配置顺序严格按照配置，与 broker_id 无关，且不追加未配置的端口。
+        let configured = n_core::config::QuoteRouteConfig {
+            preferred_ports: vec![8769, 8767],
+            ..n_core::config::QuoteRouteConfig::default()
+        };
+        assert_eq!(
+            ctp_port_order(&configured, &ports, Some(8770)),
+            vec![8769, 8767]
         );
         assert_eq!(
             n_core::trader::QuoteSource::default(),

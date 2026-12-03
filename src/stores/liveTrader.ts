@@ -503,6 +503,14 @@ export const useLiveTraderStore = defineStore('liveTrader', {
         this.marketHealthLoading = false
       }
     },
+    /** 手动切换行情源：钉死到目标源并立即生效（服务端走 forced_*）。 */
+    async switchQuoteRoute(kind: 'ctp' | 'tianqin', port?: number) {
+      await api.switchQuoteRoute(kind, port)
+      // 下一次观测轮询会带回新的 route；这里不强刷，避免和 2s 轮询抢同一个请求。
+    },
+    async releaseQuoteRoute() {
+      await api.releaseQuoteRoute()
+    },
     async selectInstance(id: string) {
       if (id === this.selectedInstanceId) return
       this.selectedInstanceId = id
@@ -524,10 +532,13 @@ export const useLiveTraderStore = defineStore('liveTrader', {
       await this.refresh()
       if (this.activeTab === 'orders') await this.loadExecutionOrders()
     },
-    async instanceAction<T = any>(action: Record<string, unknown>) {
+    async instanceAction<T = any>(action: Record<string, unknown>, refreshAfterAction = true) {
       const id = this.selectedInstanceId
       const result = await api.traderInstanceRequest<T>('action', id, action)
-      if (id === this.selectedInstanceId) { await this.loadInstances(); await this.refresh() }
+      if (refreshAfterAction && id === this.selectedInstanceId) {
+        await this.loadInstances()
+        await this.refresh()
+      }
       return result
     },
     async loginSimnow(id: string, credentials: SimnowLoginInput) {
@@ -896,26 +907,35 @@ export const useLiveTraderStore = defineStore('liveTrader', {
 
     async closePosition(positionId: string, volume?: number, reason?: string, note?: string) {
       try {
+        let progress: PositionCloseProgress | undefined
         if (this.instancesSupported) {
-          await this.instanceAction({
+          const result = await this.instanceAction<{ close_progress?: PositionCloseProgress }>({
             action: 'close_position',
             position_id: positionId,
             volume,
             reason,
             note,
-          })
+          }, false)
+          progress = result?.close_progress
+          if (progress) {
+            this.closeProgress = [
+              ...this.closeProgress.filter(row => row.position_id !== positionId),
+              progress,
+            ]
+          }
         }
-        await this.refresh()
-        const blocked = this.closeProgress.find(row => row.position_id === positionId
-          && ['waiting_ack', 'cancel_unconfirmed'].includes(row.status))
-        if (blocked) {
+        const current = progress || this.closeProgress.find(row => row.position_id === positionId)
+        if (current && ['waiting_ack', 'cancel_unconfirmed'].includes(current.status)) {
           notify.warning(
-            `平仓任务已登记，但尚未报到柜台：旧委托 #${blocked.order_ref || '未知'} 仍在安全占用。请在“平仓进度”点击“核验并解除占用”。`,
-            { title: '平仓尚未报到柜台', duration: 0 },
+            `平仓请求已登记，但没有发出新报单：旧委托 #${current.order_ref || '未知'} 仍占用可平数量。请在“平仓进度”点击“核验并解除占用”。`,
+            { title: '未向柜台发出新报单', duration: 0 },
           )
+        } else if (current?.status === 'working') {
+          notify.success(`平仓委托 #${current.order_ref || '未知'} 已报到柜台，等待成交`)
         } else {
-          notify.success('平仓任务已登记；这不代表已经成交，请继续查看“平仓进度”')
+          notify.success('平仓任务已登记，系统正在等待报单条件；这不代表已经成交')
         }
+        void this.refresh()
         return true
       } catch (e: any) {
         notify.error(`平仓失败: ${e?.message || e}`)

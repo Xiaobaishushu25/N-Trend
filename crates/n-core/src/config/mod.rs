@@ -64,6 +64,8 @@ pub struct Config {
     pub ui: UiConfig,
     /// 数据源配置（天勤/新浪双轨制）
     pub data_source: DataSourceConfig,
+    /// 行情源分级与自动切换（默认 observe：只观测、不改源）
+    pub quote_route: QuoteRouteConfig,
 }
 
 impl Default for Config {
@@ -79,6 +81,7 @@ impl Default for Config {
             log: LogConfig::default(),
             ui: UiConfig::default(),
             data_source: DataSourceConfig::default(),
+            quote_route: QuoteRouteConfig::default(),
         }
     }
 }
@@ -202,6 +205,7 @@ impl Config {
             },
             ui: UiConfig::default(),
             data_source: DataSourceConfig::default(),
+            quote_route: QuoteRouteConfig::default(),
         }
     }
 }
@@ -415,6 +419,207 @@ impl Default for DataSourceConfig {
             auto_spawn_bridge: true,
             python_path: None,
         }
+    }
+}
+
+/// 行情路由模式。`§9.1` 的固定四层优先级：强制 > disabled > observe > auto。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuoteRouteMode {
+    /// 不自动切换：有强制用强制，否则按 `preferred_ports` 的确定性顺序选源。
+    Disabled,
+    /// 默认：选源规则与 `disabled` 完全相同，只额外输出"若 auto 会切到谁"的影子决策。
+    #[default]
+    Observe,
+    /// 健康检查 + 自动切换 + 风险栅栏。
+    Auto,
+}
+
+impl QuoteRouteMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Disabled => "disabled",
+            Self::Observe => "observe",
+            Self::Auto => "auto",
+        }
+    }
+}
+
+/// 行情源分级与自动切换配置。
+///
+/// 默认组合（`mode=observe` + `forced_*=空` + `preferred_ports=[]`）必须保证
+/// **升级本身不改变任何在跑的行情源**（文档 §9.3 升级不变性）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct QuoteRouteConfig {
+    /// disabled | observe | auto
+    pub mode: QuoteRouteMode,
+    /// 人工指定的 CTP 端口尝试顺序；空 = 沿用当前已生效的源。
+    pub preferred_ports: Vec<u16>,
+    /// 是否允许 SimNow（broker_id=9999）作为候选。
+    pub allow_simnow: bool,
+    /// 是否允许天勤作为候选/兜底。
+    pub allow_tianqin: bool,
+
+    /// 最高优先级强制："" | "ctp" | "tianqin"，任何 mode 都不得覆盖。
+    pub forced_source: String,
+    /// 0 = 不强制；非 0 时只允许该 CTP 端口。
+    pub forced_ctp_port: u16,
+
+    /// L1 风险关键合约覆盖率下限（硬门槛）。
+    pub key_coverage_min: f64,
+    /// L2 逐交易所覆盖率下限。
+    pub exchange_coverage_min: f64,
+    /// L3 普通合约总体覆盖率下限。
+    pub overall_coverage_min: f64,
+    /// 连续多少次采样判定失败才降级（2s/次）。
+    pub fail_threshold: u32,
+
+    /// 预检窗口。
+    pub probe_window_secs: u64,
+    /// 预检样本上限（哨兵优先保留；关键合约全量纳入，不截断）。
+    pub probe_contracts_max: usize,
+    /// 无基线时"弱合格"的绝对时间窗。
+    pub first_probe_stale_limit_secs: f64,
+
+    /// 切换提交前等待首条有效 tick 的超时。
+    pub commit_timeout_ms: u64,
+    /// 解除入场阻断前需要的连续有效 tick 数。
+    pub warmup_ticks: u32,
+
+    /// 仅约束常规迁移。
+    pub cooldown_secs: u64,
+    /// 同源反复切回的最小间隔，防抖动。
+    pub emergency_cooldown_secs: u64,
+    /// 预检失败候选的封禁时长。
+    pub blacklist_secs: u64,
+
+    /// 切换后是否保留旧源全量订阅。
+    pub hot_standby: bool,
+}
+
+impl Default for QuoteRouteConfig {
+    fn default() -> Self {
+        Self {
+            mode: QuoteRouteMode::Observe,
+            preferred_ports: Vec::new(),
+            allow_simnow: true,
+            allow_tianqin: true,
+            forced_source: String::new(),
+            forced_ctp_port: 0,
+            key_coverage_min: 1.0,
+            exchange_coverage_min: 0.9,
+            overall_coverage_min: 0.8,
+            fail_threshold: 3,
+            probe_window_secs: 5,
+            probe_contracts_max: 5,
+            first_probe_stale_limit_secs: 180.0,
+            commit_timeout_ms: 3000,
+            warmup_ticks: 2,
+            cooldown_secs: 300,
+            emergency_cooldown_secs: 60,
+            blacklist_secs: 600,
+            hot_standby: false,
+        }
+    }
+}
+
+impl QuoteRouteConfig {
+    /// 归一化后的强制源类型：`None` = 不强制，`Some("ctp"|"tianqin")`。
+    pub fn forced_kind(&self) -> Option<&'static str> {
+        match self.forced_source.trim().to_ascii_lowercase().as_str() {
+            "ctp" => Some("ctp"),
+            "tianqin" => Some("tianqin"),
+            _ => None,
+        }
+    }
+
+    /// 强制 CTP 端口（`0` = 不强制；强制天勤时端口强制让位给类型强制）。
+    pub fn forced_port(&self) -> Option<u16> {
+        if self.forced_ctp_port == 0 || self.forced_kind() == Some("tianqin") {
+            return None;
+        }
+        Some(self.forced_ctp_port)
+    }
+
+    /// 实际生效的模式：`auto` 缺少显式候选顺序时降级为 `observe`（文档 §9.2）。
+    pub fn effective_mode(&self) -> (QuoteRouteMode, Option<&'static str>) {
+        if self.mode == QuoteRouteMode::Auto
+            && self.preferred_ports.is_empty()
+            && self.forced_port().is_none()
+            && self.forced_kind() != Some("tianqin")
+        {
+            return (
+                QuoteRouteMode::Observe,
+                Some("quote_route.mode=auto 缺少 preferred_ports，已降级为 observe"),
+            );
+        }
+        (self.mode, None)
+    }
+
+    /// 启动/装载时的可读告警；空表示配置自洽。
+    pub fn validate(&self) -> Vec<String> {
+        let mut warnings = Vec::new();
+        let raw = self.forced_source.trim().to_ascii_lowercase();
+        if !raw.is_empty() && !matches!(raw.as_str(), "ctp" | "tianqin") {
+            warnings.push(format!(
+                "quote_route.forced_source=\"{}\" 无效（只支持 \"ctp\" / \"tianqin\"），已忽略",
+                self.forced_source
+            ));
+        }
+        if self.forced_ctp_port != 0 && raw == "tianqin" {
+            warnings.push("quote_route.forced_ctp_port 与 forced_source=tianqin 冲突，端口强制已忽略".into());
+        }
+        if self.mode == QuoteRouteMode::Auto && self.preferred_ports.is_empty() {
+            warnings.push("quote_route.mode=auto 缺少 preferred_ports，实际按 observe 运行".into());
+        }
+        for (name, value) in [
+            ("key_coverage_min", self.key_coverage_min),
+            ("exchange_coverage_min", self.exchange_coverage_min),
+            ("overall_coverage_min", self.overall_coverage_min),
+        ] {
+            if !(0.0..=1.0).contains(&value) {
+                warnings.push(format!("quote_route.{name}={value} 超出 [0,1]，已按边界值生效"));
+            }
+        }
+        if self.probe_window_secs == 0 {
+            warnings.push("quote_route.probe_window_secs=0 会让预检必然超时，已按 1s 生效".into());
+        }
+        if self.commit_timeout_ms == 0 {
+            warnings.push("quote_route.commit_timeout_ms=0 会禁止任何切换，已按 1000ms 生效".into());
+        }
+        if self.forced_ctp_port != 0 && !self.preferred_ports.contains(&self.forced_ctp_port) {
+            // 强制端口优先于 preferred_ports，这里只是提示配置冗余/矛盾。
+            warnings.push(format!(
+                "quote_route.forced_ctp_port={} 不在 preferred_ports 中；强制端口拥有最高优先级",
+                self.forced_ctp_port
+            ));
+        }
+        warnings
+    }
+
+    pub fn key_coverage_min(&self) -> f64 {
+        self.key_coverage_min.clamp(0.0, 1.0)
+    }
+
+    pub fn exchange_coverage_min(&self) -> f64 {
+        self.exchange_coverage_min.clamp(0.0, 1.0)
+    }
+
+    pub fn overall_coverage_min(&self) -> f64 {
+        self.overall_coverage_min.clamp(0.0, 1.0)
+    }
+
+    pub fn probe_window(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.probe_window_secs.max(1))
+    }
+
+    pub fn commit_timeout(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(self.commit_timeout_ms.max(1000))
+    }
+
+    pub fn fail_threshold(&self) -> u32 {
+        self.fail_threshold.max(1)
     }
 }
 
@@ -735,5 +940,75 @@ mod tests {
     fn imports_email_toml_defaults_when_missing() {
         let s = import_email_toml(Path::new("__missing_email.toml")).unwrap();
         assert_eq!(s.to, EmailSettings::default().to);
+    }
+
+    /// §9.3 升级不变性：默认配置的结果必须是"源不动"。
+    #[test]
+    fn quote_route_defaults_never_move_the_source() {
+        let route = QuoteRouteConfig::default();
+        assert_eq!(route.mode, QuoteRouteMode::Observe);
+        assert!(route.preferred_ports.is_empty());
+        assert_eq!(route.forced_kind(), None);
+        assert_eq!(route.forced_port(), None);
+        assert_eq!(route.effective_mode().0, QuoteRouteMode::Observe);
+        assert!(route.validate().is_empty(), "{:?}", route.validate());
+    }
+
+    #[test]
+    fn quote_route_auto_without_candidates_degrades_to_observe() {
+        let mut route = QuoteRouteConfig {
+            mode: QuoteRouteMode::Auto,
+            ..QuoteRouteConfig::default()
+        };
+        let (mode, reason) = route.effective_mode();
+        assert_eq!(mode, QuoteRouteMode::Observe);
+        assert!(reason.is_some());
+        assert!(!route.validate().is_empty());
+
+        // 强制端口本身就是显式候选顺序，auto 可以保留。
+        route.forced_ctp_port = 8766;
+        assert_eq!(route.effective_mode().0, QuoteRouteMode::Auto);
+
+        // 显式 preferred_ports 同理。
+        route.forced_ctp_port = 0;
+        route.preferred_ports = vec![8769, 8766];
+        assert_eq!(route.effective_mode().0, QuoteRouteMode::Auto);
+    }
+
+    #[test]
+    fn quote_route_forced_source_and_port_precedence() {
+        let mut route = QuoteRouteConfig {
+            forced_source: "CTP".into(),
+            forced_ctp_port: 8770,
+            ..QuoteRouteConfig::default()
+        };
+        assert_eq!(route.forced_kind(), Some("ctp"));
+        assert_eq!(route.forced_port(), Some(8770));
+
+        // 强制天勤时端口强制让位给类型强制。
+        route.forced_source = "tianqin".into();
+        assert_eq!(route.forced_kind(), Some("tianqin"));
+        assert_eq!(route.forced_port(), None);
+        assert!(!route.validate().is_empty());
+
+        // 无效取值被忽略而非静默生效。
+        route.forced_source = "ctp-typo".into();
+        assert_eq!(route.forced_kind(), None);
+        assert!(route.validate().iter().any(|w| w.contains("无效")));
+    }
+
+    #[test]
+    fn quote_route_roundtrips_through_json() {
+        let mut config = Config::default();
+        config.quote_route.mode = QuoteRouteMode::Auto;
+        config.quote_route.preferred_ports = vec![8766, 8770];
+        config.quote_route.hot_standby = true;
+        let json = serde_json::to_string(&config).unwrap();
+        let back: Config = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.quote_route.mode, QuoteRouteMode::Auto);
+        assert_eq!(back.quote_route.preferred_ports, vec![8766, 8770]);
+        assert!(back.quote_route.hot_standby);
+        assert_eq!(back.quote_route.probe_window_secs, 5);
+        assert_eq!(back.quote_route.first_probe_stale_limit_secs, 180.0);
     }
 }

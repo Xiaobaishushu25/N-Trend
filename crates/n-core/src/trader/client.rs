@@ -131,6 +131,86 @@ mod tests {
         assert!(matches!(second, CtpMarketEvent::Gap { ref reason, .. } if reason == "ring_buffer_overflow"));
         server.join().unwrap();
     }
+
+    /// 旧桥（无 capability / instruments）必须仍能解析，并降级为 legacy。
+    #[test]
+    fn legacy_health_without_telemetry_stays_compatible() {
+        let json = r#"{
+            "connected": true, "logged_in": true, "stream_id": "s1",
+            "latest_seq_id": 42, "buffer_size": 3, "subscribed_count": 2,
+            "subscribed": ["rb2701", "MA701"], "last_tick_time": 1763015400.5
+        }"#;
+        let health: CtpMarketHealth = serde_json::from_str(json).unwrap();
+        assert_eq!(health.capability, Capability::Legacy);
+        assert!(health.instruments.is_empty());
+        assert!(!health.has_telemetry());
+    }
+
+    #[test]
+    fn full_health_carries_per_instrument_telemetry() {
+        let json = r#"{
+            "connected": true, "logged_in": true, "stream_id": "s1",
+            "latest_seq_id": 12345, "buffer_size": 3, "subscribed_count": 2,
+            "subscribed": ["rb2701", "MA701"], "last_tick_time": 1796220799.1,
+            "capability": "full",
+            "instruments": [
+                {"id": "rb2701", "exchange": "SHFE", "subscribed_at": 1796220700.1,
+                 "last_recv_at": 1796220799.1, "last_exchange_ts": 1796220795.3,
+                 "last_volume": 80101.0, "last_price": 3079.0, "seq": 12340, "count": 218},
+                {"id": "MA701", "exchange": "CZCE", "subscribed_at": 1796220700.1,
+                 "last_recv_at": 1796220700.2, "last_exchange_ts": 1796219700.0,
+                 "last_volume": 0.0, "last_price": 2100.0, "seq": 12341, "count": 1}
+            ]
+        }"#;
+        let health: CtpMarketHealth = serde_json::from_str(json).unwrap();
+        assert_eq!(health.capability, Capability::Full);
+        assert!(health.has_telemetry());
+        let rb = health.instrument("RB2701").unwrap();
+        assert_eq!(rb.exchange, "SHFE");
+        assert_eq!(rb.count, 218);
+        assert!(rb.touched_since_subscribe());
+
+        // 陈旧缓存：订阅后只推过 1 条，交易所时间停在订阅前。
+        let stale = health.instrument("MA701").unwrap();
+        assert!(stale.last_recv_at > stale.subscribed_at);
+        assert!(stale.last_exchange_ts < stale.subscribed_at);
+
+        // 未知能力值不能被当成 full。
+        let unknown: CtpMarketHealth =
+            serde_json::from_str(&json.replace("\"full\"", "\"turbo\"")).unwrap();
+        assert_eq!(unknown.capability, Capability::Legacy);
+    }
+
+    #[test]
+    fn advanced_since_requires_sequence_and_exchange_time_progress() {
+        let base = InstrumentHealth {
+            id: "RB2701".into(),
+            subscribed_at: 100.0,
+            last_recv_at: 100.5,
+            last_exchange_ts: 99.0,
+            last_volume: 10.0,
+            last_price: 3000.0,
+            seq: 10,
+            count: 1,
+            ..InstrumentHealth::default()
+        };
+        // 只有本地接收时间前进：陈旧快照重推，不算有效新行情。
+        let only_recv = InstrumentHealth {
+            last_recv_at: 130.0,
+            ..base.clone()
+        };
+        assert!(!only_recv.advanced_since(&base));
+        // 交易所时间前进了才算。
+        let fresh = InstrumentHealth {
+            count: 2,
+            seq: 11,
+            last_recv_at: 131.0,
+            last_exchange_ts: 130.0,
+            last_volume: 12.0,
+            ..base.clone()
+        };
+        assert!(fresh.advanced_since(&base));
+    }
 }
 
 fn trim_ascii_bytes(slice: &[u8]) -> &[u8] {
@@ -253,6 +333,89 @@ pub struct CtpMarketBatch {
     pub events: Vec<CtpMarketEvent>,
 }
 
+/// 行情桥接的遥测能力。
+///
+/// 旧桥只返回全局 `last_tick_time`，无法区分"哪个合约没有行情"；
+/// 这样的源可以展示，但**禁止被自动选为新源**（文档 §8.1）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Capability {
+    /// 无逐合约遥测（旧进程）。
+    #[default]
+    Legacy,
+    /// 有逐合约遥测，可参与自动选择。
+    Full,
+}
+
+impl Capability {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Legacy => "legacy",
+            Self::Full => "full",
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Capability {
+    /// 未知取值一律降级为 `Legacy`：新桥加字段不能把旧客户端连带搞崩，
+    /// 也不能让一个没被验证过的能力值冒充 `full`。
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = Option::<String>::deserialize(deserializer)?;
+        Ok(match raw.as_deref() {
+            Some(value) if value.eq_ignore_ascii_case("full") => Self::Full,
+            _ => Self::Legacy,
+        })
+    }
+}
+
+/// 桥接侧逐合约遥测（文档 §3.3 / §8.1）。
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct InstrumentHealth {
+    /// 合约代码（大写敏感，比较时统一转大写）。
+    #[serde(default, alias = "instrument_id")]
+    pub id: String,
+    #[serde(default)]
+    pub exchange: String,
+    /// 本地订阅时刻；基线判定的起点。
+    #[serde(default)]
+    pub subscribed_at: f64,
+    /// 本地接收时刻。
+    #[serde(default)]
+    pub last_recv_at: f64,
+    /// 交易所时间戳。
+    #[serde(default)]
+    pub last_exchange_ts: f64,
+    #[serde(default)]
+    pub last_volume: f64,
+    #[serde(default)]
+    pub last_price: f64,
+    /// 该合约最后一次出现的全局 seq。
+    #[serde(default)]
+    pub seq: u64,
+    /// 订阅以来累计 tick 数。
+    #[serde(default)]
+    pub count: u64,
+}
+
+impl InstrumentHealth {
+    /// 比 `older` 是否是一次"有效新行情"（R1 序号前进 ∧ R2 交易所时间前进）。
+    ///
+    /// 只比"同一合约的上一份状态"，不与本机时钟对时（文档 §3.4）。
+    pub fn advanced_since(&self, older: &InstrumentHealth) -> bool {
+        self.count > older.count
+            && self.last_exchange_ts > older.last_exchange_ts
+            && self.seq >= older.seq
+    }
+
+    /// 订阅之后是否有过 tick（用于区分"从未收到"与"最后一次在何时"）。
+    pub fn touched_since_subscribe(&self) -> bool {
+        self.count > 0 && self.last_recv_at >= self.subscribed_at
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CtpMarketHealth {
     pub connected: bool,
@@ -263,6 +426,26 @@ pub struct CtpMarketHealth {
     pub subscribed_count: usize,
     pub subscribed: Vec<String>,
     pub last_tick_time: f64,
+    /// 缺省（旧桥）→ `Legacy`：只能展示，不能成为切换目标。
+    #[serde(default)]
+    pub capability: Capability,
+    /// 逐合约遥测；`capability=legacy` 时为空。
+    #[serde(default)]
+    pub instruments: Vec<InstrumentHealth>,
+}
+
+impl CtpMarketHealth {
+    pub fn instrument(&self, contract: &str) -> Option<&InstrumentHealth> {
+        let wanted = contract.trim().to_ascii_uppercase();
+        self.instruments
+            .iter()
+            .find(|row| row.id.eq_ignore_ascii_case(&wanted))
+    }
+
+    /// 是否具备参与自动路由的遥测能力。
+    pub fn has_telemetry(&self) -> bool {
+        self.capability == Capability::Full
+    }
 }
 
 pub struct CtpMarketEventStream {

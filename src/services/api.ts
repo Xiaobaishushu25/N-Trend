@@ -245,6 +245,16 @@ export const api = {
 
   // ---- Live Trader ----
   traderInstanceRequest: <T = any>(operation: string, instanceId?: string, payload?: unknown) => invoke<T>('trader_instance_request', { operation, instanceId, payload }),
+  /** 手动切换并钉死行情源（写入 forced_source / forced_ctp_port，立即生效）。 */
+  switchQuoteRoute: (kind: 'ctp' | 'tianqin', port?: number) =>
+    invoke<{ accepted: boolean; queued: boolean; target: import('../types').MarketRouteSource }>(
+      'trader_instance_request',
+      { operation: 'quote_route_switch', instanceId: 'default', payload: { kind, port: kind === 'ctp' ? port : null } },
+    ),
+  /** 解除手动绑定，回到 mode 决定的选源规则。 */
+  releaseQuoteRoute: () =>
+    invoke<{ released: boolean }>('trader_instance_request',
+      { operation: 'quote_route_release', instanceId: 'default', payload: {} }),
   getTraderStatus: () => invoke<{ health: CtpHealth; config: ExecutionConfig }>('get_trader_status'),
   getTraderSnapshot: () => invoke<import('../types').LiveTraderSnapshot>('get_trader_snapshot'),
   getExecutionOrders: (page = 1, pageSize = 20) =>

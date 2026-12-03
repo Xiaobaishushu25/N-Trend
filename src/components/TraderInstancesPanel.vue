@@ -3,7 +3,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useMessage } from 'naive-ui'
 import { api } from '../services/api'
 import { useLiveTraderStore } from '../stores/liveTrader'
-import type { CtpConnectionSettings, ExecutionConfig, LiveTraderSnapshot, StrategyDefinition, TraderInstanceRow } from '../types'
+import type { CtpConnectionSettings, ExecutionConfig, LiveTraderSnapshot, MarketRouteCandidate, MarketRouteSource, StrategyDefinition, TraderInstanceRow } from '../types'
 import SimnowLoginFields from './SimnowLoginFields.vue'
 import { emptySimnowLogin, ctpConnectionLabel } from '../utils/simnow'
 import { formatAge, formatClock, liveAge, marketState, marketTooltip } from '../utils/marketFeed'
@@ -48,6 +48,126 @@ const marketRouteHint = computed(() => {
   if (!route?.port || !own || route.port === own) return ''
   return `全局执行行情流由 ${route.port} 供数`
 })
+
+// ── 行情路由：全自动切换默认关闭（observe 只输出影子决策），手动切换=钉死到某个源 ──
+const ROUTE_STATE_TEXT: Record<string, string> = {
+  idle: '空闲',
+  active: '正常',
+  degraded: '已降级',
+  switching: '切换中',
+  fallback_tianqin: '天勤兜底',
+  alert_only: '仅告警',
+}
+const ROUTE_MODE_TEXT: Record<string, string> = {
+  disabled: '不自动切换',
+  observe: '影子观测',
+  auto: '自动切换',
+}
+const routeInfo = computed(() => trader.marketHealth?.route ?? null)
+const routeStateText = computed(() => ROUTE_STATE_TEXT[routeInfo.value?.state || ''] || (routeInfo.value?.state || '—'))
+const routeModeText = computed(() => ROUTE_MODE_TEXT[routeInfo.value?.mode || ''] || '')
+const routeTone = computed(() => {
+  const state = routeInfo.value?.state
+  if (routeInfo.value?.down) return 'bad'
+  if (state === 'active') return 'ok'
+  if (state === 'switching' || state === 'fallback_tianqin') return 'warn'
+  if (state === 'degraded' || state === 'alert_only') return 'bad'
+  return 'idle'
+})
+const routeForced = computed(() => {
+  const route = routeInfo.value
+  if (!route) return false
+  return (route.forced_source || '').trim() !== '' || (route.forced_ctp_port || 0) !== 0
+})
+const routeForcedText = computed(() => {
+  const route = routeInfo.value
+  if (!route || !routeForced.value) return ''
+  if (route.forced_source === 'tianqin') return '手动绑定：天勤'
+  return route.forced_ctp_port ? `手动绑定：${route.forced_ctp_port}` : '手动绑定'
+})
+const routeBlocked = computed(() => routeInfo.value?.blocked_contracts || [])
+const routeCandidates = computed(() => (routeInfo.value?.candidates || []).filter(c => Boolean(c?.source)))
+const routeExchangePairs = computed(
+  () => Object.entries(routeInfo.value?.coverage?.by_exchange || {}) as Array<[string, number]>,
+)
+const routeBusy = ref(false)
+const routeNotice = ref('')
+
+function routeSourceLabel(source?: MarketRouteSource | null): string {
+  if (!source) return '—'
+  return source.kind === 'tianqin' ? '天勤' : `CTP ${source.port ?? '?'}`
+}
+function candidateKey(candidate: MarketRouteCandidate): string {
+  return candidate.source.kind === 'ctp' ? `ctp:${candidate.source.port}` : 'tianqin'
+}
+function isActiveSource(candidate: MarketRouteCandidate): boolean {
+  const route = routeInfo.value
+  if (!route || route.source !== candidate.source.kind) return false
+  return candidate.source.kind === 'ctp' ? route.port === candidate.source.port : true
+}
+function candidateHint(candidate: MarketRouteCandidate): string {
+  if (isActiveSource(candidate)) return '当前正在供数'
+  if (!candidate.eligible) {
+    const reason = candidate.reason || 'ineligible'
+    const text: Record<string, string> = {
+      capability_legacy: '旧桥没有逐合约遥测（重启桥接后可用）',
+      disconnected: '未连接',
+      not_logged_in: '未登录',
+      blacklisted: '预检失败被临时封禁',
+      unreachable: '不可达',
+    }
+    return text[reason] || reason
+  }
+  return candidate.probe_coverage != null
+    ? `预检覆盖 ${Math.round(candidate.probe_coverage * 100)}%`
+    : '可切换'
+}
+function pct(value?: number | null): string {
+  return value == null || !Number.isFinite(value) ? '—' : `${Math.round(value * 100)}%`
+}
+async function switchRoute(candidate: MarketRouteCandidate) {
+  if (routeBusy.value || isActiveSource(candidate)) return
+  const label = routeSourceLabel(candidate.source)
+  const confirmed = await confirmAction({
+    title: '手动切换行情源',
+    type: 'info',
+    content: `将把全局执行行情流钉死到 ${label} 并立即切换。自动路由的冷却与封禁对此不生效；连不上或没有新行情的候选会在提交阶段被放弃。`,
+    positiveText: '切换',
+  })
+  if (!confirmed) return
+  routeBusy.value = true
+  routeNotice.value = ''
+  try {
+    await trader.switchQuoteRoute(candidate.source.kind, candidate.source.port)
+    routeNotice.value = `已提交切换到 ${label}，等待首条新行情`
+    message?.success(`已提交切换到 ${label}`)
+  } catch (e) {
+    error.value = formatErrorMessage(e)
+  } finally {
+    routeBusy.value = false
+  }
+}
+async function releaseRoute() {
+  if (routeBusy.value) return
+  const confirmed = await confirmAction({
+    title: '解除手动绑定',
+    type: 'info',
+    content: '将清空 forced_source / forced_ctp_port，行情源回到配置的 mode 规则（observe 不自动切，auto 恢复自动判定）。',
+    positiveText: '解除',
+  })
+  if (!confirmed) return
+  routeBusy.value = true
+  routeNotice.value = ''
+  try {
+    await trader.releaseQuoteRoute()
+    routeNotice.value = '已解除手动绑定'
+    message?.success('已解除手动绑定')
+  } catch (e) {
+    error.value = formatErrorMessage(e)
+  } finally {
+    routeBusy.value = false
+  }
+}
 /** 标签页上的小圆点：一眼看出哪个实例的行情停了。 */
 const marketByInstance = computed(() => {
   const map = new Map<string, { tone: string; label: string; tip: string }>()
@@ -1007,6 +1127,72 @@ watch(
         </template>
         <span v-if="marketRouteHint" class="market-strip-warn">{{ marketRouteHint }}</span>
         <span v-if="trader.marketHealthError" class="market-strip-warn">观测中断：{{ trader.marketHealthError }}</span>
+      </div>
+
+      <!-- 行情路由：全局单流由谁供数、健康判定结论、以及手动切换（钉死到某个源） -->
+      <div v-if="selected && routeInfo" class="route-panel" :class="`is-${routeTone}`" role="status">
+        <div class="route-line">
+          <strong class="route-title">行情路由</strong>
+          <span class="route-badge">{{ routeStateText }}</span>
+          <span v-if="routeModeText" class="route-dim">{{ routeModeText }}</span>
+          <span v-if="routeInfo.epoch != null" class="route-dim">epoch {{ routeInfo.epoch }}</span>
+          <span class="route-source">当前 {{ routeSourceLabel(routeInfo.source_id || { kind: routeInfo.source as 'ctp' | 'tianqin', port: routeInfo.port ?? undefined }) }}</span>
+          <span v-if="routeForcedText" class="route-forced">{{ routeForcedText }}</span>
+          <span v-if="routeInfo.down" class="route-warn">当前源断流</span>
+          <span v-else-if="routeInfo.shadow_target" class="route-shadow">auto 会切到 {{ routeSourceLabel(routeInfo.shadow_target) }}</span>
+          <span v-if="routeInfo.pending_target" class="route-shadow">待提交 {{ routeInfo.pending_target }}</span>
+          <span v-if="routeInfo.failures != null && (routeInfo.fail_threshold || 0) > 0" class="route-dim">
+            失败 {{ routeInfo.failures }}/{{ routeInfo.fail_threshold }}
+          </span>
+          <button
+            v-if="routeForced"
+            type="button"
+            class="route-btn"
+            :disabled="routeBusy"
+            title="清空 forced_source / forced_ctp_port，回到配置的 mode 规则"
+            @click="releaseRoute"
+          >
+            解除手动绑定
+          </button>
+        </div>
+
+        <div v-if="routeInfo.coverage?.known" class="route-line route-coverage">
+          <span>L1 <b class="font-num">{{ pct(routeInfo.coverage.l1) }}</b></span>
+          <span>L3 <b class="font-num">{{ pct(routeInfo.coverage.l3) }}</b></span>
+          <span v-for="[exchange, ratio] in routeExchangePairs" :key="exchange">
+            {{ exchange }} <b class="font-num">{{ pct(ratio) }}</b>
+          </span>
+          <span v-if="routeInfo.coverage.stale_only" class="route-warn">全是陈旧快照</span>
+          <span v-else-if="routeInfo.coverage.warming" class="route-dim">建立基线中</span>
+        </div>
+        <div v-else-if="routeInfo.coverage" class="route-line route-dim">当前源没有逐合约遥测（天勤 / 旧桥），不做覆盖判定</div>
+
+        <div v-if="routeBlocked.length" class="route-line route-warn">
+          阻断新增开仓：{{ routeBlocked.join('、') }}
+        </div>
+
+        <div class="route-line route-candidates">
+          <span class="route-dim">候选</span>
+          <button
+            v-for="candidate in routeCandidates"
+            :key="candidateKey(candidate)"
+            type="button"
+            class="route-chip"
+            :class="{
+              'is-active': isActiveSource(candidate),
+              'is-blocked': !candidate.eligible && !isActiveSource(candidate),
+            }"
+            :disabled="routeBusy || isActiveSource(candidate) || !candidate.eligible"
+            :title="candidateHint(candidate)"
+            @click="switchRoute(candidate)"
+          >
+            {{ routeSourceLabel(candidate.source) }}
+            <em v-if="isActiveSource(candidate)">当前</em>
+            <em v-else-if="candidate.probe_coverage != null">{{ pct(candidate.probe_coverage) }}</em>
+            <em v-else-if="!candidate.eligible">不可用</em>
+          </button>
+          <span v-if="routeNotice" class="route-dim">{{ routeNotice }}</span>
+        </div>
       </div>
 
       <!-- 实例消息反馈横条（仅挂靠当前实例自身的操作提示） -->
@@ -2016,6 +2202,124 @@ watch(
 .market-strip-warn {
   color: #b91c1c;
   font-weight: 600;
+}
+
+/* 行情路由观测与手动切换 */
+.route-panel {
+  margin-top: 6px;
+  padding: 6px 10px;
+  border-radius: 6px;
+  font-size: 11.5px;
+  line-height: 1.8;
+  border: 1px solid #e2e8f0;
+  background: #f8fafc;
+  color: #475569;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.route-panel.is-ok {
+  background: #f0fdf4;
+  border-color: #bbf7d0;
+  color: #166534;
+}
+.route-panel.is-warn {
+  background: #fffbeb;
+  border-color: #fde68a;
+  color: #92400e;
+}
+.route-panel.is-bad {
+  background: #fef2f2;
+  border-color: #fecaca;
+  color: #991b1b;
+}
+.route-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+.route-title {
+  font-weight: 600;
+}
+.route-badge {
+  padding: 0 6px;
+  border-radius: 999px;
+  background: rgba(15, 23, 42, 0.08);
+  font-weight: 600;
+}
+.route-dim {
+  opacity: 0.72;
+}
+.route-source {
+  font-weight: 600;
+}
+.route-forced {
+  padding: 0 6px;
+  border-radius: 999px;
+  border: 1px dashed currentColor;
+  font-weight: 600;
+}
+.route-warn {
+  color: #b91c1c;
+  font-weight: 600;
+}
+.route-shadow {
+  opacity: 0.85;
+  font-style: italic;
+}
+.route-coverage b {
+  font-weight: 600;
+}
+.route-candidates {
+  gap: 6px;
+}
+.route-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 8px;
+  border-radius: 999px;
+  border: 1px solid #cbd5e1;
+  background: #fff;
+  color: inherit;
+  font-size: 11px;
+  cursor: pointer;
+}
+.route-chip em {
+  font-style: normal;
+  opacity: 0.7;
+}
+.route-chip:hover:not(:disabled) {
+  border-color: #2563eb;
+  color: #1d4ed8;
+}
+.route-chip.is-active {
+  border-color: #16a34a;
+  color: #166534;
+  font-weight: 600;
+  cursor: default;
+}
+.route-chip.is-blocked {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+.route-chip:disabled {
+  cursor: default;
+}
+.route-btn {
+  margin-left: auto;
+  padding: 1px 8px;
+  border-radius: 999px;
+  border: 1px solid currentColor;
+  background: transparent;
+  color: inherit;
+  font-size: 11px;
+  cursor: pointer;
+}
+.route-btn:disabled {
+  opacity: 0.5;
+  cursor: default;
 }
 
 /* 按钮基础风格 */
