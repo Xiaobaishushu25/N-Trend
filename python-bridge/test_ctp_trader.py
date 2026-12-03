@@ -394,7 +394,7 @@ class QueryTests(unittest.TestCase):
         try:
             request = urllib.request.Request(
                 f"http://127.0.0.1:{server.server_address[1]}/order/submissions/query",
-                data=json.dumps({"order_refs": ["101", "102", "999"]}).encode(),
+                data=json.dumps({"order_refs": ["99", "101", "102", "999"]}).encode(),
                 headers={"Content-Type": "application/json"}, method="POST")
             with urllib.request.urlopen(request, timeout=2) as response:
                 result = json.load(response)
@@ -403,6 +403,7 @@ class QueryTests(unittest.TestCase):
             self.assertTrue(result["records"]["101"]["covered"])
             self.assertTrue(result["records"]["102"]["found"])
             self.assertFalse(result["records"]["999"]["covered"])
+            self.assertTrue(result["records"]["99"]["predates_journal"])
         finally:
             server.shutdown()
             server.server_close()

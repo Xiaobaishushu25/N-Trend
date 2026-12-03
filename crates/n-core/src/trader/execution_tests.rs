@@ -2324,6 +2324,7 @@ async fn unknown_close_reconciliation_requires_journal_broker_and_position_proof
     let mut proof = SubmissionJournalRecord {
         found: false,
         covered: false,
+        predates_journal: false,
         result: None,
     };
     assert!(engine
@@ -2332,9 +2333,11 @@ async fn unknown_close_reconciliation_requires_journal_broker_and_position_proof
         .unwrap_err()
         .to_string()
         .contains("范围未覆盖"));
-    proof.covered = true;
+    proof.predates_journal = true;
+    let mut next_day_snapshot = snapshot.clone();
+    next_day_snapshot["health"]["trading_day"] = json!("20261017");
     assert!(engine
-        .reconcile_unknown_submission(&reference, &snapshot, &proof, 10)
+        .reconcile_unknown_submission(&reference, &next_day_snapshot, &proof, 10)
         .await
         .unwrap());
     let state = engine.state.lock().await;
@@ -2343,7 +2346,7 @@ async fn unknown_close_reconciliation_requires_journal_broker_and_position_proof
         ExecutionState::close_reservation(&state.orders.condition_progress(), &id),
         0
     );
-    assert!(state.orders[&reference].note.contains("确认原报单未到柜台"));
+    assert!(state.orders[&reference].note.contains("跨日对账核销"));
 }
 
 #[tokio::test]

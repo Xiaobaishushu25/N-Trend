@@ -1033,6 +1033,8 @@ class CtpTraderManager(tdapi.CThostFtdcTraderSpi):
                     # larger gaps may indicate a replaced/reset journal.
                     "covered": numeric is not None and lower is not None
                     and lower <= numeric <= upper + 100,
+                    "predates_journal": numeric is not None and lower is not None
+                    and numeric < lower,
                     "result": record.get("result") if record else None,
                 }
             return {

@@ -2259,10 +2259,6 @@ impl ExecutionEngine {
     ) -> Result<bool> {
         anyhow::ensure!(journal_count > 0, "桥接报单日志为空，不能安全核销");
         anyhow::ensure!(!journal.found, "桥接报单日志存在该委托，不能按未发送核销");
-        anyhow::ensure!(
-            journal.covered,
-            "桥接报单日志范围未覆盖该委托编号，不能安全核销"
-        );
         let health = &snapshot["health"];
         anyhow::ensure!(
             health["ready"].as_bool().unwrap_or(false)
@@ -2350,15 +2346,33 @@ impl ExecutionEngine {
             })
             .map(|raw| raw["position"].as_i64().unwrap_or_default() as i32)
             .sum();
+        let current_day = health["trading_day"].as_str().unwrap_or("");
+        let stale_before_journal = journal.predates_journal
+            && !current_day.is_empty()
+            && !order.trading_day.is_empty()
+            && normalize_date_key(current_day) > normalize_date_key(&order.trading_day);
         anyhow::ensure!(
-            actual >= expected && expected > 0,
-            "柜台持仓已少于托管持仓，可能存在未回报成交，禁止核销"
+            journal.covered || stale_before_journal,
+            "桥接报单日志范围未覆盖该委托编号，且委托尚未跨交易日，不能安全核销"
+        );
+        anyhow::ensure!(
+            expected > 0
+                && if stale_before_journal {
+                    actual == expected
+                } else {
+                    actual >= expected
+                },
+            "柜台持仓与托管持仓不一致，可能存在未回报成交或外部交易，禁止核销"
         );
 
         let order = s.orders.get_mut(reference).unwrap();
         order.phase = OrderPhase::Rejected;
         order.cancel_attempts = 0;
-        order.note = "对账核销：桥接持久化日志无此委托，最新柜台订单/成交也无记录，且持仓未减少；确认原报单未到柜台，已解除防重复占用".into();
+        order.note = if stale_before_journal {
+            "跨日对账核销：委托早于当前桥接日志，最新柜台订单/成交无此记录，且柜台持仓与全部托管持仓完全一致；确认旧报单未形成成交，已解除防重复占用".into()
+        } else {
+            "对账核销：桥接持久化日志无此委托，最新柜台订单/成交也无记录，且持仓未减少；确认原报单未到柜台，已解除防重复占用".into()
+        };
         s.record_order_update(reference);
         self.save(&mut s)?;
         tracing::warn!(

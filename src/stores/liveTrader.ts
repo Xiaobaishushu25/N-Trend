@@ -905,8 +905,17 @@ export const useLiveTraderStore = defineStore('liveTrader', {
             note,
           })
         }
-        notify.success('平仓任务已登记；这不代表柜台已接收或已经成交，请查看“平仓进度”')
         await this.refresh()
+        const blocked = this.closeProgress.find(row => row.position_id === positionId
+          && ['waiting_ack', 'cancel_unconfirmed'].includes(row.status))
+        if (blocked) {
+          notify.warning(
+            `平仓任务已登记，但尚未报到柜台：旧委托 #${blocked.order_ref || '未知'} 仍在安全占用。请在“平仓进度”点击“核验并解除占用”。`,
+            { title: '平仓尚未报到柜台', duration: 0 },
+          )
+        } else {
+          notify.success('平仓任务已登记；这不代表已经成交，请继续查看“平仓进度”')
+        }
         return true
       } catch (e: any) {
         notify.error(`平仓失败: ${e?.message || e}`)

@@ -233,6 +233,8 @@ pub struct OrderInsertResponse {
 pub struct SubmissionJournalRecord {
     pub found: bool,
     pub covered: bool,
+    #[serde(default)]
+    pub predates_journal: bool,
     pub result: Option<OrderInsertResponse>,
 }
 

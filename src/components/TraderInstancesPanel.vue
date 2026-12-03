@@ -1127,7 +1127,7 @@ watch(
       </div>
 
       <!-- 弹窗设计：创建 / 登录 / 配置 / 重命名 / 删除 -->
-      <div v-if="dialog" class="modal-backdrop" @click.self="!busy && (dialog = null)">
+      <div v-if="dialog" class="modal-backdrop">
         <form class="instance-dialog" @submit.prevent="dialog === 'create' ? create() : dialog === 'login' ? login() : dialog === 'rename' ? commitRename() : dialog === 'delete' ? deleteInstance() : save()">
           <div class="dialog-header">
             <h3>{{ dialog === 'create' ? '创建策略实例' : dialog === 'login' ? (simnow.broker_id === '9999' || (!simnow.broker_id && loginSelected?.account.broker_id === '9999') ? 'SimNow 仿真账户登录' : 'CTP 账户登录 / 认证配置') : dialog === 'rename' ? '重命名策略实例' : dialog === 'delete' ? '删除策略实例' : '配置策略与执行参数' }}</h3>

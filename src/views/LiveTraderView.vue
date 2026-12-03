@@ -21,8 +21,6 @@ import {
   NPagination,
   NPopconfirm,
   NPopover,
-  NRadioGroup,
-  NRadioButton,
   NSelect,
   NSpin,
   NTag,
@@ -2703,81 +2701,97 @@ function getSlippageInfo(fillPrice: number, plannedPrice?: number | null, direct
       v-model:show="showManualCloseModal"
       preset="card"
       title="主观手动平仓"
-      style="width: 480px; max-width: 90vw;"
+      style="width: 480px; max-width: 92vw; border-radius: 12px;"
+      :header-style="{ padding: '16px 20px 12px', borderBottom: '1px solid #f1f5f9' }"
+      :content-style="{ padding: '16px 20px 20px' }"
       :bordered="false"
       size="medium"
     >
-      <div v-if="manualCloseTarget" class="manual-close-form">
+      <div v-if="manualCloseTarget" class="manual-close-form manual-close-modal-body">
         <div class="modal-info-bar">
-          <span class="info-name">{{ getInstrumentName(manualCloseTarget.instrument_id) }}</span>
-          <span class="info-code">({{ manualCloseTarget.instrument_id }})</span>
-          <n-tag size="small" :type="manualCloseTarget.direction === 'buy' || manualCloseTarget.direction === 'up' ? 'error' : 'success'">
-            {{ dirLabel(manualCloseTarget.direction) }}
-          </n-tag>
-          <span class="info-hold">在手 {{ manualCloseMaxVolume }} 手</span>
+          <div class="info-left">
+            <span class="info-name">{{ getInstrumentName(manualCloseTarget.instrument_id) }}</span>
+            <span class="info-code">{{ manualCloseTarget.instrument_id }}</span>
+            <n-tag
+              size="small"
+              round
+              :bordered="false"
+              :type="manualCloseTarget.direction === 'buy' || manualCloseTarget.direction === 'up' ? 'error' : 'success'"
+            >
+              {{ dirLabel(manualCloseTarget.direction) }}
+            </n-tag>
+          </div>
+          <span class="info-hold-pill">在手 {{ manualCloseMaxVolume }} 手</span>
         </div>
 
         <div class="form-row">
-          <label class="form-lbl">平仓手数：</label>
+          <label class="form-lbl">平仓手数</label>
           <div class="form-field flex-row">
             <n-input-number
               v-model:value="manualCloseVolume"
               :min="1"
               :max="manualCloseMaxVolume"
-              size="small"
-              style="width: 130px;"
+              size="medium"
+              style="width: 148px;"
             />
-            <n-button
-              v-if="manualCloseMaxVolume > 1"
-              size="small"
-              quaternary
-              type="primary"
-              @click="manualCloseVolume = 1"
-            >
-              平 1 手
-            </n-button>
-            <n-button
-              v-if="manualCloseMaxVolume > 1"
-              size="small"
-              quaternary
-              type="warning"
-              @click="manualCloseVolume = manualCloseMaxVolume"
-            >
-              全部平仓
-            </n-button>
+            <template v-if="manualCloseMaxVolume > 1">
+              <button
+                type="button"
+                class="quick-vol-btn"
+                :class="{ 'is-active': manualCloseVolume === 1 }"
+                @click="manualCloseVolume = 1"
+              >
+                平 1 手
+              </button>
+              <button
+                type="button"
+                class="quick-vol-btn is-warning"
+                :class="{ 'is-active': manualCloseVolume === manualCloseMaxVolume }"
+                @click="manualCloseVolume = manualCloseMaxVolume"
+              >
+                全部平仓
+              </button>
+            </template>
+            <span v-else class="vol-hint">当前仅持仓 1 手</span>
           </div>
         </div>
 
         <div class="form-row">
-          <label class="form-lbl">出场原因：</label>
+          <label class="form-lbl">出场原因</label>
           <div class="form-field">
-            <n-radio-group v-model:value="manualCloseReasonTag" size="small">
-              <n-radio-button
+            <div class="reason-chip-grid" role="radiogroup" aria-label="出场原因">
+              <button
                 v-for="tag in manualCloseReasonTags"
                 :key="tag"
-                :value="tag"
+                type="button"
+                role="radio"
+                :aria-checked="manualCloseReasonTag === tag"
+                class="reason-chip"
+                :class="{ 'is-active': manualCloseReasonTag === tag }"
+                @click="manualCloseReasonTag = tag"
               >
                 {{ tag }}
-              </n-radio-button>
-            </n-radio-group>
+              </button>
+            </div>
           </div>
         </div>
 
         <div class="form-row">
-          <label class="form-lbl">详细说明：</label>
+          <label class="form-lbl">详细说明</label>
           <div class="form-field">
             <n-input
               v-model:value="manualCloseNote"
               type="textarea"
               placeholder="可输入具体复盘思考或操作原因（如：周末避险、盘面异动等）..."
-              :rows="3"
+              :autosize="{ minRows: 3, maxRows: 5 }"
             />
           </div>
         </div>
 
-        <div class="modal-actions">
-          <n-button @click="showManualCloseModal = false">取消</n-button>
+        <div class="modal-actions modal-actions-divider">
+          <n-button size="medium" @click="showManualCloseModal = false">取消</n-button>
           <n-button
+            size="medium"
             type="warning"
             :loading="manualCloseSubmitting"
             @click="handleConfirmManualClose"
@@ -5152,15 +5166,35 @@ function getSlippageInfo(fillPrice: number, plannedPrice?: number | null, direct
   gap: 16px;
 }
 
+.manual-close-modal-body :deep(.n-input),
+.manual-close-modal-body :deep(.n-input-number),
+.manual-close-modal-body :deep(.n-button) {
+  --n-border-radius: 8px;
+}
+
+.manual-close-modal-body :deep(.n-button) {
+  font-weight: 600;
+}
+
 .modal-info-bar {
   display: flex;
   align-items: center;
-  gap: 8px;
+  justify-content: space-between;
+  gap: 10px;
   padding: 10px 14px;
-  background: #f1f5f9;
-  border-radius: 6px;
+  background: #f8fafc;
+  border: 1px solid #e2e8f0;
+  border-radius: 8px;
   font-size: 13px;
   font-weight: 500;
+}
+
+.modal-info-bar .info-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex-wrap: wrap;
 }
 
 .modal-info-bar .info-name {
@@ -5170,12 +5204,24 @@ function getSlippageInfo(fillPrice: number, plannedPrice?: number | null, direct
 
 .modal-info-bar .info-code {
   color: #64748b;
-  font-family: monospace;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 12px;
 }
 
 .modal-info-bar .info-hold {
   margin-left: auto;
   color: #475569;
+  font-weight: 600;
+}
+
+.modal-info-bar .info-hold-pill {
+  flex-shrink: 0;
+  padding: 2px 9px;
+  border-radius: 6px;
+  background: #eff6ff;
+  border: 1px solid #dbeafe;
+  color: #1d4ed8;
+  font-size: 12px;
   font-weight: 600;
 }
 
@@ -5194,14 +5240,96 @@ function getSlippageInfo(fillPrice: number, plannedPrice?: number | null, direct
 .form-field.flex-row {
   display: flex;
   align-items: center;
-  gap: 10px;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.vol-hint {
+  font-size: 12px;
+  color: #94a3b8;
+}
+
+.quick-vol-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 5px 11px;
+  border-radius: 6px;
+  border: 1px solid #e2e8f0;
+  background: #f8fafc;
+  color: #475569;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: all 0.15s ease-in-out;
+}
+
+.quick-vol-btn:hover {
+  background: #f1f5f9;
+  border-color: #cbd5e1;
+  color: #0f172a;
+}
+
+.quick-vol-btn.is-active {
+  background: #eff6ff;
+  border-color: #93c5fd;
+  color: #1d4ed8;
+  font-weight: 600;
+}
+
+.quick-vol-btn.is-warning.is-active {
+  background: #fffbeb;
+  border-color: #fcd34d;
+  color: #b45309;
+}
+
+.reason-chip-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.reason-chip {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 7px 10px;
+  border-radius: 8px;
+  border: 1px solid #e2e8f0;
+  background: #f8fafc;
+  color: #475569;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: all 0.15s ease-in-out;
+  white-space: nowrap;
+}
+
+.reason-chip:hover {
+  background: #f1f5f9;
+  border-color: #cbd5e1;
+  color: #0f172a;
+}
+
+.reason-chip.is-active {
+  background: #fffbeb;
+  border-color: #d97706;
+  color: #b45309;
+  font-weight: 600;
+  box-shadow: 0 1px 2px rgba(217, 119, 6, 0.12);
 }
 
 .modal-actions {
   display: flex;
   justify-content: flex-end;
-  gap: 12px;
+  gap: 10px;
   margin-top: 10px;
+}
+
+.modal-actions-divider {
+  margin-top: 2px;
+  padding-top: 14px;
+  border-top: 1px solid #f1f5f9;
 }
 
 .native-datetime {

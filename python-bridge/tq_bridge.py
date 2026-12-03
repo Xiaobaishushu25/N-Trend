@@ -948,8 +948,15 @@ class TqDataWorker:
 # serials for the lifetime of an API object, so deleting a dict entry does not
 # release their subscriptions or memory from the live quote session.
 class TqHistoryWorker:
-    MAX_SESSION_KEYS = 32
-    IDLE_CLOSE_SECS = 600.0
+    # Rotating the TqApi session closes it and clears every cached kline serial,
+    # so the next request for each key has to re-subscribe (~2s each). The
+    # periodic 27-symbol refresh alone holds 27 keys and chart clients add one
+    # per (symbol, period), which made 32 rotate constantly: 33 rotations in one
+    # day turned a ~6s refresh round into 66s. Keep enough headroom that only a
+    # genuinely large working set rotates the session; a cached serial is ~100KB,
+    # so the larger cap costs only a few MB.
+    MAX_SESSION_KEYS = 128
+    IDLE_CLOSE_SECS = 3600.0
 
     def __init__(self, account: str, password: str):
         self.account = account
