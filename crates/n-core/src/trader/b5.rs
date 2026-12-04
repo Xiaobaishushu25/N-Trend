@@ -328,14 +328,7 @@ fn snapshot(c: &super::execution::ConditionOrder) -> Option<Snapshot> {
     serde_json::from_value(c.frozen.as_ref()?.plan.evidence["b5"].clone()).ok()
 }
 fn terminal(s: ConditionState) -> bool {
-    matches!(
-        s,
-        ConditionState::Closed
-            | ConditionState::Canceled
-            | ConditionState::Expired
-            | ConditionState::Invalidated
-            | ConditionState::Rejected
-    )
+    s.is_terminal()
 }
 fn sector(s: &str) -> &'static str {
     if matches!(s, "EG0" | "PP0" | "V0") {

@@ -4387,3 +4387,55 @@ async fn route_entry_blocks_reject_registration_authorization_and_submission() {
     quote(&engine, 1010.0).await;
     assert_eq!(counter.inserts().len(), 1);
 }
+
+/// EB2612 的 8 条历史 `rejected/unfilled` 条件单曾被继续当成 L1 风险关键合约，
+/// 把全局覆盖率压到 23/24 = 96%、DCE 8/9 = 89%，误触发"已降级"。
+/// 终态判定必须包含 `Rejected`；只有显式重新授权才允许继续索要行情。
+#[tokio::test]
+async fn rejected_conditions_stop_demanding_quotes() {
+    let counter = Counter::new();
+    let engine = counter.engine(ExecutionMode::FullAuto, 2);
+    ready(&engine, vec![], vec![]).await;
+    let id = register(&engine, 1000.0, 995.0).await;
+    let rejected_ids: Vec<String> = {
+        let mut s = engine.state.lock().await;
+        let template = s.conditions[&id].clone();
+        (0..8)
+            .map(|i| {
+                let mut c = template.clone();
+                c.id = format!("eb-rejected-{i}");
+                c.symbol = "EB0".into();
+                c.instrument_id = "EB2612".into();
+                c.state = ConditionState::Rejected;
+                c.note = "unfilled".into();
+                s.conditions.insert(c.id.clone(), c);
+                format!("eb-rejected-{i}")
+            })
+            .collect()
+    };
+    {
+        let mut s = engine.state.lock().await;
+        let mut live = s.conditions[&id].clone();
+        live.id = "eb-live".into();
+        live.symbol = "EB0".into();
+        live.instrument_id = "EB2701".into();
+        s.conditions.insert(live.id.clone(), live);
+    }
+    let requested = engine.requested_contracts().await;
+    assert!(!requested.iter().any(|c| c.eq_ignore_ascii_case("EB2612")));
+    assert!(requested.iter().any(|c| c.eq_ignore_ascii_case("EB2701")));
+    assert!(!engine.contract_symbol_map().await.contains_key("EB2612"));
+
+    // 授权是唯一的回退通道：老账本可能授权后仍停在 Rejected，行情不能丢。
+    engine
+        .state
+        .lock()
+        .await
+        .authorized_entries
+        .insert(rejected_ids[0].clone());
+    assert!(engine
+        .requested_contracts()
+        .await
+        .iter()
+        .any(|c| c.eq_ignore_ascii_case("EB2612")));
+}

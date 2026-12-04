@@ -485,13 +485,7 @@ impl ExecutionEngine {
         let mut definitions =
             HashMap::from([(s.definition.revision.clone(), s.definition.clone())]);
         for c in s.conditions.values().filter(|c| {
-            !matches!(
-                c.state,
-                ConditionState::Closed
-                    | ConditionState::Expired
-                    | ConditionState::Canceled
-                    | ConditionState::Invalidated
-            ) || s.positions.get(&c.id).is_some_and(|p| !p.is_closed)
+            !c.state.is_terminal() || s.positions.get(&c.id).is_some_and(|p| !p.is_closed)
         }) {
             if let Some(f) = &c.frozen {
                 definitions.insert(f.definition.revision.clone(), f.definition.clone());

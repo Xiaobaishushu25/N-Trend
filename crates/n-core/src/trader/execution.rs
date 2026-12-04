@@ -50,6 +50,11 @@ pub use execution_trade_time::normalize_archive as normalize_execution_archive;
 mod trade_time_tests;
 
 const MARKET_CONNECTION_ERROR: &str = "执行行情连接中断，暂停新报单并保留未完成任务";
+/// 拒单退避持续不解除时的告警间隔（秒）。退避本身永不按时间放行，
+/// 这个节流只负责把"卡住"写进日志，不影响报单决策。
+const REJECTION_WAIT_ALERT_SECONDS: i64 = 300;
+/// 退避备注的前缀；报单真正放出时据此清掉过期文案。
+const REJECTION_HOLD_PREFIX: &str = "报单被拒：";
 
 #[derive(serde::Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -211,6 +216,17 @@ pub enum ConditionState {
     Closed,
     Rejected,
     Unknown,
+}
+
+impl ConditionState {
+    /// 入场流程已终结：不可能再产生委托，也不再索要实时行情。
+    /// 曾漏掉 `Rejected`，导致早已拒绝且未成交的条件单长期占着 L1 合约。
+    pub fn is_terminal(self) -> bool {
+        matches!(
+            self,
+            Self::Closed | Self::Canceled | Self::Expired | Self::Invalidated | Self::Rejected
+        )
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -920,6 +936,9 @@ struct ExecutionState {
     entry_started_conditions: HashSet<String>,
     #[serde(skip)]
     unsettled_orders: HashSet<String>,
+    /// 拒单退避告警的节流时间戳（条件 id → 上次告警的秒）。仅运行期使用。
+    #[serde(skip)]
+    rejection_wait_alerts: HashMap<String, i64>,
     #[serde(skip)]
     started_at: i64,
 }
@@ -3388,15 +3407,9 @@ impl ExecutionEngine {
         let s = self.state.lock().await;
         s.conditions
             .values()
-            .filter(|o| {
-                !matches!(
-                    o.state,
-                    ConditionState::Expired
-                        | ConditionState::Closed
-                        | ConditionState::Canceled
-                        | ConditionState::Invalidated
-                )
-            })
+            // A terminal condition never trades again. An explicit authorization is the
+            // only way back, and older ledgers can retain it while still Rejected.
+            .filter(|o| !o.state.is_terminal() || s.authorized_entries.contains(&o.id))
             .map(|o| o.instrument_id.clone())
             .chain(
                 s.positions
@@ -3414,15 +3427,11 @@ impl ExecutionEngine {
     pub async fn contract_symbol_map(&self) -> HashMap<String, String> {
         let s = self.state.lock().await;
         let mut map = HashMap::new();
-        for o in s.conditions.values().filter(|o| {
-            !matches!(
-                o.state,
-                ConditionState::Expired
-                    | ConditionState::Closed
-                    | ConditionState::Canceled
-                    | ConditionState::Invalidated
-            )
-        }) {
+        for o in s
+            .conditions
+            .values()
+            .filter(|o| !o.state.is_terminal() || s.authorized_entries.contains(&o.id))
+        {
             if !o.instrument_id.is_empty() && !o.symbol.is_empty() {
                 map.insert(o.instrument_id.to_uppercase(), o.symbol.to_uppercase());
             }
@@ -3495,15 +3504,7 @@ impl ExecutionEngine {
         let s = self.state.lock().await;
         s.conditions
             .values()
-            .filter(|o| {
-                !matches!(
-                    o.state,
-                    ConditionState::Expired
-                        | ConditionState::Closed
-                        | ConditionState::Canceled
-                        | ConditionState::Invalidated
-                )
-            })
+            .filter(|o| !o.state.is_terminal() || s.authorized_entries.contains(&o.id))
             .map(|o| o.symbol.clone())
             .chain(
                 s.positions
@@ -4746,7 +4747,11 @@ impl ExecutionEngine {
             let Some(price) = submitted_price else {
                 continue;
             };
-            if rejections
+            // 退避命中：本轮不发单，但必须留下可见痕迹——否则"平仓卡住"在日志里
+            // 是一片空白（2026-12-04 的 SM701 就是这样，只能靠翻库才查得到）。
+            // 备注只写稳定文案（带秒数会让每轮都判定变化、反复 save），
+            // 告警按 REJECTION_WAIT_ALERT_SECONDS 节流。
+            let held = rejections
                 .waits
                 .get(&cond.id)
                 .and_then(|sides| {
@@ -4756,10 +4761,33 @@ impl ExecutionEngine {
                         sides.entry.as_ref()
                     }
                 })
-                .is_some_and(|wait| {
+                .filter(|wait| {
                     wait.waiting(&q, price, now, s.broker_orders_synced_at, &s.trading_day)
                 })
-            {
+                .map(|wait| (wait.submitted_at(), wait.hold_note()));
+            if let Some((rejected_at, hold_note)) = held {
+                if let Some(stored) = s.conditions.get_mut(&cond.id) {
+                    if stored.note != hold_note {
+                        stored.note = hold_note.to_string();
+                        entry_state_changed = true;
+                    }
+                }
+                let waited_seconds = now.saturating_sub(rejected_at);
+                let due = s
+                    .rejection_wait_alerts
+                    .get(&cond.id)
+                    .is_none_or(|at| now.saturating_sub(*at) >= REJECTION_WAIT_ALERT_SECONDS);
+                if due {
+                    s.rejection_wait_alerts.insert(cond.id.clone(), now);
+                    tracing::warn!(
+                        condition_id = %cond.id,
+                        instrument_id = %cond.instrument_id,
+                        symbol = %cond.symbol,
+                        is_exit = reason.is_some(),
+                        waited_seconds,
+                        "{}", hold_note
+                    );
+                }
                 continue;
             }
             if reason.is_none() {
@@ -4904,6 +4932,12 @@ impl ExecutionEngine {
         } else {
             None
         };
+        // 退避已经放行：清掉上一条"报单被拒"备注，避免订单在工作时还挂着失败文案。
+        if let Some(stored) = s.conditions.get_mut(&id) {
+            if stored.note.starts_with(REJECTION_HOLD_PREFIX) {
+                stored.note.clear();
+            }
+        }
         let origin = s.conditions[&id].origin.clone();
         s.orders.insert(
             r.clone(),

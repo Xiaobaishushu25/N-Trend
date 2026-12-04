@@ -35,9 +35,38 @@ pub(super) enum RejectionWait {
     Position {
         submitted_at: i64,
     },
+    /// 交易所状态类拒单：`26:已撤单报单被拒绝...当前状态禁止此项操作`。
+    ///
+    /// 最常见成因是**非报单时段**（收盘后、开盘集合竞价的撮合分钟）。
+    /// 这里刻意不按"睡 N 秒"放行，而是要求出现比被拒时刻**更新的行情**：
+    /// 收盘后不再有新 tick，自然永不重试；开盘第一笔行情即刻恢复。
+    /// 好处是判定跟着真实行情走，不依赖品种时段表（时段表可能滞后于交易所调整）。
+    Closed {
+        submitted_at: i64,
+    },
 }
 
 impl RejectionWait {
+    pub(super) fn submitted_at(&self) -> i64 {
+        match self {
+            Self::Seat { submitted_at }
+            | Self::Price { submitted_at, .. }
+            | Self::Position { submitted_at }
+            | Self::Closed { submitted_at } => *submitted_at,
+        }
+    }
+
+    /// 阻塞原因文案。**必须稳定**：它会被写进条件备注，带上秒数会导致每轮
+    /// `drive()` 都判定备注变化、反复 `save()`。
+    pub(super) fn hold_note(&self) -> &'static str {
+        match self {
+            Self::Seat { .. } => "报单被拒：交易席位未连接交易所，等待席位恢复与新行情后重试",
+            Self::Price { .. } => "报单被拒：价格超出涨跌停板，等待行情进入可报区间后重试",
+            Self::Position { .. } => "报单被拒：可平数量不足，等待柜台持仓快照刷新后重试",
+            Self::Closed { .. } => "报单被拒：当前非报单时段，等待新行情恢复后重试",
+        }
+    }
+
     pub(super) fn waiting(
         &self,
         q: &ExecutionQuote,
@@ -80,6 +109,10 @@ impl RejectionWait {
                     || orders_synced_at <= *submitted_at as f64
                     || q.timestamp <= *submitted_at
             }
+            // 与 `Seat` 同构：被拒后必须见到一笔更晚的行情才重新尝试。
+            // 收盘后没有新 tick → 一直等待（这正是期望行为），
+            // 开盘第一笔行情 → 立刻放行，不会把止损推迟到开盘之后。
+            Self::Closed { submitted_at } => !can_check_again(*submitted_at),
         }
     }
 }
@@ -150,6 +183,10 @@ impl ExecutionState {
                     rejected_trading_day: order.trading_day.clone(),
                     is_exit,
                 }
+            } else if order.note.contains("当前状态禁止此项操作") {
+                // 交易所状态位拒绝（非报单时段最常见）。不归类会让它零退避重发，
+                // 2026-12-04 的 SM701/eg2701 就是这样连发了 68 笔废单。
+                RejectionWait::Closed { submitted_at }
             } else {
                 continue;
             };
@@ -427,5 +464,62 @@ impl ExecutionEngine {
             tracing::warn!("撤单结果待柜台确认: {error}");
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod rejection_wait_tests {
+    use super::*;
+
+    fn quote(timestamp: i64) -> ExecutionQuote {
+        ExecutionQuote {
+            instrument_id: "SM701".into(),
+            exchange_id: "CZCE".into(),
+            underlying_symbol: "SM701".into(),
+            last: 5_800.0,
+            bid: 5_798.0,
+            ask: 5_800.0,
+            tick: 2.0,
+            lower: 5_538.0,
+            upper: 6_246.0,
+            timestamp,
+        }
+    }
+
+    #[test]
+    fn closed_wait_holds_until_a_newer_quote_arrives() {
+        let wait = RejectionWait::Closed {
+            submitted_at: 1_000,
+        };
+        // 收盘后：行情时间停在被拒那一刻，时间过去再久也不重试。
+        assert!(wait.waiting(
+            &quote(1_000),
+            5_800.0,
+            1_000 + 8 * 3_600,
+            1_000.0,
+            "20261204"
+        ));
+        // 开盘第一笔新行情 + 柜台快照已刷新 + 距被拒 ≥15s → 立刻放行。
+        assert!(!wait.waiting(&quote(1_020), 5_800.0, 1_021, 1_021.0, "20261204"));
+    }
+
+    #[test]
+    fn closed_wait_requires_broker_snapshot_to_advance() {
+        let wait = RejectionWait::Closed {
+            submitted_at: 1_000,
+        };
+        // 有新行情但柜台快照还停在被拒之前：继续等待。
+        assert!(wait.waiting(&quote(1_020), 5_800.0, 1_021, 1_000.0, "20261204"));
+    }
+
+    #[test]
+    fn closed_wait_keeps_the_same_placeholder_note() {
+        let wait = RejectionWait::Closed {
+            submitted_at: 1_000,
+        };
+        assert_eq!(wait.submitted_at(), 1_000);
+        assert!(wait.hold_note().starts_with("报单被拒："));
+        // 文案必须稳定，否则每轮 drive 都会判定备注变化而反复 save。
+        assert_eq!(wait.hold_note(), wait.hold_note());
     }
 }
