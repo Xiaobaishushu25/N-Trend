@@ -69,6 +69,21 @@ const capped = computed(() => {
   return !(histogram['[1, 2)'] || histogram['>=2'])
 })
 
+/** 负期望时给一句可核对的诊断，避免用户把“曲线一路向下”当成图表故障。 */
+const expectancy = computed(() => {
+  const avg = statistics.value?.metrics.avg_net_r?.value
+  const win = statistics.value?.metrics.win_rate_net_r?.value
+  const payoff = statistics.value?.metrics.payoff_net_r?.value
+  if (avg == null || win == null || payoff == null || payoff <= 0) return null
+  const breakeven = 1 / (1 + payoff)
+  return avg < 0 && win < breakeven ? { avg, win, payoff, breakeven } : null
+})
+const expectancyText = computed(() => {
+  const value = expectancy.value
+  if (!value) return ''
+  return `负期望：平均 ${fmtR(value.avg)}/笔；胜率 ${fmtPct(value.win)} 低于盈亏比 ${fmtNumber(value.payoff, 2)} 所需的 ${fmtPct(value.breakeven)}。`
+})
+
 const coverage = computed(() => published.metadata?.coverage ?? {})
 const lastJob = computed(() => published.metadata?.jobs?.[0] ?? null)
 const jobTone = computed(() => {
@@ -124,6 +139,11 @@ function drill(group: ReviewGroup) {
     <n-spin :show="firstLoading">
       <div class="overview-body" :class="{ 'overview-placeholder': !result && !loading }">
         <ReviewKpiCards :statistics="statistics" :total="result?.total ?? 0" :loading="loading" />
+
+        <div v-if="expectancyText" class="overview-diagnosis">
+          <span class="diag-dot" />
+          {{ expectancyText }}
+        </div>
 
         <div class="overview-main">
           <section class="rv-card equity-card">
@@ -238,6 +258,24 @@ function drill(group: ReviewGroup) {
 }
 .overview-placeholder {
   opacity: 0.6;
+}
+.overview-diagnosis {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 7px 11px;
+  border-radius: 8px;
+  background: var(--rv-warn-weak);
+  color: var(--rv-warn);
+  font-size: 11px;
+  line-height: 1.5;
+}
+.diag-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--rv-warn);
+  flex: none;
 }
 .overview-main {
   display: grid;

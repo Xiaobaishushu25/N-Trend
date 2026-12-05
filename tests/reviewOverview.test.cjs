@@ -131,3 +131,20 @@ test('overview falls back to net R distribution when exit groups are missing', a
   assert.match(text, /净R分布/)
   assert.doesNotMatch(text, /出场结构/)
 })
+
+test('overview explains a negative expectancy with the breakeven win rate', async () => {
+  const negative = result()
+  negative.overview = {
+    ...statistics(),
+    metrics: {
+      ...statistics().metrics,
+      avg_net_r: { value: -0.26, n: 2539 },
+      win_rate_net_r: { value: 0.393, n: 2539 },
+      payoff_net_r: { value: 0.85, n: 2539 },
+    },
+  }
+  const text = await render(store({ result: negative, groups: negative.groups }))
+  assert.match(text, /负期望/)
+  assert.match(text, /39\.3%/)
+  assert.match(text, /54\.1%/)
+})
