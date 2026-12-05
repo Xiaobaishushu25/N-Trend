@@ -10,6 +10,7 @@ export interface ReviewFiltersV2 {
   score_status?: 'all' | 'scored' | 'unscored'; time_field?: 'warning' | 'entry' | 'exit'
   time_start?: string | null; time_end?: string | null; sessions?: ReviewSession[]
   sample_scope?: 'deduplicated' | 'all'
+  instance_triggered?: boolean
 }
 export interface ReviewQuery {
   filters?: ReviewFiltersV2

@@ -305,6 +305,62 @@ pub(crate) async fn signal_trace_batch(
     })
 }
 
+/// 任一实例已开仓或持仓的信号集合，供复盘「实例触发」筛选使用。
+///
+/// 只遍历实例进程内已缓存的轻量索引，不逐条读实例数据库；与徽标口径一致：
+/// `opened`（成交或条件已成交）与 `holding`（未平仓持仓）都算已触发，
+/// `conditional` / `rejected` / `expired` / `not_routed` 都不算。
+pub(crate) async fn triggered_event_ids(
+    manager: &InstanceManager,
+    cache: &TraceCache,
+    refresh: bool,
+) -> Result<Vec<i64>> {
+    let not_before = cache.not_before(manager).await;
+    let runtimes = sorted_runtimes(manager).await;
+    let mut ids = std::collections::BTreeSet::new();
+    for runtime in &runtimes {
+        let index = index_for(cache, runtime, refresh).await?;
+        let meta = InstanceMeta {
+            id: &runtime.definition.id,
+            name: &runtime.definition.name,
+            created_at: runtime.definition.created_at,
+        };
+        ids.extend(triggered_ids_in_index(&index, meta, not_before));
+    }
+    Ok(ids.into_iter().collect())
+}
+
+/// 单个实例内已开仓或持仓的信号集合。
+fn triggered_ids_in_index(
+    index: &SignalTraceIndex,
+    meta: InstanceMeta<'_>,
+    not_before: i64,
+) -> std::collections::BTreeSet<i64> {
+    // 候选集合：只要该实例的成交、持仓或条件记录里出现过就算候选。
+    let candidates: std::collections::BTreeSet<i64> = index
+        .trades
+        .keys()
+        .chain(index.positions.keys())
+        .chain(index.conditions.keys())
+        .copied()
+        .collect();
+    let mut ids = std::collections::BTreeSet::new();
+    for event_id in candidates {
+        let signal = SignalRef {
+            event_id,
+            symbol: String::new(),
+            direction: String::new(),
+            warning_ts: String::new(),
+            entry_score: None,
+        };
+        let class = classify(index, meta, &signal, not_before);
+        if matches!(class.status, "opened" | "holding") {
+            ids.insert(event_id);
+        }
+    }
+    ids
+}
+
 pub(crate) async fn signal_trace_summary(
     manager: &InstanceManager,
     cache: &TraceCache,
@@ -1883,5 +1939,25 @@ mod tests {
         assert_eq!(trace.status, "holding");
         assert_eq!(trace.entry_price, Some(101.0));
         assert_eq!(trace.r_multiple, None);
+    }
+
+    #[test]
+    fn triggered_ids_only_include_opened_or_holding() {
+        let index = build_index(source(
+            vec![
+                condition("c1", 7, ConditionState::Filled),
+                condition("c2", 8, ConditionState::Pending),
+                condition("c3", 9, ConditionState::Rejected),
+            ],
+            vec![trade(7, "c1")],
+            vec![position(7, "c1"), position(10, "c4")],
+            HashMap::new(),
+            HashMap::new(),
+        ));
+        let ids = triggered_ids_in_index(&index, meta(0), 0);
+        assert!(ids.contains(&7), "成交信号算已触发");
+        assert!(!ids.contains(&8), "仅等待触发的条件不算已触发");
+        assert!(!ids.contains(&9), "被拒条件不算已触发");
+        assert!(ids.contains(&10), "未平仓持仓算已触发");
     }
 }

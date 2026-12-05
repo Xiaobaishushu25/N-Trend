@@ -12,7 +12,7 @@ export function defaultReviewFilters(): RecentOutcomeFilters {
     states: [], outcomes: [], exitReasons: [], terminalReasons: [],
     scoreMin: null, scoreMax: null, qualityMetric: 'quality_v2', qualityMin: null, qualityMax: null,
     qualityStatus: 'all', timeField: 'warning', timeStart: null, timeEnd: null,
-    hourStart: null, hourEnd: null, sortBy: 'time_desc' }
+    hourStart: null, hourEnd: null, sortBy: 'time_desc', instanceTriggered: false }
 }
 export function reviewFilterQuery(f: RecentOutcomeFilters = {}) {
   return {

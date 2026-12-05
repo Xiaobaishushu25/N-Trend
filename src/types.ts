@@ -720,6 +720,8 @@ export interface RecentOutcomeFilters {
   hourEnd?: string | null
   sortBy?: 'score_desc' | 'score_asc' | 'time_desc' | 'time_asc' | 'net_r_desc' | 'net_r_asc' | 'net_amount_desc' | 'net_amount_asc' | 'bars_held_desc' | 'bars_held_asc'
   sampleScope?: 'deduplicated' | 'all'
+  /** 只看至少有一个策略实例已开仓或持仓的信号（服务端按实例轨迹解析）。 */
+  instanceTriggered?: boolean
   /** Navigation context only; never a signal admission condition. */
   pageOffset?: number
   pageSize?: number

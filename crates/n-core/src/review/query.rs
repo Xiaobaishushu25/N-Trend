@@ -137,6 +137,15 @@ pub(crate) fn validate(q: &ReviewQuery) -> Result<()> {
             .is_some_and(|(a, b)| a >= b),
         "empty or reversed time interval"
     );
+    if f.instance_triggered {
+        anyhow::ensure!(
+            f.resolved_triggered_ids.is_some(),
+            "instance-triggered filter requires server-resolved event ids"
+        );
+    }
+    if let Some(ids) = &f.resolved_triggered_ids {
+        anyhow::ensure!(ids.len() <= 20_000, "too many triggered event ids");
+    }
     anyhow::ensure!(f.sessions.len() <= 24, "too many sessions");
     for s in &f.sessions {
         hour(&s.start)?;
@@ -184,6 +193,12 @@ pub(crate) fn selection(q: &ReviewQuery) -> (String, Vec<sea_orm::Value>) {
     };
     let mut conditions = vec!["1=1".into()];
     let mut values = vec![];
+    if let Some(ids) = &f.resolved_triggered_ids {
+        // 用 JSON 数组 + json_each 绑定，避免大批量 IN 占位符触发 SQLite 参数上限。
+        let json = serde_json::to_string(ids).unwrap_or_else(|_| "[]".into());
+        conditions.push("r.event_id IN (SELECT value FROM json_each(?))".into());
+        values.push(json.into());
+    }
     if !f.outcomes.is_empty() {
         let predicates: Vec<_> = f
             .outcomes

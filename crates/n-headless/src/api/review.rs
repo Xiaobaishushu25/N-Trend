@@ -49,8 +49,21 @@ pub async fn metadata(
 pub async fn query(
     State(ctx): State<Arc<ServerContext>>,
     device: AuthDevice,
-    Json(q): Json<ReviewQuery>,
+    Json(mut q): Json<ReviewQuery>,
 ) -> Result<Json<ReviewQueryResponse>, Failure> {
+    if q.filters.instance_triggered {
+        // 白名单必须由服务端从实例轨迹解析；忽略前端可能携带的同名字段。
+        let ids = match ctx.instances.get() {
+            Some(manager) => manager
+                .triggered_event_ids(false)
+                .await
+                .map_err(failure)?,
+            None => Vec::new(),
+        };
+        q.filters.resolved_triggered_ids = Some(ids);
+    } else {
+        q.filters.resolved_triggered_ids = None;
+    }
     ctx.review
         .query(&device.id, q)
         .await

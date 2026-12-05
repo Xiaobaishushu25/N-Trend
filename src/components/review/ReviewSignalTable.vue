@@ -32,21 +32,21 @@ const selected = ref<ReviewSummary | null>(null)
 const showDetail = ref(false)
 const exporting = ref(false)
 
-type StageKey = 'all' | 'closed' | 'open' | 'pending' | 'untriggered'
+type StageKey = 'all' | 'closed' | 'open' | 'pending' | 'instanceTriggered'
 const STAGE_OPTIONS: { key: StageKey; label: string }[] = [
   { key: 'all', label: '全部信号' },
   { key: 'closed', label: '已平仓' },
   { key: 'open', label: '持仓中' },
   { key: 'pending', label: '待触发' },
-  { key: 'untriggered', label: '未触发·过滤' },
+  { key: 'instanceTriggered', label: '实例触发' },
 ]
 
 const stage = computed<StageKey>(() => {
+  if (published.browserFilters.instanceTriggered) return 'instanceTriggered'
   const states = published.browserFilters.states ?? []
   if (states.length === 1 && states[0] === 'closed') return 'closed'
   if (states.length === 1 && states[0] === 'open') return 'open'
   if (states.length === 1 && states[0] === 'pending') return 'pending'
-  if (states.includes('expired') || states.includes('filtered') || states.includes('unfilled')) return 'untriggered'
   return 'all'
 })
 
@@ -59,15 +59,14 @@ async function setStage(next: StageKey) {
         ? ['open']
         : next === 'pending'
           ? ['pending']
-          : next === 'untriggered'
-            ? ['expired', 'filtered', 'unfilled', 'ambiguous', 'rollover', 'missing_data']
-            : []
+          : []
   published.updateBrowserFilterDraft({
     states,
     outcomes: [],
     outcome: null,
     exitReasons: [],
     terminalReasons: [],
+    instanceTriggered: next === 'instanceTriggered',
   })
   await published.loadReviewPage()
 }

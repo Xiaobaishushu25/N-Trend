@@ -179,6 +179,10 @@ test('query transport preserves score scale, outcome and trigger-time semantics'
   const q = presentation.publishedQuery({ qualityMetric: 'old', qualityMin: 2.5, outcome: 'win', timeField: 'trigger', sortBy: 'score_asc' }, 80)
   assert.equal(q.filters.score_metric, 'old'); assert.equal(q.filters.score_min, 2.5); assert.equal(q.filters.outcomes[0], 'win')
   assert.equal(q.filters.time_field, 'entry'); assert.equal(q.sort_by, 'score'); assert.equal(q.descending, false)
+  assert.equal(q.filters.instance_triggered, false)
+  const triggered = presentation.publishedQuery({ instanceTriggered: true, states: ['open'] }, 100)
+  assert.equal(triggered.filters.instance_triggered, true)
+  assert.equal(triggered.filters.states[0], 'open')
 })
 test('chart opens matching immutable details and replaces reused-window context without legacy fallbacks', async () => {
   const requests = [], pools = []

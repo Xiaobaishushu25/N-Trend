@@ -446,6 +446,10 @@ impl InstanceManager {
     ) -> Result<ReviewInstanceSummaryResponse> {
         signal_trace::signal_trace_summary(self, &self.trace_cache, signals, refresh).await
     }
+    /// 任一实例已开仓或持仓的信号 event_id 集合（只读、复用缓存索引）。
+    pub async fn triggered_event_ids(&self, refresh: bool) -> Result<Vec<i64>> {
+        signal_trace::triggered_event_ids(self, &self.trace_cache, refresh).await
+    }
     /// 实盘信号接入时间；早于它的预警不属于该实例的“漏开仓”。
     pub(crate) async fn execution_not_before(&self) -> i64 {
         repo::get_setting(&self.db, "execution_signal_not_before")

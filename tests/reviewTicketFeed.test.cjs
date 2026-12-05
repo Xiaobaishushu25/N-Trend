@@ -68,7 +68,7 @@ const row = {
 
 function publishedStore(rows) {
   return {
-    browserFilters: { states: rows.length ? ['closed'] : [], qualityMetric: 'quality_v2', exitReasons: [] },
+    browserFilters: { states: rows.length ? ['closed'] : [], qualityMetric: 'quality_v2', exitReasons: [], instanceTriggered: false },
     browserRows: rows, browserTotal: rows.length, browserLoading: false,
     browserScored: rows.length, browserUnscored: 0, browserError: '',
     metadata: {
@@ -117,9 +117,11 @@ test('signal table renders the full lifecycle, net result and 50/100/150 paginat
     'RB0', '止盈 1R', '100 / 90 / 112', '+1.10R', '¥110',
     '基准净额', '点击任意行打开右侧生命周期与成本拆解抽屉',
     'page-size=100', 'sizes=50,100,150',
+    '实例触发',
   ]) {
     assert.ok(text.includes(value), value)
   }
+  assert.ok(!text.includes('未触发·过滤'), '旧阶段按钮不应再出现')
 })
 
 test('signal table keeps an explicit empty state for an empty snapshot', async () => {
