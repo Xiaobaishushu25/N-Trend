@@ -184,14 +184,16 @@ export function exitReasonRows(
     .map((group) => {
       const key = group.key[0] ?? ''
       const avgR = group.statistics.metrics.avg_net_r?.value ?? null
+      const tone =
+        avgR == null || Math.abs(avgR) < 1e-9 ? ('flat' as const) : avgR > 0 ? ('up' as const) : ('down' as const)
       return {
         key,
         label: labels?.[key] ?? EXIT_LABELS[key] ?? key,
         count: group.statistics.count,
         share: total ? group.statistics.count / total : 0,
         avgR,
-        tone: key === 'target_1r' ? ('up' as const) : EXIT_ORDER.includes(key) ? ('down' as const) : ('flat' as const),
-        rTone: avgR == null || Math.abs(avgR) < 1e-9 ? ('flat' as const) : avgR > 0 ? ('up' as const) : ('down' as const),
+        tone,
+        rTone: tone,
       }
     })
     .sort((a, b) => {
