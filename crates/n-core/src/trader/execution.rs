@@ -1220,6 +1220,18 @@ impl ExecutionState {
         self.entry_stops.contains_key(id)
     }
 
+    /// 这条条件是否仍需要实时行情。
+    ///
+    /// 终态一律不要，只有一个例外：**已授权但停在 `Rejected`** 的遗留记录——
+    /// 它们仍可能被 `drive` 重报，需要盘口。`authorized_entries` 只增不减
+    /// （默认实例累计 1294 条历史 id），把它当成一般性豁免会让每条终态历史
+    /// 重新索要行情：2026-12-04 的 BU2611/EB2611/EG2611/MA611/PB2612/SS2612
+    /// 就是这样被重新收回 L1 的。
+    pub(super) fn wants_quotes(&self, o: &ConditionOrder) -> bool {
+        !o.state.is_terminal()
+            || (o.state == ConditionState::Rejected && self.authorized_entries.contains(&o.id))
+    }
+
     fn timeout_entry(&mut self, id: &str, timeout: EntryTimeout) -> bool {
         if self.entry_stopped(id) {
             return false;
@@ -2349,13 +2361,18 @@ impl ExecutionEngine {
         let position = s
             .positions
             .get(&order.condition_id)
-            .filter(|position| !position.is_closed && position.volume > 0)
-            .ok_or_else(|| anyhow::anyhow!("对应托管持仓已不存在，请先按柜台持仓对账"))?;
-        let broker_direction = if position.direction == "up" {
+            .filter(|position| !position.is_closed && position.volume > 0);
+        // A close order is opposite to the held broker side. Derive the side
+        // from the immutable request so an externally closed position can
+        // still release a proven stale ghost instead of reserving forever.
+        let broker_direction = if order.request.direction == "sell" {
             "buy"
         } else {
             "sell"
         };
+        let instrument_id = position
+            .map(|position| position.instrument_id.as_str())
+            .unwrap_or(order.request.instrument_id.as_str());
         let expected: i32 = s
             .positions
             .values()
@@ -2363,7 +2380,7 @@ impl ExecutionEngine {
                 !candidate.is_closed
                     && candidate
                         .instrument_id
-                        .eq_ignore_ascii_case(&position.instrument_id)
+                        .eq_ignore_ascii_case(instrument_id)
                     && (if candidate.direction == "up" {
                         "buy"
                     } else {
@@ -2380,7 +2397,7 @@ impl ExecutionEngine {
                 raw["instrument_id"]
                     .as_str()
                     .unwrap_or("")
-                    .eq_ignore_ascii_case(&position.instrument_id)
+                    .eq_ignore_ascii_case(instrument_id)
                     && raw["direction"].as_str() == Some(broker_direction)
             })
             .map(|raw| raw["position"].as_i64().unwrap_or_default() as i32)
@@ -2395,19 +2412,20 @@ impl ExecutionEngine {
             "桥接报单日志范围未覆盖该委托编号，且委托尚未跨交易日，不能安全核销"
         );
         anyhow::ensure!(
-            expected > 0
-                && if stale_before_journal {
-                    actual == expected
-                } else {
-                    actual >= expected
-                },
+            if stale_before_journal {
+                actual == expected
+            } else {
+                expected > 0 && actual >= expected
+            },
             "柜台持仓与托管持仓不一致，可能存在未回报成交或外部交易，禁止核销"
         );
 
         let order = s.orders.get_mut(reference).unwrap();
         order.phase = OrderPhase::Rejected;
         order.cancel_attempts = 0;
-        order.note = if stale_before_journal {
+        order.note = if stale_before_journal && expected == 0 {
+            "跨日对账核销：旧委托未进入当前桥接日志，最新柜台订单/成交无此记录，且对应柜台与托管持仓均已归零；确认未形成额外成交，已解除历史安全占用".into()
+        } else if stale_before_journal {
             "跨日对账核销：委托早于当前桥接日志，最新柜台订单/成交无此记录，且柜台持仓与全部托管持仓完全一致；确认旧报单未形成成交，已解除防重复占用".into()
         } else {
             "对账核销：桥接持久化日志无此委托，最新柜台订单/成交也无记录，且持仓未减少；确认原报单未到柜台，已解除防重复占用".into()
@@ -3407,9 +3425,9 @@ impl ExecutionEngine {
         let s = self.state.lock().await;
         s.conditions
             .values()
-            // A terminal condition never trades again. An explicit authorization is the
-            // only way back, and older ledgers can retain it while still Rejected.
-            .filter(|o| !o.state.is_terminal() || s.authorized_entries.contains(&o.id))
+            // A terminal condition never trades again; see `wants_quotes` for the one
+            // legacy exception (`Rejected` that still holds an authorization).
+            .filter(|o| s.wants_quotes(o))
             .map(|o| o.instrument_id.clone())
             .chain(
                 s.positions
@@ -3430,7 +3448,7 @@ impl ExecutionEngine {
         for o in s
             .conditions
             .values()
-            .filter(|o| !o.state.is_terminal() || s.authorized_entries.contains(&o.id))
+            .filter(|o| s.wants_quotes(o))
         {
             if !o.instrument_id.is_empty() && !o.symbol.is_empty() {
                 map.insert(o.instrument_id.to_uppercase(), o.symbol.to_uppercase());
@@ -3504,7 +3522,7 @@ impl ExecutionEngine {
         let s = self.state.lock().await;
         s.conditions
             .values()
-            .filter(|o| !o.state.is_terminal() || s.authorized_entries.contains(&o.id))
+            .filter(|o| s.wants_quotes(o))
             .map(|o| o.symbol.clone())
             .chain(
                 s.positions

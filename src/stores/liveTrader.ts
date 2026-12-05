@@ -908,8 +908,14 @@ export const useLiveTraderStore = defineStore('liveTrader', {
     async closePosition(positionId: string, volume?: number, reason?: string, note?: string) {
       try {
         let progress: PositionCloseProgress | undefined
+        let reconciledUnknown = false
+        let reconcileError: string | undefined
         if (this.instancesSupported) {
-          const result = await this.instanceAction<{ close_progress?: PositionCloseProgress }>({
+          const result = await this.instanceAction<{
+            close_progress?: PositionCloseProgress
+            reconciled_unknown?: boolean
+            reconcile_error?: string
+          }>({
             action: 'close_position',
             position_id: positionId,
             volume,
@@ -917,6 +923,8 @@ export const useLiveTraderStore = defineStore('liveTrader', {
             note,
           }, false)
           progress = result?.close_progress
+          reconciledUnknown = Boolean(result?.reconciled_unknown)
+          reconcileError = result?.reconcile_error
           if (progress) {
             this.closeProgress = [
               ...this.closeProgress.filter(row => row.position_id !== positionId),
@@ -925,9 +933,21 @@ export const useLiveTraderStore = defineStore('liveTrader', {
           }
         }
         const current = progress || this.closeProgress.find(row => row.position_id === positionId)
-        if (current && ['waiting_ack', 'cancel_unconfirmed'].includes(current.status)) {
+        if (reconcileError && reconciledUnknown) {
           notify.warning(
-            `平仓请求已登记，但没有发出新报单：旧委托 #${current.order_ref || '未知'} 仍占用可平数量。请在“平仓进度”点击“核验并解除占用”。`,
+            `旧未知委托已解除，但新平仓单未确认：${reconcileError}`,
+            { title: '旧占用已解除，报单仍需确认', duration: 0 },
+          )
+        } else if (reconcileError) {
+          notify.warning(
+            `平仓任务已登记，但安全核验未通过，没有发出新报单：${reconcileError}`,
+            { title: '未向柜台发出新报单', duration: 0 },
+          )
+        } else if (reconciledUnknown) {
+          notify.success('旧未知委托已自动核验并解除占用，系统正在向柜台提交平仓单')
+        } else if (current && ['waiting_ack', 'cancel_unconfirmed'].includes(current.status)) {
+          notify.warning(
+            `平仓请求已登记，但没有发出新报单：旧委托 #${current.order_ref || '未知'} 仍占用可平数量。`,
             { title: '未向柜台发出新报单', duration: 0 },
           )
         } else if (current?.status === 'working') {

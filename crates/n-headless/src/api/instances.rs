@@ -9,7 +9,7 @@ use axum::{
 };
 use n_core::trader::{
     broker::BrokerClient, instances::*, strategy::*, AssessmentTargetKind, EvaluationStatus,
-    ExecutionClass, ExecutionConfig, QuoteSource,
+    CtpTraderClient, ExecutionClass, ExecutionConfig, QuoteSource,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -26,6 +26,29 @@ fn manager(ctx: &ServerContext) -> anyhow::Result<&Arc<InstanceManager>> {
         .get()
         .ok_or_else(|| anyhow::anyhow!("策略实例管理器不可用"))
 }
+
+async fn reconcile_unknown_order(
+    runtime: &InstanceRuntime,
+    client: &CtpTraderClient,
+    order_ref: &str,
+) -> anyhow::Result<bool> {
+    let refs = vec![order_ref.to_owned()];
+    let journal = client.submission_journal(&refs).await?;
+    let snapshot = client.snapshot().await?;
+    runtime.engine.reconcile(&snapshot).await?;
+    let proof = journal
+        .records
+        .get(order_ref)
+        .ok_or_else(|| anyhow::anyhow!("桥接未返回该委托的日志证据"))?;
+    let changed = runtime
+        .engine
+        .reconcile_unknown_submission(order_ref, &snapshot, proof, journal.journal_count)
+        .await?;
+    *runtime.snapshot.write().await = snapshot;
+    *runtime.published.write().await = Default::default();
+    Ok(changed)
+}
+
 pub async fn list(
     State(ctx): State<Arc<ServerContext>>,
     _: AuthDevice,
@@ -483,9 +506,42 @@ pub async fn action(
                         "持仓不存在、已经平仓或可平数量为零"
                     );
                     *r.published.write().await = Default::default();
+                    let blocking_ref = r
+                        .engine
+                        .close_progress_for(&position_id)
+                        .await
+                        .and_then(|row| {
+                            matches!(
+                                row["status"].as_str(),
+                                Some("waiting_ack" | "cancel_unconfirmed")
+                            )
+                            .then(|| row["order_ref"].as_str().map(str::to_owned))
+                            .flatten()
+                        });
+                    let mut reconciled_unknown = false;
+                    let mut reconcile_error = None;
+                    if let (Some(order_ref), BrokerClient::Ctp(client)) =
+                        (blocking_ref, &r.broker)
+                    {
+                        match reconcile_unknown_order(&r, client, &order_ref).await {
+                            Ok(changed) => {
+                                reconciled_unknown = changed;
+                                if changed {
+                                    if let Err(error) = r.engine.drive().await {
+                                        reconcile_error = Some(format!(
+                                            "旧委托已解除，但立即报单失败：{error}"
+                                        ));
+                                    }
+                                }
+                            }
+                            Err(error) => reconcile_error = Some(error.to_string()),
+                        }
+                    }
                     return Ok(json!({
                         "instance_id": id,
                         "accepted": true,
+                        "reconciled_unknown": reconciled_unknown,
+                        "reconcile_error": reconcile_error,
                         "close_progress": r.engine.close_progress_for(&position_id).await,
                     }));
                 }
@@ -493,25 +549,10 @@ pub async fn action(
                     let BrokerClient::Ctp(client) = &r.broker else {
                         anyhow::bail!("仅 CTP 柜台实例支持幽灵委托核销")
                     };
-                    let refs = vec![order_ref.clone()];
-                    let journal = client.submission_journal(&refs).await?;
-                    let snapshot = client.snapshot().await?;
-                    r.engine.reconcile(&snapshot).await?;
-                    let proof = journal
-                        .records
-                        .get(&order_ref)
-                        .ok_or_else(|| anyhow::anyhow!("桥接未返回该委托的日志证据"))?;
-                    let changed = r
-                        .engine
-                        .reconcile_unknown_submission(
-                            &order_ref,
-                            &snapshot,
-                            proof,
-                            journal.journal_count,
-                        )
-                        .await?;
-                    *r.snapshot.write().await = snapshot;
-                    *r.published.write().await = Default::default();
+                    let changed = reconcile_unknown_order(&r, client, &order_ref).await?;
+                    if changed {
+                        r.engine.drive().await?;
+                    }
                     return Ok(json!({
                         "instance_id": id,
                         "accepted": true,

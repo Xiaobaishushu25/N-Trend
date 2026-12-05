@@ -2374,6 +2374,79 @@ async fn unknown_close_reconciliation_requires_journal_broker_and_position_proof
 }
 
 #[tokio::test]
+async fn stale_unknown_close_is_released_after_external_position_close() {
+    let counter = Counter::new();
+    let engine = counter.engine(ExecutionMode::FullAuto, 2);
+    ready(&engine, vec![], vec![]).await;
+    let id = register(&engine, 1000.0, 990.0).await;
+    quote(&engine, 1000.0).await;
+    let open = counter.inserts()[0].clone();
+    ready(
+        &engine,
+        vec![order(&open, "all_traded", 2)],
+        vec![trade(&open, "open", 2, 1000.0)],
+    )
+    .await;
+    engine
+        .state
+        .lock()
+        .await
+        .broker_positions
+        .push(TraderPosition {
+            instrument_id: "pb2611".into(),
+            direction: "buy".into(),
+            position: 2,
+            yd_position: 0,
+            today_position: 2,
+            open_cost: 1000.0,
+            position_profit: 0.0,
+            margin: 1000.0,
+        });
+    engine.flatten_positions().await.unwrap();
+    engine.drive().await.unwrap();
+    let reference = counter.inserts()[1]["order_ref"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let submitted_at = {
+        let mut state = engine.state.lock().await;
+        let position = state.positions.get_mut(&id).unwrap();
+        position.volume = 0;
+        position.is_closed = true;
+        state.broker_positions.clear();
+        state.orders[&reference].submitted_at
+    };
+    let snapshot = json!({
+        "bridge_online":true,
+        "health":{
+            "ready":true,"logged_in":true,"sync_pending":false,
+            "trading_day":"20261017","broker_id":"fake","user_id":"offline-test",
+            "orders_updated_at":submitted_at + 1,
+            "trades_updated_at":submitted_at + 1,
+            "positions_updated_at":submitted_at + 1
+        },
+        "orders":[],"trades":[],"broker_positions":[]
+    });
+    let proof = SubmissionJournalRecord {
+        found: false,
+        covered: false,
+        predates_journal: true,
+        result: None,
+    };
+    assert!(engine
+        .reconcile_unknown_submission(&reference, &snapshot, &proof, 10)
+        .await
+        .unwrap());
+    let state = engine.state.lock().await;
+    assert_eq!(state.orders[&reference].phase, OrderPhase::Rejected);
+    assert!(state.orders[&reference].note.contains("持仓均已归零"));
+    assert_eq!(
+        ExecutionState::close_reservation(&state.orders.condition_progress(), &id),
+        0
+    );
+}
+
+#[tokio::test]
 async fn price_rejected_entry_waits_for_a_fresh_different_limit_price() {
     let counter = Counter::new();
     let now = chrono::Utc::now().timestamp();
@@ -4438,4 +4511,60 @@ async fn rejected_conditions_stop_demanding_quotes() {
         .await
         .iter()
         .any(|c| c.eq_ignore_ascii_case("EB2612")));
+}
+
+/// `authorized_entries` 只增不减，绝不能当成终态条件的豁免。
+///
+/// 2026-12-04 实盘：默认实例 1284 条历史条件因"曾授权"被重新收回 L1，
+/// 让 BU2611 / EB2611 / EG2611 / MA611 / PB2612 / SS2612 六个已到期合约
+/// 占住覆盖率分母（23/29 = 79%、DCE 7/9 = 78%、SHFE 8/11 = 73%）。
+#[tokio::test]
+async fn stale_authorization_never_revives_terminal_conditions() {
+    let counter = Counter::new();
+    let engine = counter.engine(ExecutionMode::FullAuto, 2);
+    ready(&engine, vec![], vec![]).await;
+    let id = register(&engine, 1000.0, 995.0).await;
+    {
+        let mut s = engine.state.lock().await;
+        for (suffix, state, instrument) in [
+            ("closed", ConditionState::Closed, "BU2611"),
+            ("expired", ConditionState::Expired, "EG2611"),
+            ("canceled", ConditionState::Canceled, "MA611"),
+        ] {
+            let mut c = s.conditions[&id].clone();
+            c.id = format!("stale-{suffix}");
+            c.symbol = "XX0".into();
+            c.instrument_id = instrument.into();
+            c.state = state;
+            c.note = "退出任务已锁定: market_gap".into();
+            // 历史遗留：授权记录在条件终结后仍然留着。
+            s.authorized_entries.insert(c.id.clone());
+            s.conditions.insert(c.id.clone(), c);
+        }
+    }
+    let requested = engine.requested_contracts().await;
+    for contract in ["BU2611", "EG2611", "MA611"] {
+        assert!(
+            !requested.iter().any(|c| c.eq_ignore_ascii_case(contract)),
+            "{contract} 已终结，授权记录不该让它重新索要行情"
+        );
+    }
+
+    // 唯一的例外：已授权但停在 Rejected，仍可能被 drive 重报，需要盘口。
+    {
+        let mut s = engine.state.lock().await;
+        let mut c = s.conditions[&id].clone();
+        c.id = "stale-rejected".into();
+        c.symbol = "XX0".into();
+        c.instrument_id = "PB2611".into();
+        c.state = ConditionState::Rejected;
+        c.note = "unfilled".into();
+        s.authorized_entries.insert(c.id.clone());
+        s.conditions.insert(c.id.clone(), c);
+    }
+    assert!(engine
+        .requested_contracts()
+        .await
+        .iter()
+        .any(|c| c.eq_ignore_ascii_case("PB2611")));
 }

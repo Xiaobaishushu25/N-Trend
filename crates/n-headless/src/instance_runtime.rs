@@ -99,6 +99,7 @@ pub fn spawn(ctx: Arc<ServerContext>) {
                         let mut backoff = 1;
                         let mut last_slow_broker_report: Option<Instant> = None;
                         let mut last_unknown_audit: Option<Instant> = None;
+                        let mut unknown_audit_errors = HashMap::<String, String>::new();
                         loop {
                             if c.is_shutting_down.load(Ordering::Relaxed)
                                 || c.instances
@@ -167,18 +168,38 @@ pub fn spawn(ctx: Arc<ServerContext>) {
                                                             proof,
                                                             journal.journal_count,
                                                         ).await {
-                                                            Ok(true) => tracing::warn!(
-                                                                instance_id = %account.definition.id,
-                                                                order_ref = %reference,
-                                                                "重启对账已自动核销未到桥接/柜台的幽灵委托"
-                                                            ),
-                                                            Ok(false) => {},
-                                                            Err(error) => tracing::debug!(
-                                                                instance_id = %account.definition.id,
-                                                                order_ref = %reference,
-                                                                %error,
-                                                                "未知委托暂不满足安全核销条件"
-                                                            ),
+                                                            Ok(true) => {
+                                                                unknown_audit_errors.remove(&reference);
+                                                                tracing::warn!(
+                                                                    instance_id = %account.definition.id,
+                                                                    order_ref = %reference,
+                                                                    "重启对账已自动核销未到桥接/柜台的幽灵委托"
+                                                                );
+                                                            }
+                                                            Ok(false) => {
+                                                                unknown_audit_errors.remove(&reference);
+                                                            }
+                                                            Err(error) => {
+                                                                let message = error.to_string();
+                                                                let changed = unknown_audit_errors
+                                                                    .insert(reference.clone(), message.clone())
+                                                                    .as_ref() != Some(&message);
+                                                                if changed {
+                                                                    tracing::warn!(
+                                                                        instance_id = %account.definition.id,
+                                                                        order_ref = %reference,
+                                                                        error = %message,
+                                                                        "未知委托自动核销被安全条件阻止"
+                                                                    );
+                                                                } else {
+                                                                    tracing::debug!(
+                                                                        instance_id = %account.definition.id,
+                                                                        order_ref = %reference,
+                                                                        error = %message,
+                                                                        "未知委托仍不满足安全核销条件"
+                                                                    );
+                                                                }
+                                                            }
                                                         }
                                                     }
                                                 }
