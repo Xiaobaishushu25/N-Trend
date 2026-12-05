@@ -1,17 +1,21 @@
 <script setup lang="ts">
 import { onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
+import { isTauri } from '@tauri-apps/api/core'
+import { listen } from '@tauri-apps/api/event'
 import { NButton, NIcon, NTabPane, NTabs } from 'naive-ui'
 import { AlertTriangle, Binary, ChartLine, Columns, List, Receipt, Refresh } from '@vicons/tabler'
 import ReviewOverview from '../components/review/ReviewOverview.vue'
 import ReviewModelsPanel from '../components/review/ReviewModelsPanel.vue'
 import ReviewFilterBar from '../components/review/ReviewFilterBar.vue'
 import ReviewSignalTable from '../components/review/ReviewSignalTable.vue'
+import ReviewTicketFeed from '../components/review/ReviewTicketFeed.vue'
+import ReviewInstanceMatrix from '../components/review/ReviewInstanceMatrix.vue'
 import { usePublishedReviewStore } from '../stores/publishedReview'
+import { useReviewInstancesStore } from '../stores/reviewInstances'
 import { onReviewChanged } from '../services/api'
 import { isRebuildingAllSignals, runRebuildAllSignals } from '../utils/reviewRebuild'
 import { notify } from '../utils/notify'
-import { openTradeReviewWindow } from '../utils/openTradeReviewWindow'
 import type { RecentOutcomeFilters } from '../types'
 import { fmtNumber } from '../utils/format'
 
@@ -21,6 +25,7 @@ const TABS: TabKey[] = ['overview', 'signals', 'tickets', 'instances', 'models']
 const route = useRoute()
 const router = useRouter()
 const published = usePublishedReviewStore()
+const instances = useReviewInstancesStore()
 const tab = ref<TabKey>('overview')
 
 function readTab(): TabKey {
@@ -57,23 +62,37 @@ function onDrill(patch: Partial<RecentOutcomeFilters>) {
   syncTab('signals')
 }
 
-function goInstances() {
-  syncTab('instances')
-}
-
 let unlistenReview: (() => void) | null = null
+let unlistenTab: (() => void) | null = null
 onMounted(async () => {
   tab.value = readTab()
-  if (tab.value !== 'signals') reload()
+  // 信号清单、交易票据、实例对照由各自组件按需加载，避免打开窗口时重复查询。
+  if (tab.value === 'overview') reload()
+  if (isTauri()) {
+    try {
+      unlistenTab = await listen<{ tab?: string }>('review-tab', (event) => {
+        const next = event.payload?.tab
+        if (next && TABS.includes(next as TabKey)) syncTab(next as TabKey)
+      })
+    } catch {
+      // 非独立窗口或旧客户端没有事件通道时忽略
+    }
+  }
   try {
     unlistenReview = await onReviewChanged((change) => {
-      if (change.status === 'completed') reload(true)
+      if (change.status === 'completed') {
+        instances.invalidate()
+        reload(true)
+      }
     })
   } catch {
     // 只读订阅失败不影响手动刷新
   }
 })
-onBeforeUnmount(() => unlistenReview?.())
+onBeforeUnmount(() => {
+  unlistenTab?.()
+  unlistenReview?.()
+})
 watch(() => route.query.tab, () => { tab.value = readTab() })
 </script>
 
@@ -83,7 +102,7 @@ watch(() => route.query.tab, () => { tab.value = readTab() })
       <div class="review-title">
         <div class="review-eyebrow">REVIEW CENTER</div>
         <h1>复盘中心</h1>
-        <p>固定一手、5 分钟回放；总览、信号清单与实例对照共用同一快照口径。</p>
+        <p>固定一手、5 分钟回放；总览、信号、票据与实例对照共用同一快照口径。</p>
       </div>
       <div class="review-actions">
         <span class="rv-pill rv-num">
@@ -124,30 +143,16 @@ watch(() => route.query.tab, () => { tab.value = readTab() })
 
       <n-tab-pane name="tickets">
         <template #tab><span class="review-tab"><n-icon :component="Receipt" :size="14" />交易票据</span></template>
-        <div class="review-pane">
-          <section class="rv-card placeholder-card">
-            <div class="placeholder-icon"><n-icon :component="Receipt" :size="22" /></div>
-            <h2>交易票据正在合并</h2>
-            <p>原「量化复盘工作台」的票据卡片将在 Step 7 迁入本页签，统一使用固定一手复盘口径；旧工作台仍可继续使用。</p>
-            <div class="placeholder-actions">
-              <n-button size="small" type="primary" secondary @click="openTradeReviewWindow()">打开旧工作台</n-button>
-              <n-button size="small" quaternary @click="syncTab('signals')">先看信号清单</n-button>
-            </div>
-          </section>
+        <div class="review-pane review-pane-flush">
+          <ReviewFilterBar hide-stage-states />
+          <ReviewTicketFeed />
         </div>
       </n-tab-pane>
 
       <n-tab-pane name="instances">
         <template #tab><span class="review-tab"><n-icon :component="Columns" :size="14" />实例对照</span></template>
         <div class="review-pane">
-          <section class="rv-card placeholder-card">
-            <div class="placeholder-icon"><n-icon :component="Columns" :size="22" /></div>
-            <h2>实例对照即将接入</h2>
-            <p>后端已提供信号 × 策略实例的只读轨迹；Step 8 会在本页签接入逐实例聚合卡与开仓/未开仓矩阵。</p>
-            <div class="placeholder-actions">
-              <n-button size="small" type="primary" secondary @click="syncTab('signals')">查看信号清单</n-button>
-            </div>
-          </section>
+          <ReviewInstanceMatrix />
         </div>
       </n-tab-pane>
 
@@ -239,41 +244,6 @@ watch(() => route.query.tab, () => { tab.value = readTab() })
   flex-direction: column;
   overflow: auto;
   padding: 12px 20px 16px;
-}
-.placeholder-card {
-  max-width: 560px;
-  margin: 48px auto;
-  padding: 26px 28px;
-  text-align: center;
-}
-.placeholder-icon {
-  width: 44px;
-  height: 44px;
-  margin: 0 auto 12px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  border-radius: 12px;
-  background: var(--rv-primary-weak);
-  color: var(--rv-primary);
-}
-.placeholder-card h2 {
-  margin: 0 0 8px;
-  font-size: 15px;
-  font-weight: 600;
-  color: var(--rv-text);
-}
-.placeholder-card p {
-  margin: 0;
-  font-size: 12px;
-  line-height: 1.7;
-  color: var(--rv-text-2);
-}
-.placeholder-actions {
-  margin-top: 16px;
-  display: flex;
-  justify-content: center;
-  gap: 8px;
 }
 @media (max-width: 860px) {
   .review-title p { display: none; }

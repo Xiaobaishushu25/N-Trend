@@ -7,7 +7,17 @@ import { defaultReviewFilters, reviewScoreOptions } from '../../utils/reviewFilt
 import { fmtShortTime } from '../../utils/format'
 import type { RecentOutcomeFilters } from '../../types'
 
+const props = defineProps<{
+  /** 交易票据页签已有阶段切换，不再重复显示状态 chip。 */
+  hideStageStates?: boolean
+}>()
 const published = usePublishedReviewStore()
+
+const STAGE_STATE_KEYS = new Set(['closed', 'open', 'pending', 'closed,open'])
+function isStageStates(states?: string[]): boolean {
+  if (!states?.length) return false
+  return STAGE_STATE_KEYS.has([...states].sort().join(','))
+}
 
 const directionOptions = [
   { label: '做多', value: 'up' },
@@ -84,7 +94,7 @@ const activeChips = computed<ActiveChip[]>(() => {
     (terminal ? published.metadata?.terminal_reasons?.[code] : published.metadata?.exit_reasons?.[code]) ?? code
   if (value.level) chips.push({ key: 'level', text: `级别 ${value.level}`, patch: { level: null } })
   if (value.grade) chips.push({ key: 'grade', text: `等级 ${value.grade}`, patch: { grade: null } })
-  for (const state of value.states ?? []) {
+  for (const state of props.hideStageStates && isStageStates(value.states) ? [] : value.states ?? []) {
     chips.push({ key: `state-${state}`, text: `状态 ${state}`, patch: { states: (value.states ?? []).filter((item) => item !== state) } })
   }
   for (const code of value.exitReasons ?? []) {
@@ -127,12 +137,13 @@ const activeChips = computed<ActiveChip[]>(() => {
 const hasActive = computed(() => activeChips.value.length > 0)
 const hasFilters = computed(() => {
   const value = filters.value
+  const stateFilter = props.hideStageStates && isStageStates(value.states) ? false : value.states?.length
   return !!(
     value.symbol || value.symbols?.length || value.direction || value.outcome ||
     value.qualityMin != null || value.qualityMax != null ||
     (value.qualityStatus && value.qualityStatus !== 'all') ||
     value.timeStart || value.timeEnd || value.hourStart || value.hourEnd ||
-    value.level || value.grade || value.states?.length || value.outcomes?.length ||
+    value.level || value.grade || stateFilter || value.outcomes?.length ||
     value.exitReasons?.length || value.terminalReasons?.length ||
     (value.sortBy && value.sortBy !== 'time_desc')
   )

@@ -46,7 +46,6 @@ import { useLiveTraderStore } from '../stores/liveTrader'
 import { traderWindowTitle } from '../utils/traderWindowTitle'
 import { openNotificationsWindow } from '../utils/openNotificationsWindow'
 import { openReviewWindow } from '../utils/openReviewWindow'
-import { openTradeReviewWindow } from '../utils/openTradeReviewWindow'
 import { openLiveTraderWindow } from '../utils/openLiveTraderWindow'
 import { openSettingsWindow } from '../utils/openSettingsWindow'
 import { dismissAll, notify, notifyItems } from '../utils/notify'
@@ -85,7 +84,6 @@ const isStandaloneWindow = computed(
     route.name === 'settings' ||
     route.name === 'review' ||
     route.name === 'review-chart' ||
-    route.name === 'trade-review' ||
     route.name === 'live-trader' ||
     route.name === 'notifications',
 )
@@ -100,9 +98,7 @@ const windowTitle = computed(() => {
     ? '系统设置'
     : route.name === 'review'
       ? '复盘中心'
-      : route.name === 'trade-review'
-        ? '量化复盘工作台'
-        : route.name === 'live-trader'
+      : route.name === 'live-trader'
           ? traderWindowTitle(traderStore.currentStrategy?.strategy_id || traderStore.instanceCatalog?.instances.find(r => r.instance.id === traderStore.selectedInstanceId)?.strategy.strategy_id,
             traderStore.instanceCatalog?.instances.find(r => r.instance.id === traderStore.selectedInstanceId)?.instance.name || (typeof route.query.instance_id === 'string' ? route.query.instance_id : undefined))
           : route.name === 'notifications'
@@ -305,7 +301,7 @@ const mobileActionOptions = computed<DropdownOption[]>(() => [
 
 function onMobileActionSelect(key: string) {
   if (key === 'live-trader') openLiveTraderWindow()
-  else if (key === 'trade-review') openTradeReviewWindow()
+  else if (key === 'trade-review') openReviewWindow('tickets')
   else if (key === 'review') openReviewWindow()
   else if (key === 'notifications') openNotificationsWindow()
   else if (key === 'settings') openSettingsWindow()
@@ -737,9 +733,9 @@ onBeforeUnmount(() => {
             quaternary
             circle
             size="small"
-            title="量化复盘工作台"
+            title="交易票据复盘"
             class="trade-review-button"
-            @click="openTradeReviewWindow"
+            @click="openReviewWindow('tickets')"
           >
             <template #icon>
               <n-icon :component="ReportAnalytics" size="18" />
@@ -751,7 +747,7 @@ onBeforeUnmount(() => {
             size="small"
             title="复盘中心"
             class="review-button"
-            @click="openReviewWindow"
+            @click="openReviewWindow()"
           >
             <template #icon>
               <n-icon :component="History" size="18" />

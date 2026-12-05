@@ -15,6 +15,7 @@ const props = defineProps<{
   trace: ReviewSignalInstances | null
   loading: boolean
   error: string
+  focusInstance?: string
 }>()
 const emit = defineEmits<{ (event: 'refresh'): void }>()
 
@@ -39,10 +40,14 @@ const counts = computed(() => {
 })
 
 watch(
-  instances,
-  (list) => {
+  [instances, () => props.focusInstance],
+  ([list, focus]) => {
     if (!list.length) {
       selectedId.value = ''
+      return
+    }
+    if (focus && list.some((item) => item.instance_id === focus)) {
+      selectedId.value = focus
       return
     }
     if (list.some((item) => item.instance_id === selectedId.value)) return

@@ -30,9 +30,8 @@ export default createRouter({
     },
     {
       path: '/trade-review',
-      name: 'trade-review',
-      component: () => import('../views/TradeReviewView.vue'),
-      meta: { bare: true },
+      // 旧「量化复盘工作台」已并入复盘中心的交易票据页签。
+      redirect: { name: 'review', query: { tab: 'tickets' } },
     },
     {
       path: '/zone-replay',

@@ -32,6 +32,8 @@ function batchError(e: unknown): string {
 
 let briefsInFlight: Promise<void> | null = null
 let briefsInFlightKey = ''
+let summaryInFlight: Promise<void> | null = null
+let summaryInFlightKey = ''
 const detailInFlight = new Map<number, Promise<void>>()
 
 export const useReviewInstancesStore = defineStore('review-instances', {
@@ -125,22 +127,29 @@ export const useReviewInstancesStore = defineStore('review-instances', {
       if (!snapshotId) return
       const key = `${snapshotId}:${eventIds.length ? eventIds.join(',') : '*'}`
       if (!force && this.summaryKey === key && this.summary && Date.now() - this.summaryAt < BRIEFS_TTL_MS) return
+      if (!force && summaryInFlight && summaryInFlightKey === key) return summaryInFlight
       this.summaryLoading = true
       this.summaryError = ''
-      try {
-        const summary = await api.reviewInstancesSummary({
-          snapshot_id: snapshotId,
-          event_ids: eventIds,
-          refresh: force,
-        })
-        this.summary = summary
-        this.summaryKey = key
-        this.summaryAt = Date.now()
-      } catch (e) {
-        this.summaryError = batchError(e)
-      } finally {
-        this.summaryLoading = false
-      }
+      summaryInFlightKey = key
+      summaryInFlight = (async () => {
+        try {
+          const summary = await api.reviewInstancesSummary({
+            snapshot_id: snapshotId,
+            event_ids: eventIds,
+            refresh: force,
+          })
+          this.summary = summary
+          this.summaryKey = key
+          this.summaryAt = Date.now()
+        } catch (e) {
+          this.summaryError = batchError(e)
+        } finally {
+          this.summaryLoading = false
+          summaryInFlight = null
+          summaryInFlightKey = ''
+        }
+      })()
+      return summaryInFlight
     },
     /** 复盘结果版本变化或手动刷新时整体失效。 */
     invalidate() {

@@ -20,7 +20,15 @@ import { costExplanation, excursionText, publishedScore, reviewState } from '../
 import { fmtAmount, fmtNumber, fmtR, pnlTone } from '../../utils/format'
 import ReviewInstancePanel from './ReviewInstancePanel.vue'
 
-const props = defineProps<{ show: boolean; summary: ReviewSummary | null }>()
+type DrawerTab = 'lifecycle' | 'instances' | 'scores' | 'cost'
+const props = defineProps<{
+  show: boolean
+  summary: ReviewSummary | null
+  /** 从矩阵格子打开时直接定位到实例页签。 */
+  initialTab?: DrawerTab
+  /** 需要预选的实例 ID（例如矩阵点击的那一列）。 */
+  focusInstance?: string
+}>()
 const emit = defineEmits<{
   (event: 'update:show', value: boolean): void
   (event: 'open-chart', row: ReviewSummary): void
@@ -28,7 +36,7 @@ const emit = defineEmits<{
 
 const { detail, loading, error, load, cancel } = useReviewDetail()
 const instances = useReviewInstancesStore()
-const tab = ref<'lifecycle' | 'instances' | 'scores' | 'cost'>('lifecycle')
+const tab = ref<DrawerTab>('lifecycle')
 
 const metricLabels: { key: ReviewScoreMetric; label: string; max: number }[] = [
   { key: 'quality_v2', label: 'v2 综合', max: 100 },
@@ -69,6 +77,7 @@ watch(
   () => [props.show, props.summary?.event_id, props.summary?.result_version] as const,
   ([show]) => {
     if (!show || !props.summary) return
+    tab.value = props.initialTab ?? 'lifecycle'
     void load(props.summary.event_id, props.summary.result_version)
     void instances.loadDetail(props.summary)
   },
@@ -198,6 +207,7 @@ function onShow(value: boolean) {
               :trace="instanceTrace"
               :loading="instanceLoading"
               :error="instanceError"
+              :focus-instance="focusInstance"
               @refresh="refreshInstances"
             />
           </n-tab-pane>
