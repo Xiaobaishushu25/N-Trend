@@ -59,7 +59,10 @@ pub fn validate(fees: &FeeProfile) -> Result<()> {
         }),
         "费用表品种代码必须使用大写字母/数字（如 PB、OI、FU2701）"
     );
-    ensure!(fees.products.values().all(Fees::valid), "费用表存在无效费率");
+    ensure!(
+        fees.products.values().all(Fees::valid),
+        "费用表存在无效费率"
+    );
     Ok(())
 }
 
@@ -94,29 +97,29 @@ pub async fn persist(db: &DatabaseConnection, schedule: &FeeSchedule) -> Result<
     validate(&schedule.fees)?;
     let payload = serde_json::to_string(&schedule.fees)?;
     let txn = db.begin().await?;
-    let (source, created_at) =
-        if let Some(existing) = entities::fee_schedules::Entity::find_by_id(schedule.version())
+    let (source, created_at) = if let Some(existing) =
+        entities::fee_schedules::Entity::find_by_id(schedule.version())
             .one(&txn)
             .await?
-        {
-            ensure!(
-                existing.payload == payload,
-                "费用表版本 {} 已存在且内容不同，请使用新的版本号",
-                schedule.version()
-            );
-            (existing.source, existing.created_at)
-        } else {
-            entities::fee_schedules::Entity::insert(entities::fee_schedules::ActiveModel {
-                version: Set(schedule.version().to_owned()),
-                payload: Set(payload),
-                source: Set(schedule.source.clone()),
-                created_at: Set(schedule.created_at),
-            })
-            .exec(&txn)
-            .await
-            .context("写入费用表版本失败")?;
-            (schedule.source.clone(), schedule.created_at)
-        };
+    {
+        ensure!(
+            existing.payload == payload,
+            "费用表版本 {} 已存在且内容不同，请使用新的版本号",
+            schedule.version()
+        );
+        (existing.source, existing.created_at)
+    } else {
+        entities::fee_schedules::Entity::insert(entities::fee_schedules::ActiveModel {
+            version: Set(schedule.version().to_owned()),
+            payload: Set(payload),
+            source: Set(schedule.source.clone()),
+            created_at: Set(schedule.created_at),
+        })
+        .exec(&txn)
+        .await
+        .context("写入费用表版本失败")?;
+        (schedule.source.clone(), schedule.created_at)
+    };
     entities::settings::Entity::insert(entities::settings::ActiveModel {
         key: Set(ACTIVE_SETTING.into()),
         value: Set(schedule.version().to_owned()),

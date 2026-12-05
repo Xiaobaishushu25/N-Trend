@@ -13,8 +13,8 @@ pub mod policy;
 mod shadow_market;
 pub(crate) mod signal_trace;
 pub mod strategy;
-mod trailing;
 pub mod trade_time;
+mod trailing;
 
 pub use client::{
     CtpMarketBatch, CtpMarketEvent, CtpMarketEventStream, CtpMarketHealth, CtpTraderClient,

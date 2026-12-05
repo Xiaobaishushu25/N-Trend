@@ -2,7 +2,7 @@
 import { computed } from 'vue'
 import type { SignalQualityDto } from '../types'
 import { useSignalQualityStore } from '../stores/signalQuality'
-import { qualityText } from '../utils/signalQuality'
+import { isV3MidFavorable, qualityText } from '../utils/signalQuality'
 const props = defineProps<{ quality?: SignalQualityDto | null; oldScore: number; rr?: number | null }>()
 const display = useSignalQualityStore()
 const ready = computed(() => props.quality?.status === 'ok')
@@ -20,7 +20,10 @@ function label(key:string):string {
   <details v-if="display.enabled" class="signal-quality" @click.stop>
     <summary>
       <span>旧入场 {{ qualityText(oldScore, 2) }}</span>
-      <span :title="quality?.v3?.v3_clean == null ? 'V3 评分不可用' : '预警形态评分'">V3 <b>{{ qualityText(quality?.v3?.v3_clean) }}</b></span>
+      <span
+        :class="{ 'v3-mid-favorable': isV3MidFavorable(quality) }"
+        :title="quality?.v3?.v3_clean == null ? 'V3 评分不可用' : '预警形态评分'"
+      >V3 <b>{{ qualityText(quality?.v3?.v3_clean) }}</b></span>
       <template v-if="ready"><span>形态 <b>{{ qualityText(quality?.morphology_score) }}</b></span><span>综合 <b>{{ qualityText(quality?.quality_score) }}</b></span></template>
       <span v-else>{{ quality ? '数据不足 · 展开查看' : '新评分未计算' }}</span>
       <span v-if="rr != null">到S1 {{ qualityText(rr, 2) }}R</span>
@@ -47,4 +50,5 @@ function label(key:string):string {
 </template>
 <style scoped>
 .signal-quality{margin:8px 0;font-size:11px;color:#475569;line-height:1.6;max-width:100%;font-weight:400}.signal-quality>summary{cursor:pointer;display:flex;gap:9px;flex-wrap:wrap;border:1px solid #dce5f0;border-radius:6px;padding:6px 8px;background:#f7f9fd}.signal-quality b{color:#395b9d}.quality-detail{padding:10px;background:#f8fafc;border:1px solid #e2e8f0;border-radius:6px}.quality-parts{display:flex;gap:12px;flex-wrap:wrap}.quality-contribution{font-variant-numeric:tabular-nums}ul{padding-left:18px}p{margin:6px 0;color:#64748b}dl{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:3px 10px}dt,dd{margin:0}.hash{word-break:break-all;font-size:10px}
+.signal-quality>summary .v3-mid-favorable{color:#7c3aed;background:#f3e8ff;border-radius:4px;padding:0 3px;font-weight:600}.signal-quality>summary .v3-mid-favorable b{color:#7c3aed}
 </style>

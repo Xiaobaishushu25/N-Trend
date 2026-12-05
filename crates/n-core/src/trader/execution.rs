@@ -1175,11 +1175,7 @@ impl ExecutionState {
         for position in self.positions.values_mut() {
             if position.execution_assessment.is_none() {
                 position.execution_assessment = Some(if position.is_manual {
-                    ExecutionAssessment::excluded(
-                        ExecutionClass::ManualIntervention,
-                        now,
-                        actor,
-                    )
+                    ExecutionAssessment::excluded(ExecutionClass::ManualIntervention, now, actor)
                 } else {
                     ExecutionAssessment::normal(now, actor)
                 });
@@ -1196,11 +1192,7 @@ impl ExecutionState {
             } else if trade.id.starts_with("sync_broker:")
                 || trade.exit_reason == "reconciled_broker"
             {
-                ExecutionAssessment::excluded(
-                    ExecutionClass::BrokerReconciliation,
-                    now,
-                    actor,
-                )
+                ExecutionAssessment::excluded(ExecutionClass::BrokerReconciliation, now, actor)
             } else if trade.is_manual
                 || trade.id.starts_with("manual_close:")
                 || trade.id.starts_with("manual_flatten:")
@@ -2394,9 +2386,7 @@ impl ExecutionEngine {
             .values()
             .filter(|candidate| {
                 !candidate.is_closed
-                    && candidate
-                        .instrument_id
-                        .eq_ignore_ascii_case(instrument_id)
+                    && candidate.instrument_id.eq_ignore_ascii_case(instrument_id)
                     && (if candidate.direction == "up" {
                         "buy"
                     } else {
@@ -3205,8 +3195,7 @@ impl ExecutionEngine {
                                         .reason
                                         .as_deref()
                                         .is_some_and(|reason| reason.starts_with("manual"))
-                                        || s
-                                            .closes
+                                        || s.closes
                                             .get(&cond.id)
                                             .is_some_and(|task| task.note.is_some())
                                     {
@@ -3461,11 +3450,7 @@ impl ExecutionEngine {
     pub async fn contract_symbol_map(&self) -> HashMap<String, String> {
         let s = self.state.lock().await;
         let mut map = HashMap::new();
-        for o in s
-            .conditions
-            .values()
-            .filter(|o| s.wants_quotes(o))
-        {
+        for o in s.conditions.values().filter(|o| s.wants_quotes(o)) {
             if !o.instrument_id.is_empty() && !o.symbol.is_empty() {
                 map.insert(o.instrument_id.to_uppercase(), o.symbol.to_uppercase());
             }
@@ -3593,10 +3578,7 @@ impl ExecutionEngine {
         !contract.is_empty() && self.route_entry_blocks.read().await.contains(&contract)
     }
 
-    fn route_blocks_contract(
-        blocks: &std::collections::BTreeSet<String>,
-        contract: &str,
-    ) -> bool {
+    fn route_blocks_contract(blocks: &std::collections::BTreeSet<String>, contract: &str) -> bool {
         blocks.contains(&contract.trim().to_ascii_uppercase())
     }
 
@@ -4067,9 +4049,7 @@ impl ExecutionEngine {
                             if let Some(o) = s.conditions.get_mut(&cond.id) {
                                 if o.trigger_ts.is_none() {
                                     o.trigger_ts = Some(
-                                        self.now_local()
-                                            .format("%Y-%m-%d %H:%M:%S")
-                                            .to_string(),
+                                        self.now_local().format("%Y-%m-%d %H:%M:%S").to_string(),
                                     );
                                 }
                             }
@@ -4991,18 +4971,20 @@ impl ExecutionEngine {
                 cancel_attempts: 0,
                 funds_at_submit,
                 entry_rules: entry_rules.map(Box::new),
-                execution_assessment: Some(if reason
-                    .as_deref()
-                    .is_some_and(|value| value.starts_with("manual"))
-                {
-                    ExecutionAssessment::excluded(
-                        ExecutionClass::ManualIntervention,
-                        now,
-                        AssessmentActor::System,
-                    )
-                } else {
-                    ExecutionAssessment::normal(now, AssessmentActor::System)
-                }),
+                execution_assessment: Some(
+                    if reason
+                        .as_deref()
+                        .is_some_and(|value| value.starts_with("manual"))
+                    {
+                        ExecutionAssessment::excluded(
+                            ExecutionClass::ManualIntervention,
+                            now,
+                            AssessmentActor::System,
+                        )
+                    } else {
+                        ExecutionAssessment::normal(now, AssessmentActor::System)
+                    },
+                ),
             },
         );
         s.record_order_update(&r);

@@ -130,6 +130,18 @@ pub fn up(x: f64, b: [f64; 2]) -> f64 {
     let u = ((x - b[0]) / (b[1] - b[0])).clamp(0., 1.);
     u * u * (3. - 2. * u)
 }
+
+/// Display-only marker for the observed favorable composition inside the
+/// V3-Clean middle band. It must not be used as an execution gate.
+pub fn v3_mid_favorable(quality: Option<&SignalQualityDto>) -> bool {
+    let Some(v3) = quality.and_then(|quality| quality.v3.as_ref()) else {
+        return false;
+    };
+    matches!(
+        (v3.v3_clean, v3.factor_scores[2]),
+        (Some(total), Some(b1)) if (38.0..50.0).contains(&total) && b1 < 50.0
+    )
+}
 fn down(x: f64, b: [f64; 2]) -> f64 {
     1. - up(x, b)
 }

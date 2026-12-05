@@ -417,12 +417,7 @@ fn init_logging(dir: &Path, level: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn prune_application_logs(
-    dir: &Path,
-    prefix: &str,
-    max_age: std::time::Duration,
-    max_bytes: u64,
-) {
+fn prune_application_logs(dir: &Path, prefix: &str, max_age: std::time::Duration, max_bytes: u64) {
     let now = std::time::SystemTime::now();
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;

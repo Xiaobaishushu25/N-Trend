@@ -508,8 +508,7 @@ pub fn evaluate_coverage(
     coverage.stale_only = stale_seen && !valid_seen;
     // 启动/换源后的首轮：已经收到 tick、但还没有可比较的基线。
     // 如果连一条 tick 都没有（全是 Missing），那是真故障，不能借 warming 拖延。
-    coverage.warming =
-        baseline_seen && !valid_seen && !stale_seen && !silent_seen;
+    coverage.warming = baseline_seen && !valid_seen && !stale_seen && !silent_seen;
 
     // 受影响合约 = L1 缺失 ∪ 失效交易所的全部合约。
     let failing_exchanges: BTreeSet<&str> = coverage
@@ -704,7 +703,9 @@ impl ProbeTracker {
                     }
                 }
                 (None, Some(first)) => {
-                    if current.count > first.count && current.last_exchange_ts > first.last_exchange_ts {
+                    if current.count > first.count
+                        && current.last_exchange_ts > first.last_exchange_ts
+                    {
                         sample.detail = "second_tick_advanced".into();
                         ProbeVerdict::Strong
                     } else if current.last_exchange_ts > 0.0
@@ -752,7 +753,11 @@ impl ProbeTracker {
         if self.samples.is_empty() {
             return 0.0;
         }
-        let passed = self.samples.iter().filter(|sample| sample.verdict.passed()).count();
+        let passed = self
+            .samples
+            .iter()
+            .filter(|sample| sample.verdict.passed())
+            .count();
         passed as f64 / self.samples.len() as f64
     }
 
@@ -864,8 +869,7 @@ impl TickGate {
                 return GateVerdict::OutOfOrder;
             }
         }
-        self.order
-            .insert((source, contract.clone()), fingerprint);
+        self.order.insert((source, contract.clone()), fingerprint);
         self.last_accepted.insert(contract, fingerprint);
         GateVerdict::Accept
     }
@@ -1430,8 +1434,8 @@ pub fn exchange_of_contract(contract: &str) -> &'static str {
         "CU" | "AL" | "ZN" | "PB" | "NI" | "SN" | "AU" | "AG" | "RB" | "WR" | "HC" | "SS"
         | "BU" | "RU" | "SP" | "FU" => "SHFE",
         "SC" | "NR" | "LU" | "BC" | "EC" => "INE",
-        "C" | "CS" | "A" | "B" | "M" | "Y" | "P" | "FB" | "BB" | "JD" | "RR" | "L" | "V"
-        | "PP" | "J" | "JM" | "I" | "EG" | "EB" | "PG" | "LH" => "DCE",
+        "C" | "CS" | "A" | "B" | "M" | "Y" | "P" | "FB" | "BB" | "JD" | "RR" | "L" | "V" | "PP"
+        | "J" | "JM" | "I" | "EG" | "EB" | "PG" | "LH" => "DCE",
         "SR" | "CF" | "CY" | "PM" | "WH" | "RI" | "LR" | "JR" | "OI" | "RS" | "RM" | "TA"
         | "MA" | "FG" | "SF" | "SM" | "UR" | "SA" | "CZ" | "PF" | "PK" | "SH" | "PX" | "AP"
         | "CJ" => "CZCE",
@@ -1595,7 +1599,9 @@ impl RouteRuntime {
         inner.pending_emergency = false;
         inner.active = Some(source);
         inner.telemetry.reset();
-        inner.evaluator.commit(source, &reason, emergency, chrono::Utc::now().timestamp());
+        inner
+            .evaluator
+            .commit(source, &reason, emergency, chrono::Utc::now().timestamp());
         inner.committed_at = Some(Instant::now());
         inner.coverage = Coverage::unknown();
         save_snapshot(
@@ -1641,10 +1647,7 @@ impl RouteRuntime {
     }
 
     /// 用最新一份桥接 health 推进逐合约基线，返回本轮判定。
-    pub fn observe_telemetry(
-        &self,
-        health: &CtpMarketHealth,
-    ) -> BTreeMap<String, TickVerdict> {
+    pub fn observe_telemetry(&self, health: &CtpMarketHealth) -> BTreeMap<String, TickVerdict> {
         self.lock().telemetry.observe(health)
     }
 
@@ -1673,9 +1676,7 @@ impl RouteRuntime {
         inner.coverage = coverage.clone();
         inner.candidates = candidates.clone();
         let down = inner.down;
-        let decision = inner
-            .evaluator
-            .observe(&coverage, &candidates, down, now);
+        let decision = inner.evaluator.observe(&coverage, &candidates, down, now);
         inner.decision = decision.clone();
         let blocks = compute_blocks(&mut *inner, &cfg, &decision);
         inner.blocks = blocks;
@@ -1714,7 +1715,11 @@ impl RouteRuntime {
     }
 
     /// 提交后清理预检租约：只退订差集，绝不退订正在供数的合约。
-    pub fn take_expired_leases(&self, desired: &BTreeSet<String>, now: Instant) -> Vec<(SourceId, Vec<String>)> {
+    pub fn take_expired_leases(
+        &self,
+        desired: &BTreeSet<String>,
+        now: Instant,
+    ) -> Vec<(SourceId, Vec<String>)> {
         let mut inner = self.lock();
         let active = inner.active;
         let mut releases = Vec::new();
@@ -1742,22 +1747,24 @@ impl RouteRuntime {
             &inner.decision,
             &inner.stream_id,
         );
-        view["blocked_contracts"] = serde_json::json!(
-            inner.blocks.iter().cloned().collect::<Vec<_>>()
-        );
+        view["blocked_contracts"] =
+            serde_json::json!(inner.blocks.iter().cloned().collect::<Vec<_>>());
         view["pending_target"] = serde_json::json!(inner.pending.map(SourceId::label));
         view["down"] = serde_json::json!(inner.down);
         if let Some(probe) = &inner.probe {
             view["probe"] = probe.clone();
         }
-        view["committed_at"] = serde_json::json!(inner
-            .committed_at
-            .map(|at| at.elapsed().as_secs()));
+        view["committed_at"] =
+            serde_json::json!(inner.committed_at.map(|at| at.elapsed().as_secs()));
         view
     }
 }
 
-fn compute_blocks(inner: &mut RuntimeInner, cfg: &QuoteRouteConfig, decision: &RouteDecision) -> BTreeSet<String> {
+fn compute_blocks(
+    inner: &mut RuntimeInner,
+    cfg: &QuoteRouteConfig,
+    decision: &RouteDecision,
+) -> BTreeSet<String> {
     if cfg.effective_mode().0 != QuoteRouteMode::Auto {
         // observe / disabled 只观测，绝不改变入场行为（§9.3 升级不变性）。
         inner.warm.clear();
@@ -1907,7 +1914,10 @@ async fn collect_ports(ctx: &crate::state::ServerContext) -> Vec<PortCandidate> 
             ) {
                 continue;
             }
-            if let AccountKind::Ctp { port, broker_id, .. } = &runtime.account.kind {
+            if let AccountKind::Ctp {
+                port, broker_id, ..
+            } = &runtime.account.kind
+            {
                 if *port == 0 {
                     continue;
                 }
@@ -1978,8 +1988,10 @@ async fn collect_expected(
             *entry = (volume, contract.clone());
         }
     }
-    let sentinel_contracts: BTreeSet<String> =
-        sentinels.into_values().map(|(_, contract)| contract).collect();
+    let sentinel_contracts: BTreeSet<String> = sentinels
+        .into_values()
+        .map(|(_, contract)| contract)
+        .collect();
 
     let mut expectations = Vec::new();
     for contract in keys.iter().chain(subscribed.iter()) {
@@ -2070,9 +2082,9 @@ async fn route_tick(
         _ => Coverage::unknown(),
     };
 
-    let decision = ctx
-        .quote_route
-        .apply_sample(cfg.clone(), coverage, candidates.clone(), Instant::now());
+    let decision =
+        ctx.quote_route
+            .apply_sample(cfg.clone(), coverage, candidates.clone(), Instant::now());
 
     // auto：预检并排队切换指令；observe 只输出影子决策。
     // 已有待提交目标时不重复预检，避免每 2s 订阅/退订同一个候选。
@@ -2145,11 +2157,8 @@ async fn probe_and_schedule(
 
     // 样本 = 哨兵 ∪ L1 关键合约。关键合约全量纳入（L1 不能抽样），
     // `probe_contracts_max` 只限制额外的哨兵样本数量（§5.1）。
-    let mut samples: Vec<ContractExpectation> = expected
-        .iter()
-        .filter(|row| row.key)
-        .cloned()
-        .collect();
+    let mut samples: Vec<ContractExpectation> =
+        expected.iter().filter(|row| row.key).cloned().collect();
     let mut sentinels: Vec<ContractExpectation> = expected
         .iter()
         .filter(|row| row.sentinel && !row.key)
@@ -2191,7 +2200,11 @@ async fn probe_and_schedule(
         .ok()
         .and_then(Result::ok);
     // 探测基线必须是"订阅前该源自己的状态"；没有基线就走 §3.5 的弱合格通道。
-    let mut tracker = ProbeTracker::new(&samples, baseline.as_ref(), cfg.first_probe_stale_limit_secs);
+    let mut tracker = ProbeTracker::new(
+        &samples,
+        baseline.as_ref(),
+        cfg.first_probe_stale_limit_secs,
+    );
     let already: BTreeSet<String> = baseline
         .as_ref()
         .map(|health| {
@@ -2314,7 +2327,9 @@ mod tests {
         match prefix.as_str() {
             "RB" | "HC" | "BU" | "RU" | "AU" | "AG" | "CU" | "AL" | "ZN" | "NI" | "SN" => "SHFE",
             "MA" | "TA" | "SR" | "CF" | "FG" | "SA" | "UR" | "SF" | "SM" => "CZCE",
-            "I" | "J" | "JM" | "PP" | "L" | "V" | "EG" | "JD" | "M" | "Y" | "P" | "C" | "CS" => "DCE",
+            "I" | "J" | "JM" | "PP" | "L" | "V" | "EG" | "JD" | "M" | "Y" | "P" | "C" | "CS" => {
+                "DCE"
+            }
             _ => "OTHER",
         }
     }
@@ -2487,7 +2502,10 @@ mod tests {
         assert_eq!(telemetry.observe(&empty)["RB2701"], TickVerdict::Missing);
         // 然后推来一条陈旧缓存：只能记基线，不能算有效新行情（P6）。
         let stale = health(vec![instrument("RB2701", 1, 5, 1_999.0, 1_000.0, 0.0)]);
-        assert_eq!(telemetry.observe(&stale)["RB2701"], TickVerdict::BaselineOnly);
+        assert_eq!(
+            telemetry.observe(&stale)["RB2701"],
+            TickVerdict::BaselineOnly
+        );
         // 第 2 条前进才算有效。
         let fresh = health(vec![instrument("RB2701", 2, 6, 2_001.0, 2_000.0, 10.0)]);
         assert_eq!(telemetry.observe(&fresh)["RB2701"], TickVerdict::Valid);
@@ -2601,11 +2619,10 @@ mod tests {
     fn stale_only_source_is_named_explicitly() {
         let cfg = base_cfg();
         let expected = vec![expectation("RB2701", false, true)];
-        let verdicts: BTreeMap<String, TickVerdict> =
-            [("RB2701", TickVerdict::Stale)]
-                .into_iter()
-                .map(|(contract, verdict)| (contract.to_string(), verdict))
-                .collect();
+        let verdicts: BTreeMap<String, TickVerdict> = [("RB2701", TickVerdict::Stale)]
+            .into_iter()
+            .map(|(contract, verdict)| (contract.to_string(), verdict))
+            .collect();
         let local = local_dt(2026, 12, 3, 10, 0);
         let coverage = evaluate_coverage(&cfg, &expected, &verdicts, None, 1_000.0, &local);
         assert!(coverage.stale_only);
@@ -2619,11 +2636,10 @@ mod tests {
     fn first_round_after_startup_is_warming_not_failing() {
         let cfg = base_cfg();
         let expected = vec![expectation("RB2701", true, true)];
-        let verdicts: BTreeMap<String, TickVerdict> =
-            [("RB2701", TickVerdict::BaselineOnly)]
-                .into_iter()
-                .map(|(contract, verdict)| (contract.to_string(), verdict))
-                .collect();
+        let verdicts: BTreeMap<String, TickVerdict> = [("RB2701", TickVerdict::BaselineOnly)]
+            .into_iter()
+            .map(|(contract, verdict)| (contract.to_string(), verdict))
+            .collect();
         let local = local_dt(2026, 12, 3, 10, 0);
         let coverage = evaluate_coverage(&cfg, &expected, &verdicts, None, 1_000.0, &local);
         assert!(coverage.warming);
@@ -2635,11 +2651,10 @@ mod tests {
     fn no_ticks_at_all_is_a_failure_not_a_warmup_round() {
         let cfg = base_cfg();
         let expected = vec![expectation("RB2701", true, true)];
-        let verdicts: BTreeMap<String, TickVerdict> =
-            [("RB2701", TickVerdict::Missing)]
-                .into_iter()
-                .map(|(contract, verdict)| (contract.to_string(), verdict))
-                .collect();
+        let verdicts: BTreeMap<String, TickVerdict> = [("RB2701", TickVerdict::Missing)]
+            .into_iter()
+            .map(|(contract, verdict)| (contract.to_string(), verdict))
+            .collect();
         let local = local_dt(2026, 12, 3, 10, 0);
         let coverage = evaluate_coverage(&cfg, &expected, &verdicts, None, 1_000.0, &local);
         assert!(!coverage.warming);
@@ -2681,7 +2696,10 @@ mod tests {
         }
         inner.coverage = healthy_coverage();
         let blocks = compute_blocks(&mut inner, &cfg, &active);
-        assert!(!blocks.contains("RB2701"), "warmup 完成后应解冻: {blocks:?}");
+        assert!(
+            !blocks.contains("RB2701"),
+            "warmup 完成后应解冻: {blocks:?}"
+        );
 
         // 从未被阻断过的合约不做无谓的冻结。
         let mut fresh = RuntimeInner::fresh(cfg.clone(), Some(SourceId::Ctp(8769)));
@@ -2772,21 +2790,37 @@ mod tests {
         let mut gate = TickGate::new();
         let source = SourceId::Ctp(8769);
         assert_eq!(
-            gate.accept(source, "RB2701", TickFingerprint::new(100.0, Some(10.0), 3000.0)),
+            gate.accept(
+                source,
+                "RB2701",
+                TickFingerprint::new(100.0, Some(10.0), 3000.0)
+            ),
             GateVerdict::Accept
         );
         assert_eq!(
-            gate.accept(source, "RB2701", TickFingerprint::new(99.0, Some(9.0), 2999.0)),
+            gate.accept(
+                source,
+                "RB2701",
+                TickFingerprint::new(99.0, Some(9.0), 2999.0)
+            ),
             GateVerdict::OutOfOrder
         );
         // 同一时间戳、不同成交量：是新行情。
         assert_eq!(
-            gate.accept(source, "RB2701", TickFingerprint::new(100.0, Some(11.0), 3000.0)),
+            gate.accept(
+                source,
+                "RB2701",
+                TickFingerprint::new(100.0, Some(11.0), 3000.0)
+            ),
             GateVerdict::Accept
         );
         // 同一时间戳、同量、同价：完全重复。
         assert_eq!(
-            gate.accept(source, "RB2701", TickFingerprint::new(100.0, Some(11.0), 3000.0)),
+            gate.accept(
+                source,
+                "RB2701",
+                TickFingerprint::new(100.0, Some(11.0), 3000.0)
+            ),
             GateVerdict::Duplicate
         );
     }
@@ -2797,18 +2831,30 @@ mod tests {
         let old = SourceId::Ctp(8769);
         let new = SourceId::Ctp(8766);
         assert_eq!(
-            gate.accept(old, "RB2701", TickFingerprint::new(100.0, Some(10.0), 3000.0)),
+            gate.accept(
+                old,
+                "RB2701",
+                TickFingerprint::new(100.0, Some(10.0), 3000.0)
+            ),
             GateVerdict::Accept
         );
         gate.on_source_commit();
         // 新源首条与旧源末条完全相同：仍然被最后指纹拦下。
         assert_eq!(
-            gate.accept(new, "RB2701", TickFingerprint::new(100.0, Some(10.0), 3000.0)),
+            gate.accept(
+                new,
+                "RB2701",
+                TickFingerprint::new(100.0, Some(10.0), 3000.0)
+            ),
             GateVerdict::Duplicate
         );
         // 新源首条 exchange_ts 略早于旧源：排序水位已清，保留。
         assert_eq!(
-            gate.accept(new, "RB2701", TickFingerprint::new(99.5, Some(10.0), 2999.5)),
+            gate.accept(
+                new,
+                "RB2701",
+                TickFingerprint::new(99.5, Some(10.0), 2999.5)
+            ),
             GateVerdict::Accept
         );
     }
@@ -2837,7 +2883,11 @@ mod tests {
     fn lease_release_only_unsubscribes_the_difference() {
         let lease = SubscriptionLease::new(
             SourceId::Ctp(8766),
-            ["RB2701".to_string(), "MA701".to_string(), "I2701".to_string()],
+            [
+                "RB2701".to_string(),
+                "MA701".to_string(),
+                "I2701".to_string(),
+            ],
             Duration::from_secs(5),
             Instant::now(),
         );
@@ -2854,11 +2904,10 @@ mod tests {
     fn failed_coverage() -> Coverage {
         let cfg = base_cfg();
         let expected = vec![expectation("RB2701", true, false)];
-        let verdicts: BTreeMap<String, TickVerdict> =
-            [("RB2701", TickVerdict::Silent)]
-                .into_iter()
-                .map(|(contract, verdict)| (contract.to_string(), verdict))
-                .collect();
+        let verdicts: BTreeMap<String, TickVerdict> = [("RB2701", TickVerdict::Silent)]
+            .into_iter()
+            .map(|(contract, verdict)| (contract.to_string(), verdict))
+            .collect();
         let local = local_dt(2026, 12, 3, 10, 0);
         evaluate_coverage(&cfg, &expected, &verdicts, None, 1_000.0, &local)
     }
@@ -2866,11 +2915,10 @@ mod tests {
     fn healthy_coverage() -> Coverage {
         let cfg = base_cfg();
         let expected = vec![expectation("RB2701", true, false)];
-        let verdicts: BTreeMap<String, TickVerdict> =
-            [("RB2701", TickVerdict::Valid)]
-                .into_iter()
-                .map(|(contract, verdict)| (contract.to_string(), verdict))
-                .collect();
+        let verdicts: BTreeMap<String, TickVerdict> = [("RB2701", TickVerdict::Valid)]
+            .into_iter()
+            .map(|(contract, verdict)| (contract.to_string(), verdict))
+            .collect();
         let local = local_dt(2026, 12, 3, 10, 0);
         evaluate_coverage(&cfg, &expected, &verdicts, None, 1_000.0, &local)
     }

@@ -715,7 +715,10 @@ fn latest_rollover_contracts(
             (row.confirmed, row.ts.as_str()) > (*confirmed, ts.as_str())
         });
         if replace {
-            latest_by_sym.insert(sym, (row.confirmed, row.ts.clone(), row.to_contract.clone()));
+            latest_by_sym.insert(
+                sym,
+                (row.confirmed, row.ts.clone(), row.to_contract.clone()),
+            );
         }
     }
     latest_by_sym
@@ -742,10 +745,7 @@ async fn ctp_port_candidates(quote_ctx: &ServerContext) -> Vec<crate::quote_rout
     let mut candidates = Vec::new();
     if let Some(manager) = quote_ctx.instances.get() {
         for r in manager.all().await {
-            if matches!(
-                r.broker,
-                n_core::trader::broker::BrokerClient::Disabled(_)
-            ) {
+            if matches!(r.broker, n_core::trader::broker::BrokerClient::Disabled(_)) {
                 continue;
             }
             let n_core::trader::instances::AccountKind::Ctp {
@@ -842,7 +842,10 @@ async fn resolve_quote_source(quote_ctx: &ServerContext) -> n_core::trader::Quot
             &cfg,
             &candidates,
             tianqin,
-            quote_ctx.quote_route.current_port().map(crate::quote_route::SourceId::Ctp),
+            quote_ctx
+                .quote_route
+                .current_port()
+                .map(crate::quote_route::SourceId::Ctp),
         );
         if selection.source() == Some(crate::quote_route::SourceId::Tianqin) {
             n_core::trader::QuoteSource::Tianqin
@@ -978,9 +981,7 @@ async fn collect_ctp_subscriptions(
                 };
                 let upper = contract.to_uppercase();
                 continuous_cache.insert(sym.clone(), (contract.clone(), now_inst));
-                contracts_by_upper
-                    .entry(upper.clone())
-                    .or_insert(contract);
+                contracts_by_upper.entry(upper.clone()).or_insert(contract);
                 contract_to_symbol.insert(upper.clone(), sym.clone());
                 main_contract_to_symbol.insert(upper, sym.clone());
                 false
@@ -1278,7 +1279,8 @@ fn spawn_execution(ctx: Arc<ServerContext>) {
         let mut ctp_subscribed = std::collections::HashSet::<String>::new();
         // 上一次写入观测的行情流标识，避免事件流稳定时反复刷新路由快照。
         let mut routed_stream = String::new();
-        let mut stream_backoff = StreamBackoff::new(Duration::from_millis(500), Duration::from_secs(30));
+        let mut stream_backoff =
+            StreamBackoff::new(Duration::from_millis(500), Duration::from_secs(30));
         let mut stream_connect_log = RepeatLimiter::new(Duration::from_secs(60));
         let mut stream_error_log = RepeatLimiter::new(Duration::from_secs(30));
         let mut sse_digest = SseDigest::new();
@@ -1347,7 +1349,11 @@ fn spawn_execution(ctx: Arc<ServerContext>) {
                 if let Some(port) = source.ctp_port() {
                     let client = n_core::trader::CtpTraderClient::for_port(port);
                     if client.unsubscribe_market(&contracts).await.is_ok() {
-                        tracing::info!(port, contracts = contracts.len(), "预检租约到期，已退订差集");
+                        tracing::info!(
+                            port,
+                            contracts = contracts.len(),
+                            "预检租约到期，已退订差集"
+                        );
                     }
                 }
             }
@@ -1508,11 +1514,7 @@ fn spawn_execution(ctx: Arc<ServerContext>) {
                             .cloned()
                             .collect();
                         if !missing.is_empty() {
-                            if ctp
-                                .subscribe_market(&missing)
-                                .await
-                                .is_ok()
-                            {
+                            if ctp.subscribe_market(&missing).await.is_ok() {
                                 for c in &missing {
                                     ctp_subscribed.insert(c.to_uppercase());
                                 }
@@ -1590,9 +1592,9 @@ fn spawn_execution(ctx: Arc<ServerContext>) {
                                             port,
                                             "切换候选提交超时"
                                         );
-                                        quote_ctx
-                                            .quote_route
-                                            .abandon_target(crate::quote_route::SourceId::Ctp(port));
+                                        quote_ctx.quote_route.abandon_target(
+                                            crate::quote_route::SourceId::Ctp(port),
+                                        );
                                         continue;
                                     }
                                 }
@@ -1619,7 +1621,9 @@ fn spawn_execution(ctx: Arc<ServerContext>) {
                                     handle_market_poll_failed(&quote_ctx).await;
                                 }
                                 let delay = stream_backoff.next();
-                                if let Some(suppressed) = stream_error_log.allow(&format!("{port}:{e}")) {
+                                if let Some(suppressed) =
+                                    stream_error_log.allow(&format!("{port}:{e}"))
+                                {
                                     tracing::warn!(
                                         port,
                                         delay_ms = delay.as_millis() as u64,
@@ -2319,6 +2323,9 @@ async fn publish_scan_signals(ctx: &Arc<ServerContext>, res: &ScanResult) {
                         .get(&w.id)
                         .and_then(|quality| quality.v3.as_ref())
                         .and_then(|v3| v3.v3_clean),
+                    v3_mid_favorable: Some(n_core::quality::v3_mid_favorable(
+                        res.quality_by_event.get(&w.id),
+                    )),
                     entry: w.entry,
                     stop: w.stop,
                     target: w.target,
@@ -2356,6 +2363,7 @@ async fn publish_scan_signals(ctx: &Arc<ServerContext>, res: &ScanResult) {
                     grade: t.grade.clone(),
                     score: t.entry_score,
                     v3_score: None,
+                    v3_mid_favorable: None,
                     entry: t.entry,
                     stop: t.stop,
                     target: t.target,

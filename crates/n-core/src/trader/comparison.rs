@@ -426,8 +426,8 @@ impl ComparisonBook {
         };
         for run in &mut self.runs {
             let min_ticks = run.definition.execution_config.min_entry_risk_ticks;
-            let factor_study = run.definition.entry_factor_version.as_deref()
-                == Some(entry_factors::VERSION);
+            let factor_study =
+                run.definition.entry_factor_version.as_deref() == Some(entry_factors::VERSION);
             let stale_version = run.definition.version != COMPARISON_VERSION;
             for record in run.signals.values_mut() {
                 if !record
@@ -438,10 +438,9 @@ impl ComparisonBook {
                     continue;
                 }
                 let matched = instrument_match(&record.condition.instrument_id);
-                let has_expired_flat = record
-                    .variants
-                    .iter()
-                    .any(|lane| lane.status == "open" && lane.flat_at.is_some_and(|at| now >= at + 120));
+                let has_expired_flat = record.variants.iter().any(|lane| {
+                    lane.status == "open" && lane.flat_at.is_some_and(|at| now >= at + 120)
+                });
                 if !matched && !has_expired_flat && !stale_version {
                     continue;
                 }
@@ -494,15 +493,24 @@ impl ComparisonBook {
                 if record.last_quote.is_some_and(|old| q.timestamp < old.0) {
                     continue;
                 }
-                let sign = if record.condition.direction == "up" { 1.0 } else { -1.0 };
+                let sign = if record.condition.direction == "up" {
+                    1.0
+                } else {
+                    -1.0
+                };
                 if factor_study
                     && record.entry_factor_evidence.is_none()
-                    && record.variants.iter().any(|lane| lane.id == baseline_lane(min_ticks) && lane.status == "pending")
+                    && record
+                        .variants
+                        .iter()
+                        .any(|lane| lane.id == baseline_lane(min_ticks) && lane.status == "pending")
                     && record.condition.risk / q.tick + 1e-6 >= f64::from(min_ticks)
                     && (q.last - record.condition.entry_price) * sign >= 0.0
                 {
                     record.entry_factor_evidence = Some(EntryFactorEvidence::freeze(
-                        record, q.timestamp, self.hourly.get(&record.condition.symbol),
+                        record,
+                        q.timestamp,
+                        self.hourly.get(&record.condition.symbol),
                     ));
                     changed = true;
                 }
@@ -556,7 +564,9 @@ impl ComparisonBook {
     pub fn mark_quote_gap_for(&mut self, dropped: Option<&ExecutionQuote>) {
         self.mark_matching_gaps(|signal| {
             dropped.is_none_or(|quote| {
-                quote.instrument_id.eq_ignore_ascii_case(&signal.condition.instrument_id)
+                quote
+                    .instrument_id
+                    .eq_ignore_ascii_case(&signal.condition.instrument_id)
                     && quote.timestamp >= signal.observed_at
                     && signal.last_quote.is_none_or(|old| quote.timestamp >= old.0)
             })
@@ -566,24 +576,31 @@ impl ComparisonBook {
     pub(super) fn mark_gap(&mut self, gap: &super::shadow_market::QuoteGap<'_>) {
         self.mark_matching_gaps(|signal| {
             gap.affects(
-                &signal.condition.instrument_id, signal.observed_at, signal.last_quote.map(|quote| quote.0),
+                &signal.condition.instrument_id,
+                signal.observed_at,
+                signal.last_quote.map(|quote| quote.0),
             )
         });
     }
 
     fn mark_matching_gaps(&mut self, affected: impl Fn(&PairedSignal) -> bool) {
         for signal in self.runs.iter_mut().flat_map(|r| r.signals.values_mut()) {
-            if affected(signal) && signal
-                .variants
-                .iter()
-                .any(|v| v.status == "open" || v.status == "pending")
+            if affected(signal)
+                && signal
+                    .variants
+                    .iter()
+                    .any(|v| v.status == "open" || v.status == "pending")
             {
                 // Old stored gap flags have no per-lane evidence. Keep those
                 // exclusions in effect when observations are resumed.
                 if signal.quote_gap_count == 0 || !signal.gap_variants.is_empty() {
-                    signal.gap_variants.extend(signal.variants.iter()
-                        .filter(|lane| lane.status == "open" || lane.status == "pending")
-                        .map(|lane| lane.id.clone()));
+                    signal.gap_variants.extend(
+                        signal
+                            .variants
+                            .iter()
+                            .filter(|lane| lane.status == "open" || lane.status == "pending")
+                            .map(|lane| lane.id.clone()),
+                    );
                 }
                 signal.quote_gap_count += 1;
             }
@@ -691,7 +708,9 @@ impl ComparisonBook {
                 pair.add(&record);
             }
             if let Some(lane) = entry_factor_lane(&run.definition, &record) {
-                run.archive.entry_factors.get_or_insert_with(EntryFactorStats::default)
+                run.archive
+                    .entry_factors
+                    .get_or_insert_with(EntryFactorStats::default)
                     .add(&record, lane);
             }
             run.archive.signals += 1;
@@ -739,7 +758,10 @@ impl ComparisonBook {
     }
 }
 
-fn entry_factor_lane<'a>(definition: &ExperimentDefinition, signal: &'a PairedSignal) -> Option<&'a VariantTrade> {
+fn entry_factor_lane<'a>(
+    definition: &ExperimentDefinition,
+    signal: &'a PairedSignal,
+) -> Option<&'a VariantTrade> {
     definition.entry_factor_version.as_ref()?;
     let id = baseline_lane(definition.execution_config.min_entry_risk_ticks);
     signal.variants.iter().find(|lane| lane.id == id)
@@ -791,7 +813,7 @@ impl PairedEffect {
         {
             return;
         }
-    if signal.variant_has_gap(a) || signal.variant_has_gap(b) {
+        if signal.variant_has_gap(a) || signal.variant_has_gap(b) {
             return;
         }
         self.matched_signals += 1;
@@ -883,7 +905,8 @@ fn next_flat_checkpoint(symbol: &str, now: i64) -> Option<i64> {
     for day in 0..=7 {
         let day = date.checked_add_days(Days::new(day))?;
         for (h, m) in [(0, 58), (2, 28), (14, 58), (22, 58), (23, 28)] {
-            let at = local.offset()
+            let at = local
+                .offset()
                 .from_local_datetime(&day.and_hms_opt(h, m, 0)?)
                 .single()?;
             if at.timestamp() > now && check_pre_close_checkpoint(symbol, &at, 2).is_some() {

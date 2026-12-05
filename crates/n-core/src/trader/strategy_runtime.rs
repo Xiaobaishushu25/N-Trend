@@ -484,9 +484,11 @@ impl ExecutionEngine {
         let s = self.state.lock().await;
         let mut definitions =
             HashMap::from([(s.definition.revision.clone(), s.definition.clone())]);
-        for c in s.conditions.values().filter(|c| {
-            s.wants_quotes(c) || s.positions.get(&c.id).is_some_and(|p| !p.is_closed)
-        }) {
+        for c in s
+            .conditions
+            .values()
+            .filter(|c| s.wants_quotes(c) || s.positions.get(&c.id).is_some_and(|p| !p.is_closed))
+        {
             if let Some(f) = &c.frozen {
                 definitions.insert(f.definition.revision.clone(), f.definition.clone());
             }

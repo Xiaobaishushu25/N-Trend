@@ -568,7 +568,9 @@ impl QuoteRouteConfig {
             ));
         }
         if self.forced_ctp_port != 0 && raw == "tianqin" {
-            warnings.push("quote_route.forced_ctp_port 与 forced_source=tianqin 冲突，端口强制已忽略".into());
+            warnings.push(
+                "quote_route.forced_ctp_port 与 forced_source=tianqin 冲突，端口强制已忽略".into(),
+            );
         }
         if self.mode == QuoteRouteMode::Auto && self.preferred_ports.is_empty() {
             warnings.push("quote_route.mode=auto 缺少 preferred_ports，实际按 observe 运行".into());
@@ -579,14 +581,17 @@ impl QuoteRouteConfig {
             ("overall_coverage_min", self.overall_coverage_min),
         ] {
             if !(0.0..=1.0).contains(&value) {
-                warnings.push(format!("quote_route.{name}={value} 超出 [0,1]，已按边界值生效"));
+                warnings.push(format!(
+                    "quote_route.{name}={value} 超出 [0,1]，已按边界值生效"
+                ));
             }
         }
         if self.probe_window_secs == 0 {
             warnings.push("quote_route.probe_window_secs=0 会让预检必然超时，已按 1s 生效".into());
         }
         if self.commit_timeout_ms == 0 {
-            warnings.push("quote_route.commit_timeout_ms=0 会禁止任何切换，已按 1000ms 生效".into());
+            warnings
+                .push("quote_route.commit_timeout_ms=0 会禁止任何切换，已按 1000ms 生效".into());
         }
         if self.forced_ctp_port != 0 && !self.preferred_ports.contains(&self.forced_ctp_port) {
             // 强制端口优先于 preferred_ports，这里只是提示配置冗余/矛盾。

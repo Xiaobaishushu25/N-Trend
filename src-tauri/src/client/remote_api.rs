@@ -909,8 +909,11 @@ impl RemoteApiClient {
         &self,
         request: &ReviewInstanceBatchRequest,
     ) -> Result<ReviewInstanceBatchResponse, ApiErrorResponse> {
-        self.execute(self.request(Method::POST, "review/instances/batch").json(request))
-            .await
+        self.execute(
+            self.request(Method::POST, "review/instances/batch")
+                .json(request),
+        )
+        .await
     }
     pub async fn review_instances_summary(
         &self,

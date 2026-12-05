@@ -764,6 +764,7 @@ export interface NotificationSignal {
   grade: string
   score: number
   v3_score?: number | null
+  v3_mid_favorable?: boolean | null
   entry: number
   stop: number
   target: number

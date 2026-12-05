@@ -469,6 +469,8 @@ pub struct NotificationSignal {
     pub score: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub v3_score: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub v3_mid_favorable: Option<bool>,
     pub entry: f64,
     pub stop: f64,
     pub target: f64,

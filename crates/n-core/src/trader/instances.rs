@@ -159,7 +159,9 @@ impl InstanceManager {
         };
         if !catalog.instances.contains_key(DEFAULT_INSTANCE) {
             let account_identity = default.account_identity().await;
-            let identity = account_identity.as_deref().and_then(|account| account.split_once(':'));
+            let identity = account_identity
+                .as_deref()
+                .and_then(|account| account.split_once(':'));
             let (broker, user) = identity.unwrap_or(("", ""));
             catalog.accounts.insert(
                 "default".into(),
@@ -569,69 +571,67 @@ impl InstanceManager {
             let id = r.definition.id.clone();
             let name = r.definition.name.clone();
             let _control = r.control.lock().await;
-            let entry = match super::candidates::replace_fee_profile(
-                &r.engine.definition().await,
-                fees,
-            ) {
-                Ok(None) => json!({
-                    "instance_id": id,
-                    "name": name,
-                    "status": "skipped",
-                    "detail": "该策略未冻结费用表",
-                }),
-                Ok(Some(super::candidates::FeeProfileReplacement {
-                    changed: false,
-                    fee_version,
-                    ..
-                })) => json!({
-                    "instance_id": id,
-                    "name": name,
-                    "status": "unchanged",
-                    "fee_version": fee_version,
-                }),
-                Ok(Some(super::candidates::FeeProfileReplacement {
-                    definition,
-                    changed: true,
-                    previous_fee_version,
-                    fee_version,
-                })) => match r
-                    .engine
-                    .configure_strategy_with_note(
+            let entry =
+                match super::candidates::replace_fee_profile(&r.engine.definition().await, fees) {
+                    Ok(None) => json!({
+                        "instance_id": id,
+                        "name": name,
+                        "status": "skipped",
+                        "detail": "该策略未冻结费用表",
+                    }),
+                    Ok(Some(super::candidates::FeeProfileReplacement {
+                        changed: false,
+                        fee_version,
+                        ..
+                    })) => json!({
+                        "instance_id": id,
+                        "name": name,
+                        "status": "unchanged",
+                        "fee_version": fee_version,
+                    }),
+                    Ok(Some(super::candidates::FeeProfileReplacement {
                         definition,
-                        r.engine.get_config().await,
-                        Some(format!(
-                            "跟随全局费用表：{} → {}",
-                            previous_fee_version.as_deref().unwrap_or("未知"),
-                            fee_version
-                        )),
-                    )
-                    .await
-                {
-                    Ok(()) => {
-                        *r.published.write().await = Default::default();
-                        json!({
+                        changed: true,
+                        previous_fee_version,
+                        fee_version,
+                    })) => match r
+                        .engine
+                        .configure_strategy_with_note(
+                            definition,
+                            r.engine.get_config().await,
+                            Some(format!(
+                                "跟随全局费用表：{} → {}",
+                                previous_fee_version.as_deref().unwrap_or("未知"),
+                                fee_version
+                            )),
+                        )
+                        .await
+                    {
+                        Ok(()) => {
+                            *r.published.write().await = Default::default();
+                            json!({
+                                "instance_id": id,
+                                "name": name,
+                                "status": "updated",
+                                "previous_fee_version": previous_fee_version,
+                                "fee_version": fee_version,
+                            })
+                        }
+                        Err(error) => json!({
                             "instance_id": id,
                             "name": name,
-                            "status": "updated",
-                            "previous_fee_version": previous_fee_version,
+                            "status": "error",
                             "fee_version": fee_version,
-                        })
-                    }
+                            "detail": error.to_string(),
+                        }),
+                    },
                     Err(error) => json!({
                         "instance_id": id,
                         "name": name,
                         "status": "error",
-                        "fee_version": fee_version,
                         "detail": error.to_string(),
                     }),
-                },
-                Err(error) => json!({
-                    "instance_id": id,
-                    "name": name,
-                    "status": "error",
-                    "detail": error.to_string(),
-                }),
-            };
+                };
             results.push(entry);
         }
         results

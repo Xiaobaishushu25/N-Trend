@@ -211,7 +211,9 @@ impl ExecutionState {
         progress: &HashMap<String, super::OrderProgress>,
         id: &str,
     ) -> i32 {
-        progress.get(id).map_or(0, |progress| progress.exit_reserved)
+        progress
+            .get(id)
+            .map_or(0, |progress| progress.exit_reserved)
     }
 }
 

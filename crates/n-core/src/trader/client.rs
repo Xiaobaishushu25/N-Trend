@@ -95,7 +95,12 @@ mod tests {
 
         // Zero price_tick falls back cleanly via precision::effective_tick
         let mut zero_tick_ev = event.clone();
-        if let CtpMarketEvent::Tick { ref mut price_tick, ref mut instrument_id, .. } = zero_tick_ev {
+        if let CtpMarketEvent::Tick {
+            ref mut price_tick,
+            ref mut instrument_id,
+            ..
+        } = zero_tick_ev
+        {
             *instrument_id = "bu2701".into();
             *price_tick = 0.0;
         }
@@ -126,9 +131,13 @@ mod tests {
         let client = CtpTraderClient::new(format!("http://{addr}"));
         let mut sse = client.market_event_stream("", None).await.unwrap();
         let first = sse.next_event().await.unwrap();
-        assert!(matches!(first, CtpMarketEvent::Status { ref status, .. } if status == "logged_in"));
+        assert!(
+            matches!(first, CtpMarketEvent::Status { ref status, .. } if status == "logged_in")
+        );
         let second = sse.next_event().await.unwrap();
-        assert!(matches!(second, CtpMarketEvent::Gap { ref reason, .. } if reason == "ring_buffer_overflow"));
+        assert!(
+            matches!(second, CtpMarketEvent::Gap { ref reason, .. } if reason == "ring_buffer_overflow")
+        );
         server.join().unwrap();
     }
 
@@ -597,14 +606,23 @@ impl CtpTraderClient {
     }
 
     pub async fn settlement(&self, trading_day: &str) -> Result<super::execution::SettlementReply> {
-        anyhow::ensure!(self.expected_identity.read().unwrap().as_ref().is_some_and(|(broker, user)|
-            !broker.is_empty() && !user.is_empty()), "结算查询缺少柜台账户身份");
-        Ok(self.mutation("/settlement/query")
+        anyhow::ensure!(
+            self.expected_identity
+                .read()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|(broker, user)| !broker.is_empty() && !user.is_empty()),
+            "结算查询缺少柜台账户身份"
+        );
+        Ok(self
+            .mutation("/settlement/query")
             .timeout(Duration::from_secs(30))
             .json(&serde_json::json!({"trading_day": trading_day}))
-            .send().await?
+            .send()
+            .await?
             .error_for_status()?
-            .json().await?)
+            .json()
+            .await?)
     }
 
     pub async fn positions(&self) -> Result<Vec<TraderPosition>> {

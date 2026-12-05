@@ -25,6 +25,7 @@ fn notice(
     event: &pattern_events::Model,
     kind: &str,
     v3_score: Option<f64>,
+    v3_mid_favorable: Option<bool>,
 ) -> NewNotificationHistoryItem {
     let is_trigger = kind == "trigger";
     NewNotificationHistoryItem {
@@ -53,6 +54,7 @@ fn notice(
             grade: event.grade.clone(),
             score: event.entry_score,
             v3_score,
+            v3_mid_favorable,
             entry: event.entry,
             stop: event.stop,
             target: event.target,
@@ -207,17 +209,23 @@ async fn deliver(ctx: &Arc<ServerContext>, task: &outbox::Delivery) -> Result<De
             } else {
                 "trigger"
             };
-            let v3_score = if kind == "warning" {
+            let quality = if kind == "warning" {
                 n_core::quality::store::display(&ctx.db, std::slice::from_ref(&e))
                     .await
-                    .get(&e.id)
-                    .and_then(|quality| quality.v3.as_ref())
-                    .and_then(|v3| v3.v3_clean)
+                    .remove(&e.id)
             } else {
                 None
             };
+            let v3_score = quality
+                .as_ref()
+                .and_then(|quality| quality.v3.as_ref())
+                .and_then(|v3| v3.v3_clean);
+            let v3_mid_favorable = quality
+                .as_ref()
+                .map(|quality| n_core::quality::v3_mid_favorable(Some(quality)));
             if let Some(saved) =
-                outbox::persist_notice(&ctx.db, task, &notice(&e, kind, v3_score)).await?
+                outbox::persist_notice(&ctx.db, task, &notice(&e, kind, v3_score, v3_mid_favorable))
+                    .await?
             {
                 ctx.realtime_hub
                     .broadcast(

@@ -28,19 +28,35 @@ import type {
 
 export type LiveTraderTab = 'positions' | 'conditions' | 'history' | 'comparison' | 'orders'
 
-function extractV3ScoreFromEvidence(evidence: unknown): number | null {
-  if (!evidence || typeof evidence !== 'object') return null
+interface V3EvidenceMetrics { score: number | null; b1: number | null }
+
+function extractV3MetricsFromEvidence(evidence: unknown, depth = 0): V3EvidenceMetrics {
+  if (!evidence || typeof evidence !== 'object' || depth > 5) return { score: null, b1: null }
   const record = evidence as Record<string, unknown>
-  if (typeof record.v3_clean === 'number' && Number.isFinite(record.v3_clean)) return record.v3_clean
+  let score = typeof record.v3_clean === 'number' && Number.isFinite(record.v3_clean) ? record.v3_clean : null
+  let b1: number | null = null
   const v3 = record.v3 as Record<string, unknown> | undefined
-  if (v3 && typeof v3.v3_clean === 'number' && Number.isFinite(v3.v3_clean)) return v3.v3_clean
+  if (v3 && typeof v3.v3_clean === 'number' && Number.isFinite(v3.v3_clean)) score = v3.v3_clean
+  if (v3 && Array.isArray(v3.factor_scores) && typeof v3.factor_scores[2] === 'number' && Number.isFinite(v3.factor_scores[2])) b1 = v3.factor_scores[2]
   const quality = record.quality as Record<string, unknown> | undefined
   const qv3 = quality?.v3 as Record<string, unknown> | undefined
-  if (qv3 && typeof qv3.v3_clean === 'number' && Number.isFinite(qv3.v3_clean)) return qv3.v3_clean
-  if (record.signal && typeof record.signal === 'object') {
-    return extractV3ScoreFromEvidence(record.signal)
+  if (qv3 && typeof qv3.v3_clean === 'number' && Number.isFinite(qv3.v3_clean)) score = qv3.v3_clean
+  if (qv3 && Array.isArray(qv3.factor_scores) && typeof qv3.factor_scores[2] === 'number' && Number.isFinite(qv3.factor_scores[2])) b1 = qv3.factor_scores[2]
+  if (score != null && b1 != null) return { score, b1 }
+  for (const key of ['source_evidence', 'signal']) {
+    const nested = record[key]
+    if (!nested || typeof nested !== 'object') continue
+    const found = extractV3MetricsFromEvidence(nested, depth + 1)
+    score ??= found.score
+    b1 ??= found.b1
+    if (score != null && b1 != null) break
   }
-  return null
+  return { score, b1 }
+}
+
+function isV3MidFavorableEvidence(evidence: unknown): boolean {
+  const { score, b1 } = extractV3MetricsFromEvidence(evidence)
+  return score != null && b1 != null && score >= 38 && score < 50 && b1 < 50
 }
 
 interface DiagnosticChange {
@@ -377,7 +393,7 @@ export const useLiveTraderStore = defineStore('liveTrader', {
       return (item) => {
         if (!item) return null
         if (typeof item.v3_score === 'number' && Number.isFinite(item.v3_score)) return item.v3_score
-        const fromSelf = extractV3ScoreFromEvidence(item.signal_evidence)
+        const fromSelf = extractV3MetricsFromEvidence(item.signal_evidence).score
         if (fromSelf != null) return fromSelf
         const condId = item.condition_order_id || item.id || ''
         const cond = this.conditionMap[condId] as
@@ -385,7 +401,18 @@ export const useLiveTraderStore = defineStore('liveTrader', {
           | undefined
         if (!cond) return null
         if (typeof cond.v3_score === 'number' && Number.isFinite(cond.v3_score)) return cond.v3_score
-        return extractV3ScoreFromEvidence(cond.signal_evidence)
+        return extractV3MetricsFromEvidence(cond.signal_evidence).score
+      }
+    },
+    resolveV3MidFavorable(): (item?: { id?: string; v3_mid_favorable?: boolean | null; signal_evidence?: unknown; condition_order_id?: string | null } | null) => boolean {
+      return (item) => {
+        if (!item) return false
+        if (item.v3_mid_favorable === true || isV3MidFavorableEvidence(item.signal_evidence)) return true
+        const condId = item.condition_order_id || item.id || ''
+        const cond = this.conditionMap[condId] as
+          | { v3_mid_favorable?: boolean | null; signal_evidence?: unknown }
+          | undefined
+        return cond?.v3_mid_favorable === true || isV3MidFavorableEvidence(cond?.signal_evidence)
       }
     },
     resolveWarningBarTs(): (item?: { warning_bar_ts?: string | null; condition_order_id?: string } | null) => string | null {

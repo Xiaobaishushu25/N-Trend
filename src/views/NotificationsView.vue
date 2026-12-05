@@ -175,7 +175,11 @@ onBeforeUnmount(() => {
               {{ levelLabelWithSuffix(item.signal.level) }} · {{ item.signal.grade }}
             </span>
             <span class="signal-score">评分 {{ item.signal.score.toFixed(2) }}</span>
-            <span v-if="item.kind === 'warning' || item.signal.v3_score != null" class="signal-score">V3 {{ item.signal.v3_score?.toFixed(1) ?? '—' }}</span>
+            <span
+              v-if="item.kind === 'warning' || item.signal.v3_score != null"
+              class="signal-score"
+              :class="{ 'v3-mid-favorable': item.signal.v3_mid_favorable }"
+            >V3 {{ item.signal.v3_score?.toFixed(1) ?? '—' }}</span>
             <span v-if="item.signal.time" class="signal-time">{{ item.signal.time }}</span>
           </div>
 
@@ -388,6 +392,10 @@ onBeforeUnmount(() => {
 .manual-history-role-badge {
   color: #0f766e;
   background: rgba(20, 184, 166, 0.1);
+}
+.signal-score.v3-mid-favorable {
+  color: #7c3aed;
+  background: #f3e8ff;
 }
 .manual-history-reason {
   flex: 1 1 100%;

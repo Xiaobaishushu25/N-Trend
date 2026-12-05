@@ -5,8 +5,8 @@
 use super::contract_guard::ContractGuard;
 use super::p3::risk_budget::{self, BudgetSettings, RiskBudget};
 use super::*;
-use crate::trader::policy::align_protection;
 use crate::trader::model::ExecutionQuote;
+use crate::trader::policy::align_protection;
 
 pub const ID: &str = "n_p4_v1";
 pub const VERSION: &str = "1";
@@ -162,9 +162,7 @@ impl P4Parameters {
         self.budget()?;
         ensure!(self.max_lots == 1, "P4 V1 固定最多一手");
         ensure!(
-            self.min_v3_clean.is_finite()
-                && self.min_v3_clean > 0.
-                && self.min_v3_clean <= 100.,
+            self.min_v3_clean.is_finite() && self.min_v3_clean > 0. && self.min_v3_clean <= 100.,
             "P4 V3-Clean门槛必须在 (0, 100] 区间"
         );
         ensure!(
@@ -335,8 +333,10 @@ impl Strategy for P4Strategy {
             {
                 Some("contract_metadata_mismatch")
             } else {
-                self.guard()
-                    .contract_block(&snapshot.instrument, self.base.calendar_time(plan.created_at))
+                self.guard().contract_block(
+                    &snapshot.instrument,
+                    self.base.calendar_time(plan.created_at),
+                )
             };
             let lots = risk_budget::initial_volume(&snapshot, &self.budget)?;
             let target_atr = (snapshot.target - snapshot.entry) * snapshot.sign() / snapshot.atr14;
@@ -506,8 +506,7 @@ impl ExitPolicy for P4Exit {
         let target_dist = (p.target_price - p.fill_price) * sign;
         let reached_target = target_dist > 0.
             && p.risk > 0.
-            && (peak_r + 1e-9 >= target_dist / p.risk
-                || (q.last - p.target_price) * sign >= 0.);
+            && (peak_r + 1e-9 >= target_dist / p.risk || (q.last - p.target_price) * sign >= 0.);
         if reached_target {
             let lock_raw = p.fill_price + sign * params.s1_lock_ratio * target_dist;
             let candidate = if peak_r + 1e-9 >= params.trail_activate_r {
@@ -572,7 +571,9 @@ pub fn validate_definition(d: &StrategyDefinition) -> Result<()> {
 
 pub fn register(r: &mut StrategyRegistry) {
     r.register_strategy(ID, VERSION, |p| {
-        Ok(Box::new(P4Strategy::new(serde_json::from_value(p.clone())?)?))
+        Ok(Box::new(P4Strategy::new(serde_json::from_value(
+            p.clone(),
+        )?)?))
     });
     r.register_sizing(SIZING, Arc::new(RiskBudget));
     r.register_exit(EXIT, Arc::new(P4Exit));

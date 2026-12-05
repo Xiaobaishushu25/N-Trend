@@ -194,7 +194,10 @@ impl PaperBroker {
         self.update_from_books(quotes.iter().map(|event| &event.quote))
     }
 
-    fn update_from_books<'a>(&self, quotes: impl Iterator<Item = &'a ExecutionQuote>) -> Result<()> {
+    fn update_from_books<'a>(
+        &self,
+        quotes: impl Iterator<Item = &'a ExecutionQuote>,
+    ) -> Result<()> {
         {
             let mut cached = self.quotes.lock().unwrap();
             for q in quotes {

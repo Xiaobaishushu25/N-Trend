@@ -5,6 +5,7 @@ import { useSettingsStore } from './settings'
 import { useSymbolsStore } from './symbols'
 import type { PatternEvent, ScanResult, SingleBarEvent, SymbolScanDelta } from '../types'
 import { normalizeSingleBar, isExpired } from '../utils/singleBar'
+import { isV3MidFavorable } from '../utils/signalQuality'
 
 const ACTIVE_STATES = new Set(['pending', 'triggered'])
 
@@ -29,6 +30,7 @@ function toNotificationSignal(e: PatternEvent, name: string, quality?: PatternEv
     grade: e.grade,
     score: e.entry_score,
     v3_score: quality?.v3?.v3_clean ?? null,
+    v3_mid_favorable: isV3MidFavorable(quality),
     entry: e.entry,
     stop: e.stop,
     target: e.target,

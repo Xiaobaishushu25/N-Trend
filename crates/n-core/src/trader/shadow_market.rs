@@ -7,8 +7,14 @@ use crate::session::{SessionCalendar, TradingSessionSpec};
 
 pub(super) enum QuoteGap<'a> {
     Unknown,
-    Interval { since: i64, through: i64 },
-    Restart { through: i64, checkpoint: Option<i64> },
+    Interval {
+        since: i64,
+        through: i64,
+    },
+    Restart {
+        through: i64,
+        checkpoint: Option<i64>,
+    },
     Dropped(&'a HashMap<String, i64>),
 }
 
@@ -17,14 +23,22 @@ impl QuoteGap<'_> {
         let (since, through) = match self {
             Self::Unknown => return true,
             Self::Dropped(dropped) => {
-                return dropped.get(&instrument.to_ascii_uppercase()).is_some_and(|at| {
-                    *at >= started && observed.is_none_or(|observed| *at >= observed)
-                });
+                return dropped
+                    .get(&instrument.to_ascii_uppercase())
+                    .is_some_and(|at| {
+                        *at >= started && observed.is_none_or(|observed| *at >= observed)
+                    });
             }
             Self::Interval { since, through } if through < since => return true,
             Self::Interval { since, through } => ((*since).max(started), *through),
-            Self::Restart { through, checkpoint } => (
-                checkpoint.filter(|at| at <= through).into_iter().chain(observed)
+            Self::Restart {
+                through,
+                checkpoint,
+            } => (
+                checkpoint
+                    .filter(|at| at <= through)
+                    .into_iter()
+                    .chain(observed)
                     .fold(started, i64::max),
                 *through,
             ),
@@ -99,23 +113,41 @@ mod tests {
         let before = ts("2026-10-20 11:29:59");
         let during_break = ts("2026-10-20 12:15:00");
         let after_break = ts("2026-10-20 13:30:01");
-        assert!(!QuoteGap::Interval { since: during_break, through: during_break + 30 }
-            .affects("pb2611", before, None));
-        assert!(QuoteGap::Interval { since: before, through: during_break }
-            .affects("pb2611", before, None));
-        assert!(QuoteGap::Interval { since: during_break, through: after_break }
-            .affects("pb2611", before, None));
+        assert!(!QuoteGap::Interval {
+            since: during_break,
+            through: during_break + 30
+        }
+        .affects("pb2611", before, None));
+        assert!(QuoteGap::Interval {
+            since: before,
+            through: during_break
+        }
+        .affects("pb2611", before, None));
+        assert!(QuoteGap::Interval {
+            since: during_break,
+            through: after_break
+        }
+        .affects("pb2611", before, None));
         let night = ts("2026-10-20 22:00:00");
-        let gap = QuoteGap::Interval { since: night, through: night + 10 };
+        let gap = QuoteGap::Interval {
+            since: night,
+            through: night + 10,
+        };
         assert!(gap.affects("pb2611", before, None));
         assert!(!gap.affects("jd2611", before, None));
         let dropped = [("PB2611".into(), before)].into();
         assert!(QuoteGap::Dropped(&dropped).affects("pb2611", before, None));
         assert!(!QuoteGap::Dropped(&dropped).affects("jd2611", before, None));
-        assert!(!QuoteGap::Restart { through: during_break + 60, checkpoint: Some(during_break) }
-            .affects("pb2611", before, Some(before)));
-        assert!(QuoteGap::Restart { through: during_break + 60, checkpoint: None }
-            .affects("pb2611", before, Some(before)));
+        assert!(!QuoteGap::Restart {
+            through: during_break + 60,
+            checkpoint: Some(during_break)
+        }
+        .affects("pb2611", before, Some(before)));
+        assert!(QuoteGap::Restart {
+            through: during_break + 60,
+            checkpoint: None
+        }
+        .affects("pb2611", before, Some(before)));
     }
 
     #[test]

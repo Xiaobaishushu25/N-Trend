@@ -46,7 +46,7 @@ import { notify } from '../utils/notify'
 import { reportPerformance } from '../utils/performanceLog'
 import { openSymbolContextMenu } from '../utils/symbolMenu'
 import { usePlatform } from '../utils/platform'
-import { qualityText } from '../utils/signalQuality'
+import { isV3MidFavorable, qualityText } from '../utils/signalQuality'
 import ReorderToggle from '../components/ReorderToggle.vue'
 import type { GroupRow, MarketSnapshot, PatternEvent, PrecloseCandidate, PrecloseSignal, SingleBarEvent, SymbolRow } from '../types'
 
@@ -987,7 +987,12 @@ const columns: DataTableColumns<WatchRow> = [
     align: 'right',
     render: (r) =>
       r.signal
-        ? h('span', { class: 'cell-score' }, `${r.signal.entry_score.toFixed(2)} · V3 ${qualityText(r.signal.quality?.v3?.v3_clean)}`)
+        ? h('span', { class: 'cell-score' }, [
+            `${r.signal.entry_score.toFixed(2)} · `,
+            h('span', {
+              class: { 'v3-mid-favorable': isV3MidFavorable(r.signal.quality) },
+            }, `V3 ${qualityText(r.signal.quality?.v3?.v3_clean)}`),
+          ])
         : h('span', { class:'cell-empty' }, '—')
       // placeholder,
   },
@@ -2406,6 +2411,12 @@ const displayColumns = computed<DataTableColumns<WatchRow>>(() => {
   color: #7c5cff;
   font-weight: 600;
   font-variant-numeric: tabular-nums;
+}
+.watch-table .v3-mid-favorable {
+  color: #7c3aed;
+  background: #f3e8ff;
+  border-radius: 4px;
+  padding: 0 3px;
 }
 .watch-table .cell-empty {
   color: #c2c9d4;

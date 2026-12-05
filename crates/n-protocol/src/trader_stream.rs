@@ -101,7 +101,9 @@ impl SnapshotField {
         match self {
             Self::Json(value) => (**value).clone(),
             Self::Object(value) => value.to_value(),
-            Self::Conditions(_) => serde_json::to_value(self).expect("condition rows contain valid JSON"),
+            Self::Conditions(_) => {
+                serde_json::to_value(self).expect("condition rows contain valid JSON")
+            }
         }
     }
 
@@ -352,15 +354,29 @@ impl TraderPublisher {
             if old.is_some_and(|old| snapshot_field_eq(key, old, value)) {
                 continue;
             }
-            if let (Some(SnapshotField::Conditions(old)), SnapshotField::Conditions(rows)) = (old, value) {
-                let upsert: Vec<_> = rows.iter().filter_map(|(id, row)| {
-                    if old.get(id).is_some_and(|previous| Arc::ptr_eq(previous, row) || previous.get() == row.get()) {
-                        None
-                    } else {
-                        Some(serde_json::from_str(row.get()).expect("condition row contains valid JSON"))
-                    }
-                }).collect();
-                let remove: Vec<_> = old.keys().filter(|id| !rows.contains_key(*id)).cloned().collect();
+            if let (Some(SnapshotField::Conditions(old)), SnapshotField::Conditions(rows)) =
+                (old, value)
+            {
+                let upsert: Vec<_> = rows
+                    .iter()
+                    .filter_map(|(id, row)| {
+                        if old.get(id).is_some_and(|previous| {
+                            Arc::ptr_eq(previous, row) || previous.get() == row.get()
+                        }) {
+                            None
+                        } else {
+                            Some(
+                                serde_json::from_str(row.get())
+                                    .expect("condition row contains valid JSON"),
+                            )
+                        }
+                    })
+                    .collect();
+                let remove: Vec<_> = old
+                    .keys()
+                    .filter(|id| !rows.contains_key(*id))
+                    .cloned()
+                    .collect();
                 if !upsert.is_empty() || !remove.is_empty() {
                     conditions_patch = Some(ConditionsPatch { upsert, remove });
                 }

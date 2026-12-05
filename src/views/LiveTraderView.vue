@@ -1934,7 +1934,11 @@ function getSlippageInfo(fillPrice: number, plannedPrice?: number | null, direct
                   >
                     <template v-if="trader.resolveScore(pos.managed) != null">评分 {{ trader.resolveScore(pos.managed)?.toFixed(2) }}</template>
                     <span v-if="trader.resolveScore(pos.managed) != null && trader.resolveV3Score(pos.managed) != null" class="score-sep">|</span>
-                    <span v-if="trader.resolveV3Score(pos.managed) != null" class="score-v3">V3 {{ trader.resolveV3Score(pos.managed)?.toFixed(1) }}</span>
+                    <span
+                      v-if="trader.resolveV3Score(pos.managed) != null"
+                      class="score-v3"
+                      :class="{ 'is-mid-favorable': trader.resolveV3MidFavorable(pos.managed) }"
+                    >V3 {{ trader.resolveV3Score(pos.managed)?.toFixed(1) }}</span>
                   </span>
                   <n-tag
                     v-if="pos.managed?.execution_assessment && ((pos.managed.execution_assessment.execution_class || 'normal') !== 'normal' || pos.managed.execution_assessment.evaluation_status === 'excluded')"
@@ -2198,7 +2202,10 @@ function getSlippageInfo(fillPrice: number, plannedPrice?: number | null, direct
                   评分 {{ Number.isFinite(cond.score) ? cond.score.toFixed(2) : '—' }}
                   <template v-if="trader.resolveV3Score(cond) != null">
                     <span class="score-sep">|</span>
-                    <span class="score-v3">V3 {{ trader.resolveV3Score(cond)?.toFixed(1) }}</span>
+                    <span
+                      class="score-v3"
+                      :class="{ 'is-mid-favorable': trader.resolveV3MidFavorable(cond) }"
+                    >V3 {{ trader.resolveV3Score(cond)?.toFixed(1) }}</span>
                   </template>
                 </span>
               </div>
@@ -2468,7 +2475,11 @@ function getSlippageInfo(fillPrice: number, plannedPrice?: number | null, direct
                 >
                   <template v-if="trader.resolveScore(rec) != null">评分 {{ trader.resolveScore(rec)?.toFixed(2) }}</template>
                   <span v-if="trader.resolveScore(rec) != null && trader.resolveV3Score(rec) != null" class="score-sep">|</span>
-                  <span v-if="trader.resolveV3Score(rec) != null" class="score-v3">V3 {{ trader.resolveV3Score(rec)?.toFixed(1) }}</span>
+                  <span
+                    v-if="trader.resolveV3Score(rec) != null"
+                    class="score-v3"
+                    :class="{ 'is-mid-favorable': trader.resolveV3MidFavorable(rec) }"
+                  >V3 {{ trader.resolveV3Score(rec)?.toFixed(1) }}</span>
                 </span>
               </div>
 
@@ -4280,6 +4291,13 @@ function getSlippageInfo(fillPrice: number, plannedPrice?: number | null, direct
 .score-v3 {
   color: #4338ca;
   font-weight: 700;
+}
+
+.score-v3.is-mid-favorable {
+  color: #7c3aed;
+  background: #f3e8ff;
+  border-radius: 4px;
+  padding: 0 3px;
 }
 
 .rev-pill {

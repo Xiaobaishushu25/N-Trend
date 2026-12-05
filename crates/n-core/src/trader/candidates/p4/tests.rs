@@ -601,9 +601,7 @@ fn contract_expiry_and_delivery_month_guards_enforce_cutoffs() {
 #[test]
 fn trend_mode_admits_near_s1_only_when_daily_trend_aligned() {
     let strategy = P4Strategy::new(parameters()).unwrap();
-    let trend = |close: f64| {
-        json!({"daily_trend": {"as_of": "2026-11-11", "close": close, "ma20": 1050., "high20": 1095., "low20": 900.}})
-    };
+    let trend = |close: f64| json!({"daily_trend": {"as_of": "2026-11-11", "close": close, "ma20": 1050., "high20": 1095., "low20": 900.}});
 
     // 近 S1（目标 +10、风险 20，净 RR≈0.45）且日线创新高：走趋势延续。
     let mut aligned = signal();

@@ -24,6 +24,9 @@ test('display sorting puts unknowns last, keeps ties, and rejects NaN or insuffi
   assert.equal(utils.compareQuality(quality, null), -1)
   assert.equal(utils.compareQuality(quality, quality), 0)
   assert.equal(utils.qualityText(null), '—')
+  assert.equal(utils.isV3MidFavorable({ v3: { v3_clean: 38, factor_scores: [null, null, 49.9, null] } }), true)
+  assert.equal(utils.isV3MidFavorable({ v3: { v3_clean: 50, factor_scores: [null, null, 49.9, null] } }), false)
+  assert.equal(utils.isV3MidFavorable({ v3: { v3_clean: 49.9, factor_scores: [null, null, 50, null] } }), false)
 })
 
 async function renderQuality(props, enabled = true) {
@@ -39,6 +42,8 @@ test('quality card presents both scales, causal explanations and safely escapes 
   assert.ok(html.includes('&lt;script&gt;'))
   const frozen = await renderQuality({ quality: frozenV3, oldScore: 3.5 })
   for (const text of ['V3 <b>81.3</b>', '等权 79.0', '双因子 84.0', '预警时冻结', '采用中性分']) assert.ok(frozen.includes(text), text)
+  const favorable = await renderQuality({ quality: { ...frozenV3, v3: { ...frozenV3.v3, v3_clean: 42, factor_scores: [70, 60, 40, 50] } }, oldScore: 3.5 })
+  assert.ok(favorable.includes('v3-mid-favorable'))
 })
 test('missing and insufficient scores degrade explicitly; display switch hides the new card', async () => {
   assert.ok((await renderQuality({ oldScore: 3.1 })).includes('新评分未计算'))
@@ -54,6 +59,7 @@ test('scan sidecar enriches display without promoting old notification threshold
     if (name.includes('settings')) return { useSettingsStore: () => ({ clientSettings: { inAppNotificationEnabled: true, notificationMinScore: 3.5 } }) }
     if (name.includes('symbols')) return { useSymbolsStore: () => ({ symbols: [] }) }
     if (name.includes('notify')) return { notify: { signal: x => notifications.push(['signal', x.score, x.v3_score]), recordSignal: x => notifications.push(['record', x.score, x.v3_score]) } }
+    if (name.includes('utils/signalQuality')) return utils
     return {}
   })
   const options = exported.useScansStore, state = options.state()

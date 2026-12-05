@@ -161,10 +161,7 @@ pub fn replace_fee_profile(
     let Some(current) = parameters.get("fees") else {
         return Ok(None);
     };
-    let previous_fee_version = current
-        .get("id")
-        .and_then(Value::as_str)
-        .map(str::to_owned);
+    let previous_fee_version = current.get("id").and_then(Value::as_str).map(str::to_owned);
     let latest_value = serde_json::to_value(fees)?;
     let changed = current != &latest_value;
     let mut next = definition.clone();
@@ -276,7 +273,12 @@ impl Parameters {
     /// Exchange wall-clock windows, selected from the bound contract rather than
     /// the broker's trading-day label (Friday night is often labelled Monday).
     /// Frozen holiday closures can remove the nominal Friday night session.
-    pub(super) fn weekend_windows(&self, instrument: &str, now: i64, lead_seconds: i64) -> Vec<(i64, i64)> {
+    pub(super) fn weekend_windows(
+        &self,
+        instrument: &str,
+        now: i64,
+        lead_seconds: i64,
+    ) -> Vec<(i64, i64)> {
         weekend_sessions(instrument, now)
             .into_iter()
             .map(|(nominal_close, reopen)| {
@@ -1153,8 +1155,7 @@ impl Strategy for CandidateStrategy {
                                         q.instrument_id.eq_ignore_ascii_case(&p.instrument_id)
                                     })
                                     .is_some_and(|(_, q)| {
-                                        q.last.is_finite()
-                                            && (q.last - effective_stop) * sign <= 0.
+                                        q.last.is_finite() && (q.last - effective_stop) * sign <= 0.
                                     });
                                 if breached {
                                     actions.push(TradeIntent::Close {

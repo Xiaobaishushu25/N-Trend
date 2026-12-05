@@ -304,10 +304,11 @@ impl P3RunnerBook {
     }
 
     pub fn invalidate_active_for(&mut self, reason: &str, dropped: Option<&ExecutionQuote>) {
-        let contracts = dropped.map(|quote| {
-            [(quote.instrument_id.to_ascii_uppercase(), quote.timestamp)].into()
-        });
-        let gap = contracts.as_ref().map_or(QuoteGap::Unknown, QuoteGap::Dropped);
+        let contracts = dropped
+            .map(|quote| [(quote.instrument_id.to_ascii_uppercase(), quote.timestamp)].into());
+        let gap = contracts
+            .as_ref()
+            .map_or(QuoteGap::Unknown, QuoteGap::Dropped);
         self.invalidate_gap(reason, &gap);
     }
 
@@ -461,7 +462,8 @@ impl P3RunnerBook {
     }
 
     pub fn history_due(&self, now: i64) -> BTreeSet<&str> {
-        self.pairs.values()
+        self.pairs
+            .values()
             .filter(|pair| pair.active() || pair.v4_needs_history())
             .filter(|pair| {
                 let session = SessionCalendar::get(&pair.position.instrument_id);
@@ -541,8 +543,14 @@ impl P3RunnerBook {
             .collect();
         rows.sort_unstable_by_key(|(pair, _)| std::cmp::Reverse(pair.registered_at));
         let (mut paired, mut pending, mut unavailable, mut over_budget) = (0, 0, 0, 0);
-        let (mut kept, mut skipped, mut comparable, mut settled, mut actual_unavailable, mut excluded) =
-            (0, 0, 0, 0, 0, 0);
+        let (
+            mut kept,
+            mut skipped,
+            mut comparable,
+            mut settled,
+            mut actual_unavailable,
+            mut excluded,
+        ) = (0, 0, 0, 0, 0, 0);
         let (mut v3_total, mut v4_total, mut far_net, mut filtered_net) = (0., 0., 0., 0.);
         let mut recent = Vec::new();
         let (mut lock_totals, mut soft_totals) = (V4ExitTotals::default(), V4ExitTotals::default());
@@ -553,12 +561,26 @@ impl P3RunnerBook {
             let open = is_open(id);
             let trade = (!open).then(|| exits.get(id).copied().flatten()).flatten();
             let baseline_excluded = trade.is_some_and(|trade| !v4_baseline_exit(trade));
-            let actual = trade.filter(|_| !baseline_excluded).and_then(|trade| pair.v4_actual(trade));
+            let actual = trade
+                .filter(|_| !baseline_excluded)
+                .and_then(|trade| pair.v4_actual(trade));
             if let Some(shadows) = &pair.v4_exits {
                 exit_observed += 1;
                 let reference = trade.zip(actual);
-                let lock = lock_totals.record(shadows, V4ExitKind::S1Lock, reference, open, baseline_excluded);
-                let soft = soft_totals.record(shadows, V4ExitKind::SoftNoFollow, reference, open, baseline_excluded);
+                let lock = lock_totals.record(
+                    shadows,
+                    V4ExitKind::S1Lock,
+                    reference,
+                    open,
+                    baseline_excluded,
+                );
+                let soft = soft_totals.record(
+                    shadows,
+                    V4ExitKind::SoftNoFollow,
+                    reference,
+                    open,
+                    baseline_excluded,
+                );
                 if exit_recent.len() < 24 {
                     exit_recent.push(json!({
                         "id": id, "event_id": pair.position.event_id, "instrument": pair.position.instrument_id,
@@ -635,11 +657,19 @@ impl P3RunnerBook {
 }
 
 fn v4_baseline_exit(trade: &TradeRecord) -> bool {
-    trade.is_strategy_evaluation_included() && matches!(
-        trade.exit_reason.as_str(),
-        "stop" | "target_s1" | "target_1r" | "no_follow" | "time_exit"
-            | "pre_weekend" | "pre_holiday" | "contract_expiry" | "pre_calendar_end"
-    )
+    trade.is_strategy_evaluation_included()
+        && matches!(
+            trade.exit_reason.as_str(),
+            "stop"
+                | "target_s1"
+                | "target_1r"
+                | "no_follow"
+                | "time_exit"
+                | "pre_weekend"
+                | "pre_holiday"
+                | "contract_expiry"
+                | "pre_calendar_end"
+        )
 }
 
 impl V4Continuation {
@@ -670,7 +700,10 @@ impl V4ExitTotals {
             .or_else(|| lane.and_then(|lane| lane.invalid.as_deref()))
             .or_else(|| (baseline_matched && lane.is_none()).then_some("missing_trigger_quote"))
             .or_else(|| {
-                (!open && lane.is_some() && (actual.is_some() || baseline_excluded) && !baseline_matched)
+                (!open
+                    && lane.is_some()
+                    && (actual.is_some() || baseline_excluded)
+                    && !baseline_matched)
                     .then_some("baseline_exit_changed")
             })
             .or_else(|| (!open && actual.is_none()).then_some("actual_fill_unverified"));
@@ -812,7 +845,9 @@ impl Pair {
             if !is_session_bar(&session, at) {
                 continue;
             }
-            if previous_at.is_some_and(|last| next_session_bar(&session, last + BAR, at - BAR).is_some()) {
+            if previous_at
+                .is_some_and(|last| next_session_bar(&session, last + BAR, at - BAR).is_some())
+            {
                 ranges.clear();
                 previous_close = None;
             }
@@ -900,7 +935,11 @@ impl Pair {
 
     fn replay_waiting(&mut self, now: i64, before: i64) -> bool {
         let mut changed = false;
-        while let Some(quote) = self.waiting_quotes.front().filter(|quote| quote.timestamp < before) {
+        while let Some(quote) = self
+            .waiting_quotes
+            .front()
+            .filter(|quote| quote.timestamp < before)
+        {
             if let Some(reason) = self.waiting_reason(quote) {
                 if now > quote.timestamp + BAR_GRACE && before == i64::MAX {
                     self.invalidate_waiting(reason);
@@ -928,7 +967,10 @@ impl Pair {
     fn waiting_reason(&self, q: &ExecutionQuote) -> Option<&'static str> {
         let needs_runner = self.active();
         if !(needs_runner || self.v4_continuation().is_some())
-            || self.flat_boundary.as_ref().is_some_and(|(at, _)| q.timestamp >= *at)
+            || self
+                .flat_boundary
+                .as_ref()
+                .is_some_and(|(at, _)| q.timestamp >= *at)
         {
             return None;
         }
@@ -952,26 +994,37 @@ impl Pair {
                 return Some("bar_gap");
             }
         }
-        let sign = if self.position.direction == "up" { 1. } else { -1. };
+        let sign = if self.position.direction == "up" {
+            1.
+        } else {
+            -1.
+        };
         let r = (q.last - self.position.fill_price) * sign / self.position.risk;
         (needs_runner
             && self.v4.is_none()
             && self.first_fill.is_some()
             && self.peak_r.max(r) >= TRAIL_ACTIVATE_R
-            && self.pending_exit.as_ref().is_none_or(|(at, _)| q.timestamp < *at)
+            && self
+                .pending_exit
+                .as_ref()
+                .is_none_or(|(at, _)| q.timestamp < *at)
             && self.usable_atr(q.timestamp, &session).is_none())
         .then_some("atr_unavailable")
     }
 
     fn atr_at(&self, timestamp: i64) -> Option<(i64, f64)> {
         self.atr.filter(|(at, _)| *at <= timestamp).or_else(|| {
-            self.recent_atr.range(..=timestamp).next_back().map(|(&at, &value)| (at, value))
+            self.recent_atr
+                .range(..=timestamp)
+                .next_back()
+                .map(|(&at, &value)| (at, value))
         })
     }
 
     fn usable_atr(&self, timestamp: i64, session: &TradingSessionSpec) -> Option<(i64, f64)> {
         let latest_due = timestamp - timestamp.rem_euclid(BAR) - BAR;
-        self.atr_at(timestamp).filter(|(at, _)| *at >= latest_due || !is_session_bar(session, latest_due))
+        self.atr_at(timestamp)
+            .filter(|(at, _)| *at >= latest_due || !is_session_bar(session, latest_due))
     }
 
     fn on_quote(&mut self, q: &ExecutionQuote) -> bool {
@@ -1049,7 +1102,9 @@ impl Pair {
             return changed;
         }
         let session = SessionCalendar::get(&self.position.instrument_id);
-        let atr_value = self.usable_atr(q.timestamp, &session).map_or(0., |(_, atr)| atr);
+        let atr_value = self
+            .usable_atr(q.timestamp, &session)
+            .map_or(0., |(_, atr)| atr);
         let distances = [
             TRAIL_DISTANCE_R,
             TRAIL_DISTANCE_R.max(ATR_FACTOR * atr_value / risk),
@@ -1091,10 +1146,14 @@ impl Pair {
         let r = (quote.last - entry) * sign / risk;
         let time_exit_at = self.time_exit_at.or_else(|| {
             // Older saved observations only kept the most recent completed bar.
-            (self.bars_held >= TIME_HORIZON_BARS).then_some(self.last_bar_at).flatten()
+            (self.bars_held >= TIME_HORIZON_BARS)
+                .then_some(self.last_bar_at)
+                .flatten()
         });
         let forced = [
-            self.flat_boundary.as_ref().map(|(at, reason)| (*at, reason.as_str())),
+            self.flat_boundary
+                .as_ref()
+                .map(|(at, reason)| (*at, reason.as_str())),
             time_exit_at.map(|at| (at, "time_exit")),
         ]
         .into_iter()
@@ -1130,7 +1189,8 @@ impl Pair {
                 }
                 V4ExitKind::SoftNoFollow => V4_SOFT_NO_FOLLOW_STOP_R,
             };
-            let candidate = align_v4_protection(entry + sign * risk * protection_r, sign, quote.tick);
+            let candidate =
+                align_v4_protection(entry + sign * risk * protection_r, sign, quote.tick);
             if !lane.stop_aligned || (candidate - lane.stop) * sign > 0. {
                 lane.stop = candidate;
             }
@@ -1196,39 +1256,89 @@ mod tests {
             "risk": 10., "volume": 1, "open_ts": candidates::label(started),
             "bars_held": 59, "max_mfe_r": 0., "max_mae_r": 0., "trailing_grade": 0,
             "current_stop_price": 124.14, "lot1_closed": false, "is_closed": false
-        })).unwrap();
-        let runner = Runner { stop: 124.14, fill: None, peak_r: 0. };
+        }))
+        .unwrap();
+        let runner = Runner {
+            stop: 124.14,
+            fill: None,
+            peak_r: 0.,
+        };
         Pair {
-            position, market_symbol: "SHFE.pb2611".into(), registered_at: started,
+            position,
+            market_symbol: "SHFE.pb2611".into(),
+            registered_at: started,
             opened_at: started,
-            fees: Fees { open: None, close_today: None, close_yesterday: None, roundtrip_fixed_yuan_per_lot: Some(0.) },
-            multiplier: 1., peak_r: 0.,
-            followed_at: None, last_quote_at: Some(previous), last_bar_at: Some(previous),
-            bars_held: 59, time_exit_at: None, atr: None, recent_atr: BTreeMap::new(),
-            flat_boundary: None, pending_exit: None, first_fill: None, common_exit: None,
-            runners: [runner.clone(), runner], invalid: None, interventions: BTreeMap::new(),
-            v4: Some(V4Sample { s1_r: 2.2, far_s1: true, two_lot_eligible: Some(false) }),
+            fees: Fees {
+                open: None,
+                close_today: None,
+                close_yesterday: None,
+                roundtrip_fixed_yuan_per_lot: Some(0.),
+            },
+            multiplier: 1.,
+            peak_r: 0.,
+            followed_at: None,
+            last_quote_at: Some(previous),
+            last_bar_at: Some(previous),
+            bars_held: 59,
+            time_exit_at: None,
+            atr: None,
+            recent_atr: BTreeMap::new(),
+            flat_boundary: None,
+            pending_exit: None,
+            first_fill: None,
+            common_exit: None,
+            runners: [runner.clone(), runner],
+            invalid: None,
+            interventions: BTreeMap::new(),
+            v4: Some(V4Sample {
+                s1_r: 2.2,
+                far_s1: true,
+                two_lot_eligible: Some(false),
+            }),
             v4_exits: Some(V4ExitShadows {
-                min_net_rr: 1., baseline_closed: true, invalid: None,
+                min_net_rr: 1.,
+                baseline_closed: true,
+                invalid: None,
                 continuation: Some(V4Continuation {
-                    kind, triggered_at: previous, stop: 128.14, stop_aligned: false,
-                    peak_r: 0., fill: None, invalid: None,
+                    kind,
+                    triggered_at: previous,
+                    stop: 128.14,
+                    stop_aligned: false,
+                    peak_r: 0.,
+                    fill: None,
+                    invalid: None,
                 }),
             }),
-            waiting_quotes: VecDeque::new(), history_invalid: false,
+            waiting_quotes: VecDeque::new(),
+            history_invalid: false,
         }
     }
 
     fn quote(timestamp: i64, last: f64) -> ExecutionQuote {
         ExecutionQuote {
-            instrument_id: "pb2611".into(), exchange_id: "SHFE".into(), underlying_symbol: "PB0".into(),
-            last, bid: last - 0.02, ask: last + 0.02, tick: 0.02, lower: 100., upper: 200., timestamp,
+            instrument_id: "pb2611".into(),
+            exchange_id: "SHFE".into(),
+            underlying_symbol: "PB0".into(),
+            last,
+            bid: last - 0.02,
+            ask: last + 0.02,
+            tick: 0.02,
+            lower: 100.,
+            upper: 200.,
+            timestamp,
         }
     }
 
     fn bar(timestamp: i64) -> Kline {
-        Kline { datetime: candidates::label(timestamp), open: 132., high: 134., low: 131.,
-            close: 133., volume: 1., hold: 1. }
+        Kline {
+            datetime: candidates::label(timestamp),
+            open: 132.,
+            high: 134.,
+            low: 131.,
+            close: 133.,
+            volume: 1.,
+            hold: 1.,
+        }
     }
 
     #[test]
@@ -1241,7 +1351,16 @@ mod tests {
         pair.observe_quote(&quote(timestamp + 2, 128.16), timestamp + 2);
         assert!(pair.v4_continuation().is_some());
         pair.observe_quote(&quote(timestamp + 3, 128.14), timestamp + 3);
-        assert_eq!(pair.v4_exits.unwrap().continuation.unwrap().fill.unwrap().reason, "soft_no_follow_stop");
+        assert_eq!(
+            pair.v4_exits
+                .unwrap()
+                .continuation
+                .unwrap()
+                .fill
+                .unwrap()
+                .reason,
+            "soft_no_follow_stop"
+        );
         assert!((align_v4_protection(512.06, -1., 0.02) - 512.06).abs() < 1e-9);
     }
 
@@ -1255,7 +1374,16 @@ mod tests {
         let mut missing = pair.clone();
         missing.on_bars(&[bar(due + 2 * BAR)], due + 2 * BAR + 10);
         assert_eq!(missing.bars_held, 59);
-        assert_eq!(missing.v4_exits.unwrap().continuation.unwrap().invalid.as_deref(), Some("bar_gap"));
+        assert_eq!(
+            missing
+                .v4_exits
+                .unwrap()
+                .continuation
+                .unwrap()
+                .invalid
+                .as_deref(),
+            Some("bar_gap")
+        );
 
         pair.on_bars(&[bar(due)], due + 7);
         let fill = pair.v4_exits.unwrap().continuation.unwrap().fill.unwrap();
@@ -1272,8 +1400,14 @@ mod tests {
         pair.v4_exits = None;
         pair.bars_held = 10;
         pair.first_fill = Some(Fill {
-            at: timestamp - 60, price: 144.14, reason: "target".into(), realized_r: 1.,
-            net_yuan: 10., giveback_r: 0., atr_at: None, atr: None,
+            at: timestamp - 60,
+            price: 144.14,
+            reason: "target".into(),
+            realized_r: 1.,
+            net_yuan: 10.,
+            giveback_r: 0.,
+            atr_at: None,
+            atr: None,
         });
         for runner in &mut pair.runners {
             runner.stop = pair.position.fill_price;
@@ -1288,7 +1422,10 @@ mod tests {
             .map(|offset| timestamp - 1 - offset * BAR)
             .filter(|end| is_session_bar(&session, *end))
             .take(ATR_PERIOD + 1)
-            .map(|end| Kline { high: 137., ..bar(end) })
+            .map(|end| Kline {
+                high: 137.,
+                ..bar(end)
+            })
             .collect();
         bars.reverse();
         pair.on_bars(&bars, timestamp + 5);
@@ -1304,7 +1441,10 @@ mod tests {
     fn out_of_strategy_closes_do_not_count_untriggered_lanes_as_unverified() {
         let mut totals = V4ExitTotals::default();
         let shadows = V4ExitShadows {
-            min_net_rr: 1., baseline_closed: true, invalid: None, continuation: None,
+            min_net_rr: 1.,
+            baseline_closed: true,
+            invalid: None,
+            continuation: None,
         };
         let result = totals.record(&shadows, V4ExitKind::S1Lock, None, false, true);
         assert_eq!(result["status"], "excluded");

@@ -203,17 +203,20 @@ impl MarketWatch {
         let now = now_secs();
         let mut feeds = self.feeds.write().await;
         let feed = feeds.entry(instance_id.to_string()).or_default();
-        let bridge = feed
-            .bridge
-            .get_or_insert_with(|| Bridge::new(BridgeSample {
-                port,
-                stream_id: String::new(),
-                connected: false,
-                logged_in: false,
-                last_tick_at: 0.0,
-                latest_seq_id: 0,
-                subscribed_count: 0,
-            }, now));
+        let bridge = feed.bridge.get_or_insert_with(|| {
+            Bridge::new(
+                BridgeSample {
+                    port,
+                    stream_id: String::new(),
+                    connected: false,
+                    logged_in: false,
+                    last_tick_at: 0.0,
+                    latest_seq_id: 0,
+                    subscribed_count: 0,
+                },
+                now,
+            )
+        });
         bridge.failures = bridge.failures.saturating_add(1);
         bridge.sampled_at = now;
         if bridge.failures >= 2 {
@@ -264,8 +267,8 @@ impl MarketWatch {
 
             let bridge = feed.and_then(|f| f.bridge.as_ref()).map(|b| {
                 let sampled_fresh = now - b.sampled_at <= SAMPLE_STALE_SECONDS;
-                let tick_age = (b.sample.last_tick_at > 0.0)
-                    .then(|| (now - b.sample.last_tick_at).max(0.0));
+                let tick_age =
+                    (b.sample.last_tick_at > 0.0).then(|| (now - b.sample.last_tick_at).max(0.0));
                 json!({
                     "port": b.sample.port,
                     "stream_id": b.sample.stream_id,
@@ -283,7 +286,8 @@ impl MarketWatch {
                 })
             });
 
-            let (level, label) = classify(&meta, age, session_open, bridge.as_ref(), bridge_is_feed);
+            let (level, label) =
+                classify(&meta, age, session_open, bridge.as_ref(), bridge_is_feed);
             rows.push(json!({
                 "instance_id": meta.id,
                 "quote_source": meta.quote_source,
@@ -474,9 +478,7 @@ async fn sample_once(
                     subscribed_count: health.subscribed_count,
                 };
                 for id in &ids {
-                    ctx.market_watch
-                        .update_bridge(id, sample.clone())
-                        .await;
+                    ctx.market_watch.update_bridge(id, sample.clone()).await;
                 }
             }
             Ok(Err(error)) => {
@@ -499,9 +501,7 @@ async fn sample_once(
 }
 
 /// 同一端口只保留一条采样计划，实例按端口聚合。
-fn group_by_port(
-    bindings: Vec<(String, u16)>,
-) -> std::collections::BTreeMap<u16, Vec<String>> {
+fn group_by_port(bindings: Vec<(String, u16)>) -> std::collections::BTreeMap<u16, Vec<String>> {
     let mut by_port: std::collections::BTreeMap<u16, Vec<String>> =
         std::collections::BTreeMap::new();
     for (id, port) in bindings {
@@ -541,7 +541,13 @@ mod tests {
         assert_eq!(classify(&m, Some(6.0), true, None, true).0, "lagging");
         assert_eq!(classify(&m, Some(14.0), true, None, true).0, "lagging");
         // 超过 15 秒且桥接序列号不再增长：前置登录着，但行情停更。
-        let stalled = classify(&m, Some(150.0), true, Some(&bridge(true, true, false)), true);
+        let stalled = classify(
+            &m,
+            Some(150.0),
+            true,
+            Some(&bridge(true, true, false)),
+            true,
+        );
         assert_eq!(stalled.0, "stalled");
         assert!(stalled.1.contains("2分30秒"), "{}", stalled.1);
         // 桥接还在推别的合约，但本实例没有行情。
@@ -551,7 +557,14 @@ mod tests {
         );
         // 前置断开优先于新鲜度判定。
         assert_eq!(
-            classify(&m, Some(1.0), true, Some(&bridge(false, false, false)), true).0,
+            classify(
+                &m,
+                Some(1.0),
+                true,
+                Some(&bridge(false, false, false)),
+                true
+            )
+            .0,
             "disconnected"
         );
         // 尚未收到任何行情。
@@ -564,7 +577,10 @@ mod tests {
         assert_eq!(classify(&m, Some(0.2), false, None, true).0, "closed");
         let mut paused = meta(20);
         paused.paused = true;
-        assert_eq!(classify(&paused, Some(3600.0), true, None, true).0, "paused");
+        assert_eq!(
+            classify(&paused, Some(3600.0), true, None, true).0,
+            "paused"
+        );
         assert_eq!(classify(&meta(0), Some(3600.0), true, None, true).0, "idle");
     }
 

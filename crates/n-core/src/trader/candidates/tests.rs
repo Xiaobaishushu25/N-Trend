@@ -130,7 +130,10 @@ fn reference_snapshots_are_valid_and_missing_fee_is_rejected() {
         );
     }
     assert_eq!(
-        reference.fee("OI0", "OI701").unwrap().bound(10_000., 10_000., 10.),
+        reference
+            .fee("OI0", "OI701")
+            .unwrap()
+            .bound(10_000., 10_000., 10.),
         4.
     );
     assert_eq!(
@@ -166,16 +169,10 @@ fn registry_exposes_only_current_strategies_and_exit_modules() {
     };
     assert_eq!(
         ids("strategies"),
-        [
-            N_STRATEGY,
-            P2,
-            crate::trader::b5::ID,
-            p3::ID,
-            p4::ID
-        ]
-        .into_iter()
-        .map(str::to_owned)
-        .collect()
+        [N_STRATEGY, P2, crate::trader::b5::ID, p3::ID, p4::ID]
+            .into_iter()
+            .map(str::to_owned)
+            .collect()
     );
     assert_eq!(
         ids("exit_policies"),
@@ -698,19 +695,47 @@ fn session_reopening_quote_cannot_trigger_no_follow_one_bucket_early() {
             buckets.get_mut("buckets").unwrap()["2026-10-21 13:30:00"] = json!(0.1);
         } else {
             let q = quote(parse_time("2026-10-21 13:30:00").unwrap(), p.fill_price);
-            assert!(run(&s, StrategyEvent::Quote(q), &mut state, std::slice::from_ref(&p)).is_empty());
+            assert!(run(
+                &s,
+                StrategyEvent::Quote(q),
+                &mut state,
+                std::slice::from_ref(&p)
+            )
+            .is_empty());
         }
-        assert!(run(&s, closed("2026-10-21 13:45:00"), &mut state, std::slice::from_ref(&p)).is_empty());
-        assert!(state["holding"]["position"]["buckets"].get("2026-10-21 13:30:00").is_none());
-        let actions = run(&s, closed("2026-10-21 14:00:00"), &mut state, std::slice::from_ref(&p));
-        assert!(matches!(&actions[..], [TradeIntent::Close { reason, .. }] if reason == "no_follow"));
+        assert!(run(
+            &s,
+            closed("2026-10-21 13:45:00"),
+            &mut state,
+            std::slice::from_ref(&p)
+        )
+        .is_empty());
+        assert!(state["holding"]["position"]["buckets"]
+            .get("2026-10-21 13:30:00")
+            .is_none());
+        let actions = run(
+            &s,
+            closed("2026-10-21 14:00:00"),
+            &mut state,
+            std::slice::from_ref(&p),
+        );
+        assert!(
+            matches!(&actions[..], [TradeIntent::Close { reason, .. }] if reason == "no_follow")
+        );
     }
     for (time, expected) in [
-        ("09:00:00", "09:15:00"), ("10:30:00", "10:45:00"), ("13:30:00", "13:45:00"),
-        ("21:00:00", "21:15:00"), ("11:30:00", "11:30:00"), ("00:00:00", "00:00:00"),
+        ("09:00:00", "09:15:00"),
+        ("10:30:00", "10:45:00"),
+        ("13:30:00", "13:45:00"),
+        ("21:00:00", "21:15:00"),
+        ("11:30:00", "11:30:00"),
+        ("00:00:00", "00:00:00"),
     ] {
         let ts = parse_time(&format!("2026-10-21 {time}")).unwrap();
-        assert_eq!(observation_bucket(ts, "pb2611"), format!("2026-10-21 {expected}"));
+        assert_eq!(
+            observation_bucket(ts, "pb2611"),
+            format!("2026-10-21 {expected}")
+        );
     }
 }
 
@@ -862,7 +887,11 @@ fn refresh_reference_fees_only_replaces_fees_and_is_idempotent() {
     assert_eq!(parsed.risk_budget_yuan, 777.);
     assert_eq!(parsed.min_v3_clean, 42.5);
     assert!(parsed.fees.products.contains_key("OI"));
-    assert!(!refresh_reference_fees(&refreshed.definition).unwrap().changed);
+    assert!(
+        !refresh_reference_fees(&refreshed.definition)
+            .unwrap()
+            .changed
+    );
 }
 
 #[test]

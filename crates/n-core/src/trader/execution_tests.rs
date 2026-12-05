@@ -147,13 +147,15 @@ async fn incident_batch_is_idempotent_and_marks_open_position_for_inheritance() 
         "open_ts":"2026-12-01 21:00:00","bars_held":1,"max_mfe_r":0.2,"max_mae_r":-0.1,
         "trailing_grade":0,"current_stop_price":90.0,"lot1_closed":false,"exit_reason":null,
         "exit_price":null,"is_closed":false,"realized_pnl_pts":null,"r_multiple":null
-    })).unwrap();
+    }))
+    .unwrap();
     let order: ExecutionOrder = serde_json::from_value(json!({
         "request":{"instrument_id":"rb2701","direction":"sell","offset":"close","volume":1,
             "price":95.0,"order_ref":"order-1"},
         "condition_id":"position-1","reason":"stop","phase":"Rejected","reported_filled":0,
         "filled":0,"action_at":1796131800,"trading_day":"20261202","note":"SimNow unavailable"
-    })).unwrap();
+    }))
+    .unwrap();
     let trade = assessed_trade(
         "trade-1",
         "position-1",
@@ -187,7 +189,10 @@ async fn incident_batch_is_idempotent_and_marks_open_position_for_inheritance() 
     assert_eq!(state.execution_assessment_audit.len(), 3);
     let position = &state.positions["position-1"];
     let inherited = position.assessment_for_close(ExecutionClass::Normal, 3);
-    assert_eq!(inherited.execution_class, ExecutionClass::InfrastructureIncident);
+    assert_eq!(
+        inherited.execution_class,
+        ExecutionClass::InfrastructureIncident
+    );
     assert_eq!(inherited.incident_id.as_deref(), Some(first.id.as_str()));
     assert_eq!(
         state.history[0]
@@ -262,7 +267,10 @@ async fn legacy_assessment_is_inferred_persisted_and_survives_restart() {
         .execution_assessment
         .clone()
         .unwrap();
-    assert_eq!(assessment.execution_class, ExecutionClass::ManualIntervention);
+    assert_eq!(
+        assessment.execution_class,
+        ExecutionClass::ManualIntervention
+    );
     assert_eq!(assessment.evaluation_status, EvaluationStatus::Excluded);
     assert_eq!(assessment.classified_by, AssessmentActor::LegacyMigration);
     assert!(counter
@@ -1174,48 +1182,44 @@ async fn cancel_pending_keeps_unknown_exposure_without_starving_other_conditions
 /// 逐候选扫描全部委托的旧实现逐值相等，且委托一改就要重算。
 #[test]
 fn condition_progress_aggregates_once_and_invalidates_on_order_change() {
-    let order = |reference: &str,
-                 condition: &str,
-                 reason: Option<&str>,
-                 phase: OrderPhase,
-                 filled: i32| ExecutionOrder {
-        origin: Default::default(),
-        request: OrderInsertRequest {
-            instrument_id: "pb2611".to_string(),
-            exchange_id: Some("SHFE".to_string()),
-            direction: "buy".to_string(),
-            offset: if reason.is_some() {
-                "close_today"
-            } else {
-                "open"
+    let order =
+        |reference: &str, condition: &str, reason: Option<&str>, phase: OrderPhase, filled: i32| {
+            ExecutionOrder {
+                origin: Default::default(),
+                request: OrderInsertRequest {
+                    instrument_id: "pb2611".to_string(),
+                    exchange_id: Some("SHFE".to_string()),
+                    direction: "buy".to_string(),
+                    offset: if reason.is_some() {
+                        "close_today"
+                    } else {
+                        "open"
+                    }
+                    .to_string(),
+                    price: 1000.0,
+                    volume: 5,
+                    order_ref: Some(reference.to_string()),
+                },
+                condition_id: condition.to_string(),
+                reason: reason.map(str::to_string),
+                phase,
+                reported_filled: filled,
+                filled,
+                submitted_at: 1,
+                entry_fill_notional: 0.,
+                action_at: 1,
+                trading_day: "20261124".to_string(),
+                note: String::new(),
+                cancel_attempts: 0,
+                funds_at_submit: None,
+                entry_rules: None,
+                execution_assessment: None,
             }
-            .to_string(),
-            price: 1000.0,
-            volume: 5,
-            order_ref: Some(reference.to_string()),
-        },
-        condition_id: condition.to_string(),
-        reason: reason.map(str::to_string),
-        phase,
-        reported_filled: filled,
-        filled,
-        submitted_at: 1,
-        entry_fill_notional: 0.,
-        action_at: 1,
-        trading_day: "20261124".to_string(),
-        note: String::new(),
-        cancel_attempts: 0,
-        funds_at_submit: None,
-        entry_rules: None,
-        execution_assessment: None,
-    };
+        };
 
     let mut orders = super::execution_store::Orders::default();
     orders.insert("1".into(), order("1", "c1", None, OrderPhase::Working, 2));
-    orders.insert(
-        "2".into(),
-        order("2", "c1", None, OrderPhase::Terminal, 1),
-    );
+    orders.insert("2".into(), order("2", "c1", None, OrderPhase::Terminal, 1));
     orders.insert(
         "3".into(),
         order("3", "c1", Some("stop"), OrderPhase::Working, 4),
@@ -1317,8 +1321,8 @@ fn condition_order_index_rebuilds_on_insert_and_keeps_sort_key_order() {
 /// 有平仓任务的排最前，其余保持条件索引顺序；非候选不得混入。
 #[test]
 fn drive_candidates_put_closing_tasks_first_and_keep_index_order() {
-    let condition = |id: &str, warning_bar_ts: &str, signal_id: &str, state: ConditionState| {
-        ConditionOrder {
+    let condition =
+        |id: &str, warning_bar_ts: &str, signal_id: &str, state: ConditionState| ConditionOrder {
             frozen: None,
             origin: TradeOrigin {
                 signal_id: signal_id.to_string(),
@@ -1343,8 +1347,7 @@ fn drive_candidates_put_closing_tasks_first_and_keep_index_order() {
             state,
             created_at: 1000,
             note: String::new(),
-        }
-    };
+        };
 
     let mut state = ExecutionState::default();
     state.conditions.insert(
@@ -2309,10 +2312,7 @@ async fn unknown_close_reconciliation_requires_journal_broker_and_position_proof
     let submitted_at = {
         let mut state = engine.state.lock().await;
         let submitted_at = state.orders[&reference].submitted_at;
-        assert!(ExecutionState::close_reservation(
-            &state.orders.condition_progress(),
-            &id
-        ) > 0);
+        assert!(ExecutionState::close_reservation(&state.orders.condition_progress(), &id) > 0);
         // Reproduce an incomplete derived index from an older persisted
         // runtime. The authoritative order still reserves the close.
         assert!(state.unsettled_orders.remove(&reference));
@@ -2327,10 +2327,7 @@ async fn unknown_close_reconciliation_requires_journal_broker_and_position_proof
         assert_eq!(row["status"], "waiting_ack");
         submitted_at
     };
-    assert!(engine
-        .unknown_submission_refs()
-        .await
-        .contains(&reference));
+    assert!(engine.unknown_submission_refs().await.contains(&reference));
     let snapshot = json!({
         "bridge_online":true,
         "health":{
@@ -4434,7 +4431,10 @@ async fn route_entry_blocks_reject_registration_authorization_and_submission() {
     assert!(counter.inserts().is_empty());
 
     // ② 授权检查点：阻断发生后才点确认，必须被拒。
-    engine.set_route_entry_blocks(blocks("pb2611")).await.unwrap();
+    engine
+        .set_route_entry_blocks(blocks("pb2611"))
+        .await
+        .unwrap();
     assert!(!engine.confirm_open(&id).await.unwrap());
     engine
         .set_route_entry_blocks(Default::default())
@@ -4443,13 +4443,13 @@ async fn route_entry_blocks_reject_registration_authorization_and_submission() {
     assert!(engine.confirm_open(&id).await.unwrap());
 
     // ③ 发单前检查点：已授权但尚未发出，阻断期间绝不报单。
-    engine.set_route_entry_blocks(blocks("PB2611")).await.unwrap();
+    engine
+        .set_route_entry_blocks(blocks("PB2611"))
+        .await
+        .unwrap();
     age(&engine).await;
     quote(&engine, 1010.0).await;
-    assert!(
-        counter.inserts().is_empty(),
-        "阻断期间不得发出任何入场委托"
-    );
+    assert!(counter.inserts().is_empty(), "阻断期间不得发出任何入场委托");
 
     // 解除阻断后同一条件可以正常报单（栅栏只挡新增开仓，不破坏既有流程）。
     engine

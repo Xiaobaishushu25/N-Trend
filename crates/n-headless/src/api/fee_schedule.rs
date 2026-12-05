@@ -28,10 +28,7 @@ fn schedule_json(schedule: &FeeSchedule) -> Value {
     })
 }
 
-pub async fn get(
-    State(ctx): State<Arc<ServerContext>>,
-    _: AuthDevice,
-) -> Json<ApiResponse<Value>> {
+pub async fn get(State(ctx): State<Arc<ServerContext>>, _: AuthDevice) -> Json<ApiResponse<Value>> {
     response(async { Ok(schedule_json(&*ctx.fee_schedule.read().await)) }.await)
 }
 
@@ -51,8 +48,8 @@ pub async fn update(
     response(
         async {
             let _update = ctx.fee_schedule_update.lock().await;
-            let fees: FeeProfile =
-                serde_json::from_value(input.fees).map_err(|e| anyhow::anyhow!("费用表 JSON 无法解析: {e}"))?;
+            let fees: FeeProfile = serde_json::from_value(input.fees)
+                .map_err(|e| anyhow::anyhow!("费用表 JSON 无法解析: {e}"))?;
             fee_schedule::validate(&fees)?;
             let schedule = FeeSchedule {
                 fees,

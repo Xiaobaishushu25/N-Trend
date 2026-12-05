@@ -8,8 +8,8 @@ use axum::{
     Json,
 };
 use n_core::trader::{
-    broker::BrokerClient, instances::*, strategy::*, AssessmentTargetKind, EvaluationStatus,
-    CtpTraderClient, ExecutionClass, ExecutionConfig, QuoteSource,
+    broker::BrokerClient, instances::*, strategy::*, AssessmentTargetKind, CtpTraderClient,
+    EvaluationStatus, ExecutionClass, ExecutionConfig, QuoteSource,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -136,7 +136,10 @@ pub async fn switch_quote_route(
                 }
                 "tianqin" => {
                     let config = ctx.services.config().await;
-                    anyhow::ensure!(config.quote_route.allow_tianqin, "quote_route.allow_tianqin=false，禁止切到天勤");
+                    anyhow::ensure!(
+                        config.quote_route.allow_tianqin,
+                        "quote_route.allow_tianqin=false，禁止切到天勤"
+                    );
                     anyhow::ensure!(
                         ctx.services.data_source.tq_is_available(),
                         "天勤桥当前不可用"
@@ -410,9 +413,10 @@ pub async fn action(
                 } => {
                     // 费用表是服务端全局表：配置时一律对齐活动版本，避免套用旧预设。
                     let fees = ctx.fee_schedule.read().await.fees.clone();
-                    let strategy = n_core::trader::candidates::replace_fee_profile(&strategy, &fees)?
-                        .map(|replacement| replacement.definition)
-                        .unwrap_or(strategy);
+                    let strategy =
+                        n_core::trader::candidates::replace_fee_profile(&strategy, &fees)?
+                            .map(|replacement| replacement.definition)
+                            .unwrap_or(strategy);
                     r.engine
                         .configure_strategy_with_note(strategy, config, note)
                         .await?
@@ -457,9 +461,10 @@ pub async fn action(
                 }
                 Action::Strategy { strategy } => {
                     let fees = ctx.fee_schedule.read().await.fees.clone();
-                    let strategy = n_core::trader::candidates::replace_fee_profile(&strategy, &fees)?
-                        .map(|replacement| replacement.definition)
-                        .unwrap_or(strategy);
+                    let strategy =
+                        n_core::trader::candidates::replace_fee_profile(&strategy, &fees)?
+                            .map(|replacement| replacement.definition)
+                            .unwrap_or(strategy);
                     r.engine.set_definition(strategy).await?
                 }
                 Action::P3RunnerComparison { enabled } => {
@@ -506,31 +511,29 @@ pub async fn action(
                         "持仓不存在、已经平仓或可平数量为零"
                     );
                     *r.published.write().await = Default::default();
-                    let blocking_ref = r
-                        .engine
-                        .close_progress_for(&position_id)
-                        .await
-                        .and_then(|row| {
-                            matches!(
-                                row["status"].as_str(),
-                                Some("waiting_ack" | "cancel_unconfirmed")
-                            )
-                            .then(|| row["order_ref"].as_str().map(str::to_owned))
-                            .flatten()
-                        });
+                    let blocking_ref =
+                        r.engine
+                            .close_progress_for(&position_id)
+                            .await
+                            .and_then(|row| {
+                                matches!(
+                                    row["status"].as_str(),
+                                    Some("waiting_ack" | "cancel_unconfirmed")
+                                )
+                                .then(|| row["order_ref"].as_str().map(str::to_owned))
+                                .flatten()
+                            });
                     let mut reconciled_unknown = false;
                     let mut reconcile_error = None;
-                    if let (Some(order_ref), BrokerClient::Ctp(client)) =
-                        (blocking_ref, &r.broker)
+                    if let (Some(order_ref), BrokerClient::Ctp(client)) = (blocking_ref, &r.broker)
                     {
                         match reconcile_unknown_order(&r, client, &order_ref).await {
                             Ok(changed) => {
                                 reconciled_unknown = changed;
                                 if changed {
                                     if let Err(error) = r.engine.drive().await {
-                                        reconcile_error = Some(format!(
-                                            "旧委托已解除，但立即报单失败：{error}"
-                                        ));
+                                        reconcile_error =
+                                            Some(format!("旧委托已解除，但立即报单失败：{error}"));
                                     }
                                 }
                             }

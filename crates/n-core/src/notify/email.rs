@@ -401,7 +401,7 @@ pub struct LiveTradeOpenNotice {
     pub volume: i32,
     pub fill_price: f64,
     pub planned_entry_price: f64,
-    pub slippage_pts: f64, // >0: 不利滑点, <0: 有利滑点
+    pub slippage_pts: f64,    // >0: 不利滑点, <0: 有利滑点
     pub slippage_amount: f64, // 金额（正数）
     pub target_price: f64,
     pub target_pts: f64,
@@ -459,7 +459,9 @@ pub fn format_exit_reason(reason: &str) -> &'static str {
         "late_entry_fill" => "迟到成交退出 (Late Fill Exit)",
         "external_manual" => "柜台外部手动平仓 (External Manual)",
         s if s.starts_with("manual") => "终端手动平仓 (Manual Close)",
-        s if s.starts_with("session") || s.starts_with("overnight") => "时段隔夜风控平仓 (Session Risk)",
+        s if s.starts_with("session") || s.starts_with("overnight") => {
+            "时段隔夜风控平仓 (Session Risk)"
+        }
         _ => "策略规则平仓",
     }
 }
@@ -550,7 +552,11 @@ fn fmt_account_section(account: Option<&crate::trader::TraderAccount>) -> String
 
 pub fn trade_open_email_payload(n: &LiveTradeOpenNotice) -> (String, String) {
     let dir = if n.direction == "up" { "多" } else { "空" };
-    let dir_label = if n.direction == "up" { "买入做多" } else { "卖出做空" };
+    let dir_label = if n.direction == "up" {
+        "买入做多"
+    } else {
+        "卖出做空"
+    };
     let sig_str = n
         .signal_id
         .map(|id| format!("#{id}"))
@@ -611,8 +617,7 @@ pub fn trade_open_email_payload(n: &LiveTradeOpenNotice) -> (String, String) {
     } else {
         format!(
             "不利滑点 {:.2} 点（合 {:.2} 元，存在跳空或追价滑点）",
-            n.slippage_pts,
-            n.slippage_amount
+            n.slippage_pts, n.slippage_amount
         )
     };
 
@@ -729,7 +734,11 @@ pub fn trade_close_email_payload(n: &LiveTradeCloseNotice) -> (String, String) {
             if pts.abs() < 1e-4 {
                 "0.00 点（合 0.00 元，完全吻合委托价）".to_string()
             } else if pts < 0.0 {
-                format!("有利滑点 {:.2} 点（合 {:.2} 元，平仓价格更优）", pts.abs(), amt)
+                format!(
+                    "有利滑点 {:.2} 点（合 {:.2} 元，平仓价格更优）",
+                    pts.abs(),
+                    amt
+                )
             } else {
                 format!("不利滑点 {:.2} 点（合 {:.2} 元，平仓滑点磨损）", pts, amt)
             }
@@ -1072,7 +1081,10 @@ mod tests {
         };
 
         let (subject, body) = trade_close_email_payload(&notice);
-        assert_eq!(subject, "【实盘平仓】RB2505 目标止盈 +550元(+55点) · 默认实盘");
+        assert_eq!(
+            subject,
+            "【实盘平仓】RB2505 目标止盈 +550元(+55点) · 默认实盘"
+        );
         assert!(body.starts_with("平仓：目标止盈 1手 @3555.00（入场 3500.00） | 实际盈亏: +550.00元 (+55.00点, +1.10R) | 权益: 100550.00元"));
         assert!(body.contains("平仓原因：目标止盈 (Target 1.0R)"));
         assert!(body.contains("实际盈亏：+55.00 点，合 +550.00 元"));
@@ -1116,7 +1128,10 @@ mod tests {
         };
 
         let (subject, body) = trade_close_email_payload(&notice);
-        assert_eq!(subject, "【实盘平仓】V2701 5K不及预期 -25元(-5点) · 默认实盘");
+        assert_eq!(
+            subject,
+            "【实盘平仓】V2701 5K不及预期 -25元(-5点) · 默认实盘"
+        );
         assert!(body.starts_with("平仓：5K不及预期 1手 @4791.00（入场 4796.00） | 实际盈亏: -25.00元 (-5.00点, -0.35R) | 权益: 60817.72元"));
         assert!(body.contains("交易标的：V0（v2701）"));
         assert!(body.contains("平仓原因：5K走势不及预期保护平仓 (No Follow-through)"));

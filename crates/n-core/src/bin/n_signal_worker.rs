@@ -362,7 +362,10 @@ mod tests {
             actual.extend(step_resp.signals.unwrap_or_default());
         }
 
-        assert!(!expected.is_empty(), "fixture should produce at least 1 N-pattern signal");
+        assert!(
+            !expected.is_empty(),
+            "fixture should produce at least 1 N-pattern signal"
+        );
         assert_eq!(actual, expected);
     }
 }

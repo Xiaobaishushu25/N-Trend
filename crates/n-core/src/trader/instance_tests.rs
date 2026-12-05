@@ -783,7 +783,10 @@ async fn global_fee_profile_updates_candidate_instances_only() {
     let runtime = manager.get(&id).await.unwrap();
     let stored = runtime.engine.definition().await;
     assert_eq!(stored.parameters["fees"]["id"], "global-fee-test-v2");
-    assert_eq!(stored.parameters["calendar"], strategy.parameters["calendar"]);
+    assert_eq!(
+        stored.parameters["calendar"],
+        strategy.parameters["calendar"]
+    );
 
     let again = manager.apply_fee_profile(&fees).await;
     let unchanged = again

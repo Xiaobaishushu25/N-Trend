@@ -141,7 +141,11 @@ function fmtPrice(v: number): string {
                 <span class="ns-state-dot"></span>即将触发
               </span>
               <span class="ns-score">评分 <b>{{ item.signal.score.toFixed(2) }}</b></span>
-              <span v-if="item.signal.v3_score !== undefined" class="ns-score">V3 <b>{{ item.signal.v3_score?.toFixed(1) ?? '—' }}</b></span>
+              <span
+                v-if="item.signal.v3_score !== undefined"
+                class="ns-score"
+                :class="{ 'v3-mid-favorable': item.signal.v3_mid_favorable }"
+              >V3 <b>{{ item.signal.v3_score?.toFixed(1) ?? '—' }}</b></span>
               <span class="ns-time">{{ item.signal.time }}</span>
             </div>
           </template>
@@ -389,6 +393,13 @@ function fmtPrice(v: number): string {
   font-weight: 800;
   color: #7c5cff;
   font-variant-numeric: tabular-nums;
+}
+.ns-score.v3-mid-favorable {
+  color: #7c3aed;
+  background: #f3e8ff;
+}
+.ns-score.v3-mid-favorable b {
+  color: #7c3aed;
 }
 .ns-time {
   flex: none;

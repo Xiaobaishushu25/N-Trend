@@ -67,8 +67,10 @@ async fn migrate_calendar(db: &DatabaseConnection) -> Result<()> {
             .unwrap_or(false)
     });
     if !has_column {
-        db.execute_unprepared("ALTER TABLE review_jobs ADD COLUMN calendar_version TEXT NOT NULL DEFAULT ''")
-            .await?;
+        db.execute_unprepared(
+            "ALTER TABLE review_jobs ADD COLUMN calendar_version TEXT NOT NULL DEFAULT ''",
+        )
+        .await?;
     }
     let pending = db
         .query_all(sql(
@@ -91,12 +93,10 @@ async fn migrate_calendar(db: &DatabaseConnection) -> Result<()> {
             ),
         )
         .await?;
-        tx.execute(
-            sql(
-                "UPDATE review_jobs SET calendar_version=? WHERE calendar_json=?",
-                vec![version.into(), raw.into()],
-            ),
-        )
+        tx.execute(sql(
+            "UPDATE review_jobs SET calendar_version=? WHERE calendar_json=?",
+            vec![version.into(), raw.into()],
+        ))
         .await?;
     }
     tx.execute_unprepared("UPDATE review_jobs SET calendar_json='' WHERE calendar_json<>''")
