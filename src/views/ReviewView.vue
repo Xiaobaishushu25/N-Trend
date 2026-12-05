@@ -117,7 +117,8 @@ watch(() => route.query.tab, () => { tab.value = readTab() })
 <template>
   <div class="review-shell">
     <!-- 1. 量化终端风格无边框顶栏 -->
-    <TitleBar :height="38">
+    <!-- 窗口最小化/最大化/关闭按钮由 AppLayout 的标题栏统一提供，这里不再重复渲染 -->
+    <TitleBar :height="38" :show-window-controls="false">
       <template #left>
         <div class="rv-topbar-left">
           <span class="rv-brand">复盘统计终端</span>
