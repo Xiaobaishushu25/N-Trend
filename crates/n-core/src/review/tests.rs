@@ -469,6 +469,11 @@ async fn transactional_outbox_atomic_publication_resume_and_immutable_details() 
         .await
         .unwrap();
     assert_eq!(detail.summary.net_amount, Some(95.));
+    // quality 不再内嵌 detail_json：写入时补进 V1 评价表，读取时回填。
+    assert!(
+        detail.quality.is_some(),
+        "quality should be persisted into signal_quality_evaluations and rehydrated"
+    );
     assert_eq!(detail.origin, "historical_rebuild");
     assert_eq!(detail.holding_count, 2);
     let resolved = engine.current_detail(old.event_id).await.unwrap();

@@ -105,6 +105,53 @@ async fn migrate_calendar(db: &DatabaseConnection) -> Result<()> {
     Ok(())
 }
 
+/// `detail_json` 不再内嵌 quality，读侧从 `signal_quality_evaluations` 取回。
+/// 已有该事件的评价（预警时 live_frozen）就不动，缺失才补一条 review 口径的记录。
+async fn persist_quality_if_missing(
+    tx: &sea_orm::DatabaseTransaction,
+    quality: Option<&SignalQualityDto>,
+) -> Result<()> {
+    let Some(quality) = quality else {
+        return Ok(());
+    };
+    if tx
+        .query_one(sql(
+            "SELECT 1 AS present FROM signal_quality_evaluations WHERE event_id=? LIMIT 1",
+            vec![quality.event_id.into()],
+        ))
+        .await?
+        .is_some()
+    {
+        return Ok(());
+    }
+    let generation = tx
+        .query_one(sql(
+            "SELECT value FROM settings WHERE key='signal_generation'",
+            vec![],
+        ))
+        .await?
+        .and_then(|row| row.try_get::<String>("", "value").ok())
+        .unwrap_or_else(|| "unprepared".into());
+    tx.execute(sql(
+        "INSERT OR IGNORE INTO signal_quality_evaluations(event_id,event_key,generation,warning_ts,feature_version,rules_version,parameter_hash,input_hash,origin,evaluation_json,created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+        vec![
+            quality.event_id.into(),
+            quality.event_key.clone().into(),
+            generation.into(),
+            quality.warning_ts.clone().into(),
+            quality.feature_version.clone().into(),
+            quality.rules_version.clone().into(),
+            quality.parameter_hash.clone().into(),
+            quality.input_hash.clone().into(),
+            quality.origin.clone().into(),
+            serde_json::to_string(quality)?.into(),
+            now().into(),
+        ],
+    ))
+    .await?;
+    Ok(())
+}
+
 /// 节点与持仓打点是纯展示数据、只在本模块读取，落库前 zlib 压缩（实测约 40~57%）。
 /// 保留 TEXT 兼容：历史未压缩行按 typeof 判定后直接当字符串用。
 fn pack_json(raw: &str) -> Vec<u8> {
@@ -759,6 +806,9 @@ impl ReviewEngine {
         // summary 与 summary_json 列逐字节相同；quality 在 signal_quality_evaluations 有权威副本。
         // 两者都不再随 detail_json 落库，读取时回填（见 detail()）。
         let detail_json = strip_detail(&head)?;
+        // detail_json 不再内嵌 quality，必须保证 V1 评价表里有这一条，否则详情页评分面板会空。
+        // 已有记录（预警时冻结的那份）保持不动，只补缺口。
+        persist_quality_if_missing(tx, detail.quality.as_ref()).await?;
         let modules = detail
             .review_scores
             .as_ref()
