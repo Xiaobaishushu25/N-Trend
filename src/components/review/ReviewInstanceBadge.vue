@@ -1,10 +1,14 @@
 <script setup lang="ts">
 import { computed } from 'vue'
+import { useReviewInstancesStore } from '../../stores/reviewInstances'
 import type { ReviewInstanceBrief } from '../../types/review'
 import {
+  instanceBadgeStyle,
   instanceBadgeTitle,
+  instanceReasonLabel,
   instanceShortLabel,
   instanceStatus,
+  instanceSummary,
   sortInstanceBriefs,
 } from '../../utils/instanceTrace'
 
@@ -15,10 +19,11 @@ const props = withDefaults(
     available?: boolean
     max?: number
   }>(),
-  { max: 5 },
+  { max: 8 },
 )
 
-const sorted = computed(() => sortInstanceBriefs(props.briefs ?? []))
+const instances = useReviewInstancesStore()
+const sorted = computed(() => sortInstanceBriefs(props.briefs ?? [], instances.instanceOrder))
 const shown = computed(() => sorted.value.slice(0, props.max))
 const rest = computed(() => Math.max(0, sorted.value.length - props.max))
 const moreTitle = computed(() =>
@@ -27,6 +32,40 @@ const moreTitle = computed(() =>
     .map((brief) => instanceBadgeTitle(brief))
     .join('\n'),
 )
+
+const summary = computed(() => instanceSummary(props.briefs))
+const summaryTitle = computed(() => {
+  const value = summary.value
+  const rest = value.total - value.traded - value.pending
+  const parts = [`共 ${value.total} 个实例`, `${value.traded} 个已开仓/持仓`]
+  if (value.pending) parts.push(`${value.pending} 个条件中（${value.fillPending} 个等待成交）`)
+  if (rest > 0) parts.push(`${rest} 个未参与/拦截/失效`)
+  return parts.join('，')
+})
+
+function badgeLabel(brief: ReviewInstanceBrief): string {
+  const name = brief.instance_name?.trim()
+  if (name && name.length <= 6) return name
+  return instanceShortLabel(brief)
+}
+
+function badgeDetail(brief: ReviewInstanceBrief): string {
+  const parts: string[] = []
+  if (brief.r_multiple != null && Number.isFinite(brief.r_multiple)) {
+    parts.push(`${brief.r_multiple >= 0 ? '+' : ''}${brief.r_multiple.toFixed(2)}R`)
+  } else if (brief.status === 'holding' || brief.status === 'opened') {
+    parts.push(instanceStatus(brief.status).label)
+  } else if (brief.reason_code) {
+    parts.push(instanceReasonLabel(brief.reason_code))
+  } else {
+    parts.push(instanceStatus(brief.status).label)
+  }
+  if (brief.opened_at && (brief.status === 'opened' || brief.status === 'holding')) {
+    const hm = brief.opened_at.slice(11, 16)
+    if (hm) parts.push(hm)
+  }
+  return parts.join(' ')
+}
 </script>
 
 <template>
@@ -38,14 +77,28 @@ const moreTitle = computed(() =>
     <span v-else-if="!sorted.length" class="badge-empty">—</span>
     <template v-else>
       <span
+        class="badge-summary rv-num"
+        :class="{ 'has-traded': summary.traded > 0, 'is-pending': summary.traded === 0 && summary.pending > 0 }"
+        :title="summaryTitle"
+      >
+        {{ summary.traded }}/{{ summary.total }}成
+        <span v-if="summary.pending" class="badge-pending">· {{ summary.pending }}待</span>
+      </span>
+      <span
         v-for="brief in shown"
         :key="brief.instance_id"
         class="badge"
-        :style="{ color: instanceStatus(brief.status).color, background: instanceStatus(brief.status).background }"
+        :class="{ 'is-idle': brief.status === 'not_routed' }"
+        :style="{
+          color: instanceBadgeStyle(brief).color,
+          background: instanceBadgeStyle(brief).background,
+          borderColor: instanceBadgeStyle(brief).borderColor,
+        }"
         :title="instanceBadgeTitle(brief)"
       >
-        <i class="badge-dot" :style="{ background: instanceStatus(brief.status).color }" />
-        {{ instanceShortLabel(brief) }}
+        <i class="badge-dot" :style="{ background: instanceBadgeStyle(brief).dotColor }" />
+        <span class="badge-name">{{ badgeLabel(brief) }}</span>
+        <span class="badge-detail rv-num">{{ badgeDetail(brief) }}</span>
       </span>
       <span v-if="rest" class="badge badge-more" :title="moreTitle">+{{ rest }}</span>
     </template>
@@ -56,28 +109,70 @@ const moreTitle = computed(() =>
 .badges {
   display: flex;
   align-items: center;
-  gap: 3px;
-  flex-wrap: nowrap;
-  overflow: hidden;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+.badge-summary {
+  display: inline-flex;
+  align-items: center;
+  height: 22px;
+  padding: 0 6px;
+  border-radius: 4px;
+  font-size: 11px;
+  font-weight: 600;
+  color: #64748b;
+  background: #f1f5f9;
+  border: 1px solid #e2e8f0;
+  white-space: nowrap;
+}
+.badge-summary.has-traded {
+  color: #1d4ed8;
+  background: #eff6ff;
+  border-color: #bfdbfe;
+}
+.badge-summary.is-pending {
+  color: #b45309;
+  background: #fffbeb;
+  border-color: #fde68a;
+}
+.badge-pending {
+  margin-left: 2px;
+  color: #b45309;
+  font-weight: 600;
+}
+.badge-summary.is-pending .badge-pending {
+  color: #92400e;
 }
 .badge {
   display: inline-flex;
   align-items: center;
-  gap: 3px;
-  height: 18px;
-  padding: 0 5px;
-  border-radius: 5px;
-  font-size: 10px;
-  line-height: 18px;
+  gap: 4px;
+  height: 22px;
+  padding: 0 7px;
+  border-radius: 4px;
+  border: 1px solid transparent;
+  font-size: 11.5px;
+  line-height: 1;
   font-weight: 500;
   white-space: nowrap;
   cursor: default;
 }
+.badge.is-idle {
+  border-style: dashed;
+  opacity: 0.78;
+}
 .badge-dot {
-  width: 4px;
-  height: 4px;
+  width: 5px;
+  height: 5px;
   border-radius: 50%;
   flex: none;
+}
+.badge-name {
+  font-weight: 700;
+}
+.badge-detail {
+  font-weight: 500;
+  opacity: 0.92;
 }
 .badge-more {
   color: #667085;

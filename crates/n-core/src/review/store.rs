@@ -633,19 +633,89 @@ impl ReviewEngine {
             .order_by_asc(pattern_events::Column::Id)
             .all(&tx)
             .await?;
-        let raw_rows = klines::Entity::find()
+
+        let incremental = job.origin != "historical_rebuild";
+        let mut existing_current: HashMap<i64, (String, String)> = HashMap::new();
+        if incremental {
+            for row in tx
+                .query_all(sql(
+                    "SELECT event_id, result_version, state FROM review_current WHERE symbol=?",
+                    vec![symbol.into()],
+                ))
+                .await?
+            {
+                let eid: i64 = row.try_get("", "event_id")?;
+                let rv: String = row.try_get("", "result_version")?;
+                let st: String = row.try_get("", "state")?;
+                existing_current.insert(eid, (rv, st));
+            }
+        }
+
+        let mut dirty_ids: Option<HashSet<i64>> = None;
+        let mut kline_since: Option<String> = None;
+        if incremental && !existing_current.is_empty() {
+            let mut dirty = HashSet::new();
+            let mut min_ts: Option<&str> = None;
+            for e in &events {
+                let needs_replay = match existing_current.get(&e.id) {
+                    None => true,
+                    Some((_, st)) => matches!(st.as_str(), "pending" | "open" | "missing_data"),
+                };
+                if needs_replay {
+                    dirty.insert(e.id);
+                    let candidate_ts = if !e.s0_ts.is_empty() && e.s0_ts < e.warning_ts {
+                        e.s0_ts.as_str()
+                    } else {
+                        e.warning_ts.as_str()
+                    };
+                    if min_ts.map_or(true, |m| candidate_ts < m) {
+                        min_ts = Some(candidate_ts);
+                    }
+                }
+            }
+            if dirty.is_empty() {
+                for e in &events {
+                    if let Some((rv, _)) = existing_current.get(&e.id) {
+                        tx.execute(sql(
+                            "INSERT INTO review_staging(job_id,event_id,result_version) VALUES (?,?,?) ON CONFLICT(job_id,event_id) DO UPDATE SET result_version=excluded.result_version",
+                            vec![job.id.clone().into(), e.id.into(), rv.clone().into()],
+                        ))
+                        .await?;
+                    }
+                }
+                tx.commit().await?;
+                return Ok((0, BTreeMap::new()));
+            }
+            if let Some(ts) = min_ts {
+                if let Ok(dt) = chrono::NaiveDateTime::parse_from_str(ts, "%Y-%m-%d %H:%M:%S")
+                    .or_else(|_| chrono::NaiveDateTime::parse_from_str(ts, "%Y-%m-%d %H:%M"))
+                {
+                    kline_since = Some(
+                        (dt - Duration::days(45))
+                            .format("%Y-%m-%d %H:%M:%S")
+                            .to_string(),
+                    );
+                }
+            }
+            dirty_ids = Some(dirty);
+        }
+
+        let mut raw_query = klines::Entity::find()
             .filter(klines::Column::Symbol.eq(symbol))
             .filter(klines::Column::Timeframe.eq("5m"))
-            .filter(klines::Column::Source.eq("raw"))
-            .order_by_asc(klines::Column::Ts)
-            .all(&tx)
-            .await?;
-        let bars_rows = klines::Entity::find()
+            .filter(klines::Column::Source.eq("raw"));
+        if let Some(since) = &kline_since {
+            raw_query = raw_query.filter(klines::Column::Ts.gte(since));
+        }
+        let raw_rows = raw_query.order_by_asc(klines::Column::Ts).all(&tx).await?;
+
+        let mut bars_query = klines::Entity::find()
             .filter(klines::Column::Symbol.eq(symbol))
-            .filter(klines::Column::Timeframe.eq("15m"))
-            .order_by_asc(klines::Column::Ts)
-            .all(&tx)
-            .await?;
+            .filter(klines::Column::Timeframe.eq("15m"));
+        if let Some(since) = &kline_since {
+            bars_query = bars_query.filter(klines::Column::Ts.gte(since));
+        }
+        let bars_rows = bars_query.order_by_asc(klines::Column::Ts).all(&tx).await?;
         let roll = rollovers::Entity::find()
             .filter(rollovers::Column::Symbol.eq(symbol))
             .filter(rollovers::Column::Confirmed.eq(true))
@@ -705,13 +775,47 @@ impl ReviewEngine {
             .or(known_tick);
         let tick_val = tick.unwrap_or(1.);
         let events = resolve_events_for_replay(symbol, events, &bars, tick_val);
+        let mut reusable_staging: Vec<(i64, String)> = Vec::new();
+        if let Some(dirty) = &mut dirty_ids {
+            for e in &events {
+                if !dirty.contains(&e.id) {
+                    if let Some((rv, _)) = existing_current.get(&e.id) {
+                        reusable_staging.push((e.id, rv.clone()));
+                    } else {
+                        dirty.insert(e.id);
+                    }
+                }
+            }
+        }
         let origin = job.origin.clone();
         let batch = tokio::task::spawn_blocking(move || {
-            build_batch(
-                events, raw, bars, roll, calendar, tick, multiplier, &origin, origins,
+            build_batch_filtered(
+                events,
+                raw,
+                bars,
+                roll,
+                calendar,
+                tick,
+                multiplier,
+                &origin,
+                origins,
+                dirty_ids.as_ref(),
             )
         })
         .await??;
+        if !reusable_staging.is_empty() {
+            for chunk in reusable_staging.chunks(100) {
+                let tx = self.db.begin().await?;
+                for (eid, rv) in chunk {
+                    tx.execute(sql(
+                        "INSERT INTO review_staging(job_id,event_id,result_version) VALUES (?,?,?) ON CONFLICT(job_id,event_id) DO UPDATE SET result_version=excluded.result_version",
+                        vec![job.id.clone().into(), (*eid).into(), rv.clone().into()],
+                    ))
+                    .await?;
+                }
+                tx.commit().await?;
+            }
+        }
         let mut coverage = BTreeMap::new();
         for chunk in batch.chunks(20) {
             let mut backoff = 50;
@@ -1198,6 +1302,23 @@ pub fn build_batch(
     origin: &str,
     origins: HashMap<i64, String>,
 ) -> Result<Vec<(ReviewResultDetail, Vec<ReviewHoldingPoint>)>> {
+    build_batch_filtered(
+        events, raw, bars, roll, calendar, tick, multiplier, origin, origins, None,
+    )
+}
+
+pub fn build_batch_filtered(
+    events: Vec<pattern_events::Model>,
+    raw: Vec<Kline>,
+    bars: Vec<Bar>,
+    roll: HashSet<String>,
+    calendar: CalendarInput,
+    tick: Option<f64>,
+    multiplier: Option<f64>,
+    origin: &str,
+    origins: HashMap<i64, String>,
+    only_event_ids: Option<&HashSet<i64>>,
+) -> Result<Vec<(ReviewResultDetail, Vec<ReviewHoldingPoint>)>> {
     let bar_index: HashMap<_, _> = bars
         .iter()
         .enumerate()
@@ -1253,6 +1374,9 @@ pub fn build_batch(
     let recorded = now();
     let mut batch = vec![];
     for (i, event) in events.into_iter().enumerate() {
+        if only_event_ids.is_some_and(|set| !set.contains(&event.id)) {
+            continue;
+        }
         let origin = if origin == "historical_rebuild" {
             origin
         } else {

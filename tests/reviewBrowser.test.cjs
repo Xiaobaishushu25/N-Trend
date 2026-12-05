@@ -81,7 +81,7 @@ test('pagination reuses the snapshot and never re-runs the query', async () => {
   const second = store.loadReviewPage(true)
   assert.equal(requests.query.length, 1)
   assert.equal(requests.items.length, 1)
-  assert.equal(requests.items[0].cursor, 80)
+  assert.equal(requests.items[0].cursor, 100)
   requests.items[0].resolve({ snapshot_id: 'snap', revision: 1, total: 161, items: [row(81)], next_cursor: null })
   await second
   assert.equal(store.browserRows[0].event_id, 81)

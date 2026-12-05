@@ -148,7 +148,7 @@ test('published list pagination preserves snapshot and order; stale filter respo
   h.queries[0].resolve(response([row(1)], { total: 161, unscored: 161 })); await first
   h.store.browserPage = 2
   const second = h.store.loadReviewPage(true); await tick()
-  assert.equal(h.pages[0].id, 'snapshot'); assert.equal(h.pages[0].req.cursor, 80)
+  assert.equal(h.pages[0].id, 'snapshot'); assert.equal(h.pages[0].req.cursor, 100)
   h.pages[0].resolve(response([row(81)], { total: 161 })); await second
   assert.equal(h.store.browserRows[0].event_id, 81)
   const stale = h.store.loadReviewPage(); await tick()

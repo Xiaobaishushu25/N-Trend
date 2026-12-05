@@ -140,8 +140,8 @@ onBeforeUnmount(() => observer?.disconnect())
         <svg :viewBox="`0 0 ${width} ${HEIGHT}`" :width="width" :height="HEIGHT" role="img" aria-label="累计盈亏曲线">
           <defs>
             <linearGradient id="rv-equity-fill" x1="0" y1="0" x2="0" y2="1">
-              <stop offset="0%" stop-color="#1677ff" stop-opacity="0.18" />
-              <stop offset="100%" stop-color="#1677ff" stop-opacity="0.01" />
+              <stop offset="0%" stop-color="#1d4ed8" stop-opacity="0.16" />
+              <stop offset="100%" stop-color="#1d4ed8" stop-opacity="0.01" />
             </linearGradient>
             <linearGradient id="rv-drawdown-fill" x1="0" y1="0" x2="0" y2="1">
               <stop offset="0%" stop-color="#d97706" stop-opacity="0.16" />
@@ -278,7 +278,7 @@ onBeforeUnmount(() => observer?.disconnect())
 }
 .line {
   fill: none;
-  stroke: #1677ff;
+  stroke: #1d4ed8;
   stroke-width: 1.8;
   stroke-linejoin: round;
   stroke-linecap: round;
@@ -287,12 +287,12 @@ onBeforeUnmount(() => observer?.disconnect())
   stroke: var(--rv-warn);
 }
 .cross {
-  stroke: #b9c6dd;
+  stroke: #cbd5e1;
   stroke-width: 1;
   stroke-dasharray: 3 3;
 }
 .dot {
-  fill: #1677ff;
+  fill: #1d4ed8;
   stroke: #fff;
   stroke-width: 1.5;
 }

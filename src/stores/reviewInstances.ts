@@ -36,6 +36,16 @@ let summaryInFlight: Promise<void> | null = null
 let summaryInFlightKey = ''
 const detailInFlight = new Map<number, Promise<void>>()
 
+const ORDER_STORAGE_KEY = 'ntrend.review.instanceOrder.v1'
+function loadSavedOrder(): string[] {
+  try {
+    const parsed = JSON.parse(localStorage.getItem(ORDER_STORAGE_KEY) || '[]')
+    return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === 'string') : []
+  } catch {
+    return []
+  }
+}
+
 export const useReviewInstancesStore = defineStore('review-instances', {
   state: () => ({
     briefs: {} as Record<number, ReviewInstanceBrief[]>,
@@ -43,6 +53,7 @@ export const useReviewInstancesStore = defineStore('review-instances', {
     briefsAvailable: true,
     briefsLoading: false,
     briefsError: '',
+    instanceOrder: loadSavedOrder(),
 
     details: {} as Record<number, ReviewSignalInstances>,
     detailAt: {} as Record<number, number>,
@@ -56,7 +67,51 @@ export const useReviewInstancesStore = defineStore('review-instances', {
     summaryLoading: false,
     summaryError: '',
   }),
+  getters: {
+    knownInstances(state): { instance_id: string; instance_name: string; strategy_id: string }[] {
+      const seen = new Map<string, { instance_id: string; instance_name: string; strategy_id: string }>()
+      for (const list of Object.values(state.briefs)) {
+        for (const b of list) {
+          if (!seen.has(b.instance_id)) {
+            seen.set(b.instance_id, {
+              instance_id: b.instance_id,
+              instance_name: b.instance_name,
+              strategy_id: b.strategy_id,
+            })
+          }
+        }
+      }
+      const all = [...seen.values()]
+      const orderMap = new Map(state.instanceOrder.map((id, idx) => [id, idx]))
+      return all.sort((a, b) => {
+        const ia = orderMap.get(a.instance_id)
+        const ib = orderMap.get(b.instance_id)
+        if (ia != null && ib != null) return ia - ib
+        if (ia != null) return -1
+        if (ib != null) return 1
+        if (a.instance_id === 'default') return -1
+        if (b.instance_id === 'default') return 1
+        return (a.instance_name || a.instance_id).localeCompare(b.instance_name || b.instance_id, 'zh-CN')
+      })
+    },
+  },
   actions: {
+    setInstanceOrder(order: string[]) {
+      this.instanceOrder = [...order]
+      try {
+        localStorage.setItem(ORDER_STORAGE_KEY, JSON.stringify(this.instanceOrder))
+      } catch {
+        // ignore storage error
+      }
+    },
+    resetInstanceOrder() {
+      this.instanceOrder = []
+      try {
+        localStorage.removeItem(ORDER_STORAGE_KEY)
+      } catch {
+        // ignore storage error
+      }
+    },
     signalRef(row: ReviewSummary) {
       return signalRef(row)
     },

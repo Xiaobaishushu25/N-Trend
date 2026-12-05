@@ -304,6 +304,7 @@ impl ReviewEngine {
         tx.commit().await?;
         let limit = q.page_size.unwrap_or(100);
         let owner = owner.to_string();
+        let payloads_bytes: usize = payloads.iter().map(|s| s.len()).sum();
         let snapshot = tokio::task::spawn_blocking(move || -> Result<Snapshot> {
             let mut rows: Vec<ReviewSummary> = payloads
                 .iter()
@@ -327,9 +328,10 @@ impl ReviewEngine {
                 groups.insert(d.into(), group(&rows, &[d.to_string()], &metric, &[], &[]));
             }
             let equity = equity(&rows, 500);
-            let bytes = serde_json::to_vec(&*rows)?.len()
-                + serde_json::to_vec(&groups)?.len()
-                + serde_json::to_vec(&equity)?.len();
+            let bytes = payloads_bytes
+                + rows.len() * std::mem::size_of::<ReviewSummary>()
+                + groups.values().map(|v| v.len() * 256).sum::<usize>()
+                + equity.len() * std::mem::size_of::<ReviewEquityPoint>();
             anyhow::ensure!(
                 bytes <= 64 * 1024 * 1024,
                 "review snapshot exceeds 64MiB; narrow the query"
@@ -421,21 +423,25 @@ impl ReviewEngine {
                 return Ok((**meta).clone());
             }
         }
-        let rows=self.db.query_all(sql("SELECT r.summary_json FROM review_current c JOIN review_results r ON r.result_version=c.result_version",vec![])).await?;
-        let summaries: Vec<ReviewSummary> = rows
-            .into_iter()
-            .map(|r| {
-                Ok(serde_json::from_str(
-                    &r.try_get::<String>("", "summary_json")?,
-                )?)
-            })
-            .collect::<Result<_>>()?;
+        let published_count = self
+            .db
+            .query_one(sql("SELECT count(*) AS n FROM review_current", vec![]))
+            .await?
+            .unwrap()
+            .try_get::<i64>("", "n")? as usize;
         let mut coverage = BTreeMap::new();
-        coverage.insert("published_signals".into(), summaries.len());
-        for s in &summaries {
-            for key in &s.coverage {
-                *coverage.entry(key.clone()).or_default() += 1;
-            }
+        coverage.insert("published_signals".into(), published_count);
+        for row in self
+            .db
+            .query_all(sql(
+                "SELECT j.value AS key, count(*) AS cnt FROM review_current c, json_each(c.summary_json, '$.coverage') j GROUP BY j.value",
+                vec![],
+            ))
+            .await?
+        {
+            let key: String = row.try_get("", "key")?;
+            let cnt: i64 = row.try_get("", "cnt")?;
+            coverage.insert(key, cnt.max(0) as usize);
         }
         let raw = self
             .db

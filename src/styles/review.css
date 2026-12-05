@@ -1,29 +1,35 @@
-/* 复盘中心统一视觉：色板、卡片、表格、标签。类名统一 rv- 前缀，避免污染主程序。 */
+/* 复盘统计终端视觉体系：与 LiveTraderView 实盘终端保持一致的 Slate 高密度扁平风格 */
 .review-shell {
-  --rv-bg: #f5f7fa;
+  --rv-bg: #f8fafc;
+  --rv-bg-subtle: #f1f5f9;
   --rv-card: #ffffff;
-  --rv-border: #e5e8ef;
-  --rv-border-strong: #d8dde8;
-  --rv-text: #1f2329;
-  --rv-text-2: #667085;
-  --rv-text-3: #8a94a6;
-  --rv-primary: #1677ff;
-  --rv-primary-weak: #eaf3ff;
-  --rv-up: #e03131;
-  --rv-up-weak: #fdecec;
-  --rv-down: #0f9d58;
-  --rv-down-weak: #e9f7ef;
-  --rv-warn: #d97706;
-  --rv-warn-weak: #fff7e6;
-  --rv-radius: 12px;
-  --rv-radius-sm: 8px;
+  --rv-border: #e2e8f0;
+  --rv-border-strong: #cbd5e1;
+  --rv-text: #0f172a;
+  --rv-text-2: #334155;
+  --rv-text-3: #64748b;
+  --rv-text-4: #94a3b8;
+  --rv-primary: #1d4ed8;
+  --rv-primary-weak: #eff6ff;
+  --rv-primary-border: #bfdbfe;
+  --rv-up: #dc2626;
+  --rv-up-weak: #fef2f2;
+  --rv-up-border: #fecaca;
+  --rv-down: #15803d;
+  --rv-down-weak: #f0fdf4;
+  --rv-down-border: #bbf7d0;
+  --rv-warn: #b45309;
+  --rv-warn-weak: #fef3c7;
+  --rv-warn-border: #fde68a;
+  --rv-radius: 6px;
+  --rv-radius-sm: 4px;
   height: 100%;
   min-height: 0;
   display: flex;
   flex-direction: column;
   background: var(--rv-bg);
   color: var(--rv-text);
-  font-size: 13px;
+  font-size: 12px;
   overflow: hidden;
 }
 
@@ -37,24 +43,25 @@
   background: var(--rv-card);
   border: 1px solid var(--rv-border);
   border-radius: var(--rv-radius);
-  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.03);
+  transition: border-color 0.15s ease;
 }
 
 .rv-card-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
-  padding: 12px 16px;
+  gap: 10px;
+  padding: 8px 12px;
+  background: var(--rv-bg);
   border-bottom: 1px solid var(--rv-border);
   flex: none;
 }
 
 .rv-card-title {
-  font-size: 13px;
-  font-weight: 600;
+  font-size: 12px;
+  font-weight: 700;
   color: var(--rv-text);
-  letter-spacing: 0.1px;
+  letter-spacing: 0.15px;
 }
 
 .rv-card-sub {
@@ -65,7 +72,7 @@
 }
 
 .rv-card-body {
-  padding: 14px 16px;
+  padding: 10px 12px;
 }
 
 .rv-muted {
@@ -76,7 +83,8 @@
   color: var(--rv-text-3);
 }
 
-.rv-num {
+.rv-num,
+.font-num {
   font-variant-numeric: tabular-nums;
   font-feature-settings: 'tnum';
 }
@@ -97,31 +105,71 @@
   color: var(--rv-warn);
 }
 
+.rv-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 20px;
+  padding: 0 7px;
+  border-radius: var(--rv-radius-sm);
+  border: 1px solid var(--rv-border);
+  background: var(--rv-bg);
+  color: var(--rv-text-2);
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.rv-badge-primary {
+  border-color: var(--rv-primary-border);
+  background: var(--rv-primary-weak);
+  color: var(--rv-primary);
+}
+
+.rv-badge-up {
+  border-color: var(--rv-up-border);
+  background: var(--rv-up-weak);
+  color: var(--rv-up);
+}
+
+.rv-badge-down {
+  border-color: var(--rv-down-border);
+  background: var(--rv-down-weak);
+  color: var(--rv-down);
+}
+
+.rv-badge-warn {
+  border-color: var(--rv-warn-border);
+  background: var(--rv-warn-weak);
+  color: var(--rv-warn);
+}
+
 .rv-pill {
   display: inline-flex;
   align-items: center;
   gap: 5px;
   height: 22px;
-  padding: 0 9px;
-  border-radius: 999px;
+  padding: 0 8px;
+  border-radius: var(--rv-radius-sm);
   border: 1px solid var(--rv-border);
-  background: #fbfcfe;
+  background: var(--rv-card);
   color: var(--rv-text-2);
   font-size: 11px;
+  font-weight: 500;
   white-space: nowrap;
 }
 
 .rv-pill-primary {
-  border-color: #cfe3ff;
+  border-color: var(--rv-primary-border);
   background: var(--rv-primary-weak);
-  color: #0f5ecf;
+  color: var(--rv-primary);
 }
 
 .rv-dot {
   width: 6px;
   height: 6px;
   border-radius: 50%;
-  background: var(--rv-primary);
+  background: #16a34a;
   flex: none;
 }
 
@@ -136,12 +184,13 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
-  padding: 10px 14px;
-  border: 1px solid #f3c2c2;
+  gap: 10px;
+  padding: 8px 12px;
+  border: 1px solid var(--rv-up-border);
+  border-left: 3px solid var(--rv-up);
   border-radius: var(--rv-radius-sm);
-  background: #fff5f5;
-  color: #b42318;
+  background: var(--rv-up-weak);
+  color: #b91c1c;
   font-size: 12px;
 }
 
@@ -151,17 +200,16 @@
   pointer-events: none;
 }
 
-/* 细滚动条，避免复盘窗口里出现系统粗滚动条 */
 .review-shell ::-webkit-scrollbar {
-  width: 8px;
-  height: 8px;
+  width: 6px;
+  height: 6px;
 }
 
 .review-shell ::-webkit-scrollbar-thumb {
-  background: #d5dbe6;
-  border-radius: 8px;
+  background: #cbd5e1;
+  border-radius: 3px;
 }
 
-.review-shell ::-webkit-scrollbar-track {
-  background: transparent;
+.review-shell ::-webkit-scrollbar-thumb:hover {
+  background: #94a3b8;
 }

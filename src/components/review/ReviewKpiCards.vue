@@ -1,13 +1,16 @@
 <script setup lang="ts">
 import { computed } from 'vue'
+import { usePublishedReviewStore } from '../../stores/publishedReview'
 import type { ReviewStatistics } from '../../types/review'
-import { fmtNumber, fmtPct, fmtR, pnlTone } from '../../utils/format'
+import { fmtAmount, fmtNumber, fmtPct, fmtR, pnlTone } from '../../utils/format'
 
 const props = defineProps<{
   statistics: ReviewStatistics | null
   total: number
   loading?: boolean
 }>()
+
+const published = usePublishedReviewStore()
 
 type Tone = '' | 'up' | 'down' | 'flat' | 'warn'
 
@@ -27,12 +30,18 @@ const toneOf = (value: number | null | undefined): Tone => {
 }
 
 const cards = computed<Card[]>(() => {
+  const lots = published.displayLots || 1
   const settled = count('settled')
   const triggered = count('triggered')
+  const triggerRate = props.total > 0 ? triggered / props.total : null
   const wins = count('net_r:wins')
   const losses = count('net_r:losses')
   const avgR = metric('avg_net_r')?.value ?? null
   const totalR = metric('total_net_r')?.value ?? null
+  const totalAmt = metric('total_net_amount')?.value ?? null
+  const avgAmt = metric('avg_net_amount')?.value ?? null
+  const scaledTotalAmt = totalAmt != null ? totalAmt * lots : null
+  const scaledAvgAmt = avgAmt != null ? avgAmt * lots : null
   const winRate = metric('win_rate_net_r')?.value ?? null
   const payoff = metric('payoff_net_r')?.value ?? null
   const pf = metric('profit_factor_net_r')?.value ?? null
@@ -43,52 +52,58 @@ const cards = computed<Card[]>(() => {
     {
       label: '信号样本',
       value: fmtNumber(props.total, 0),
-      sub: `已触发 ${triggered} · 已结算 ${settled}`,
+      sub: `触发 ${triggered} (${fmtPct(triggerRate)}) · 结算 ${settled}`,
       tone: '',
-      hint: '当前筛选与去重口径下的信号总数',
+      hint: '当前筛选与样本口径下的信号总数及触发率',
     },
     {
-      label: '胜率',
+      label: '净R胜率',
       value: fmtPct(winRate),
-      sub: `胜 ${wins} / 负 ${losses}`,
+      sub: `胜 ${wins} / 负 ${losses} · 盈亏比 ${payoff == null ? '—' : fmtNumber(payoff, 2)}`,
       tone: winRate == null ? '' : winRate >= 0.5 ? 'up' : 'down',
-      hint: '按已平仓净R口径统计，盈亏平均计入分母',
+      hint: '按已平仓净R口径统计，盈亏比 = 平均盈利R / 平均亏损R',
     },
     {
-      label: '平均净R',
-      value: fmtR(avgR),
-      sub: `累计 ${fmtR(totalR)}`,
-      tone: toneOf(avgR),
-      hint: '扣除滑点与估算费用后的每笔平均R',
+      label: '累计净R',
+      value: fmtR(totalR),
+      sub: `单笔均值 ${fmtR(avgR)}`,
+      tone: toneOf(totalR),
+      hint: '扣除滑点与估算手续费后的累计净R与单笔期望R',
     },
     {
-      label: '盈亏比',
-      value: payoff == null ? '—' : fmtNumber(payoff, 2),
-      sub: `盈利因子 ${pf == null ? '—' : fmtNumber(pf, 2)}`,
-      tone: payoff == null ? '' : payoff >= 1 ? 'up' : 'down',
-      hint: '平均盈利R / 平均亏损R；盈利因子为总盈利 / 总亏损',
+      label: lots > 1 ? `累计净金额 (${lots}手)` : '累计净金额',
+      value: fmtAmount(scaledTotalAmt, 0),
+      sub: `单笔均值 ${fmtAmount(scaledAvgAmt, 0)}`,
+      tone: toneOf(scaledTotalAmt),
+      hint: '按当前手数估算的累计净盈亏金额',
     },
     {
       label: '最大回撤',
       value: drawdown == null ? '—' : `-${fmtNumber(drawdown, 2)}R`,
-      sub: '按平仓顺序峰值回落',
+      sub: `盈利因子 ${pf == null ? '—' : fmtNumber(pf, 2)}`,
       tone: drawdown == null ? '' : 'down',
-      hint: '累计净R曲线从峰值的最大回落，数值越小越好',
+      hint: '累计净R曲线峰值最大回落；盈利因子 = 总盈利 / 总亏损',
     },
     {
-      label: '平均持仓',
-      value: bars == null ? '—' : `${fmtNumber(bars, 1)} 根`,
-      sub: `平均等待 ${wait == null ? '—' : fmtNumber(wait, 1)} 根`,
+      label: '持仓效率',
+      value: bars == null ? '—' : `${fmtNumber(bars, 1)} K`,
+      sub: `平均等待 ${wait == null ? '—' : fmtNumber(wait, 1)} K`,
       tone: '',
-      hint: '15分钟交易K计数；等待为预警到触发的K线数',
+      hint: '15分钟K线计数：持仓K线与预警到触发等待K线',
     },
   ]
 })
 </script>
 
 <template>
-  <div class="kpi-grid" :class="{ 'rv-loading': loading }">
-    <div v-for="card in cards" :key="card.label" class="kpi-card rv-card" :title="card.hint">
+  <div class="kpi-strip" :class="{ 'rv-loading': loading }">
+    <div
+      v-for="card in cards"
+      :key="card.label"
+      class="kpi-cell rv-card"
+      :class="card.tone ? `tone-${card.tone}` : ''"
+      :title="card.hint"
+    >
       <div class="kpi-label">{{ card.label }}</div>
       <div class="kpi-value rv-num" :class="card.tone ? `rv-${card.tone}` : ''">{{ card.value }}</div>
       <div class="kpi-sub rv-num">{{ card.sub }}</div>
@@ -97,26 +112,33 @@ const cards = computed<Card[]>(() => {
 </template>
 
 <style scoped>
-.kpi-grid {
+.kpi-strip {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(148px, 1fr));
-  gap: 10px;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: 8px;
 }
-.kpi-card {
-  padding: 12px 14px 11px;
+.kpi-cell {
+  padding: 9px 11px 8px;
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 2px;
   min-width: 0;
+  border-top: 2px solid var(--rv-border-strong);
+}
+.kpi-cell.tone-up {
+  border-top-color: var(--rv-up);
+}
+.kpi-cell.tone-down {
+  border-top-color: var(--rv-down);
 }
 .kpi-label {
   font-size: 11px;
+  font-weight: 500;
   color: var(--rv-text-3);
-  letter-spacing: 0.2px;
 }
 .kpi-value {
-  font-size: 22px;
-  font-weight: 650;
+  font-size: 18px;
+  font-weight: 700;
   line-height: 1.25;
   color: var(--rv-text);
   overflow: hidden;
@@ -129,5 +151,15 @@ const cards = computed<Card[]>(() => {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+@media (max-width: 1100px) {
+  .kpi-strip {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+@media (max-width: 640px) {
+  .kpi-strip {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
 }
 </style>

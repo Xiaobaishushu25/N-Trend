@@ -3,25 +3,86 @@ import { fmtR } from './format'
 
 export interface InstanceStatusMeta {
   label: string
-  /** 徽标底色与文字色 */
+  /** 徽标底色、文字色与边框色 */
   color: string
   background: string
+  border: string
   /** 列表筛选/图例用的分组色调 */
   group: 'traded' | 'pending' | 'blocked' | 'idle'
 }
 
 export const INSTANCE_STATUS_META: Record<string, InstanceStatusMeta> = {
-  opened: { label: '已开仓', color: '#0f5ecf', background: '#eaf3ff', group: 'traded' },
-  holding: { label: '持仓中', color: '#b45309', background: '#fff7e6', group: 'traded' },
-  conditional: { label: '条件中', color: '#6d28d9', background: '#f3efff', group: 'pending' },
-  rejected: { label: '未通过', color: '#b42318', background: '#fff1f0', group: 'blocked' },
-  expired: { label: '已失效', color: '#667085', background: '#f2f4f7', group: 'blocked' },
-  not_routed: { label: '未参与', color: '#8a94a6', background: '#f7f8fa', group: 'idle' },
-  unknown: { label: '未知', color: '#98a2b3', background: '#f7f8fa', group: 'idle' },
+  opened: { label: '已开仓', color: '#1d4ed8', background: '#eff6ff', border: '#bfdbfe', group: 'traded' },
+  holding: { label: '持仓中', color: '#b45309', background: '#fffbeb', border: '#fde68a', group: 'traded' },
+  conditional: { label: '条件中', color: '#6d28d9', background: '#f5f3ff', border: '#ddd6fe', group: 'pending' },
+  rejected: { label: '未通过', color: '#475569', background: '#f1f5f9', border: '#cbd5e1', group: 'blocked' },
+  expired: { label: '已失效', color: '#64748b', background: '#f8fafc', border: '#e2e8f0', group: 'blocked' },
+  not_routed: { label: '未参与', color: '#94a3b8', background: '#f8fafc', border: '#e2e8f0', group: 'idle' },
+  unknown: { label: '未知', color: '#94a3b8', background: '#f8fafc', border: '#e2e8f0', group: 'idle' },
 }
 
 export function instanceStatus(status: string): InstanceStatusMeta {
   return INSTANCE_STATUS_META[status] ?? INSTANCE_STATUS_META.unknown
+}
+
+/** 胶囊视觉样式：已产生实盘盈亏时按红涨绿跌着色（盈利=红，亏损=绿），否则按状态中性着色。 */
+export function instanceBadgeStyle(brief: Pick<ReviewInstanceBrief, 'status' | 'r_multiple' | 'reason_code'>): {
+  color: string
+  background: string
+  borderColor: string
+  dotColor: string
+} {
+  if (brief.r_multiple != null && Number.isFinite(brief.r_multiple)) {
+    if (brief.r_multiple > 0) {
+      return { color: '#dc2626', background: '#fef2f2', borderColor: '#fecaca', dotColor: '#dc2626' }
+    }
+    if (brief.r_multiple < 0) {
+      return { color: '#15803d', background: '#f0fdf4', borderColor: '#bbf7d0', dotColor: '#15803d' }
+    }
+    return { color: '#334155', background: '#f1f5f9', borderColor: '#cbd5e1', dotColor: '#64748b' }
+  }
+  // 条件单已触发、正在等成交：和“等触发/没参与”区分开，避免被误读成完全没有动作。
+  if (brief.status === 'conditional' && brief.reason_code === 'awaiting_fill') {
+    return { color: '#b45309', background: '#fffbeb', borderColor: '#fde68a', dotColor: '#b45309' }
+  }
+  const meta = instanceStatus(brief.status)
+  return { color: meta.color, background: meta.background, borderColor: meta.border, dotColor: meta.color }
+}
+
+const SHORT_REASON_LABELS: Record<string, string> = {
+  score_below_min: '分低',
+  not_routed_score_below_min: '分低',
+  atr_out_of_range: 'ATR',
+  filtered_net_rr_plan: '盈亏比',
+  risk_ticks_below_min: '跳数',
+  risk_budget_exceeded: '预算',
+  friction_above20: '成本',
+  unfilled: '未成',
+  invalidated: '失效',
+  untriggered: '未触',
+  canceled: '已撤',
+  awaiting_trigger: '待触',
+  awaiting_fill: '待成',
+  not_routed_paused: '暂停',
+  not_routed_before_instance: '早于',
+  not_routed_before_execution: '未接入',
+}
+
+/** 胶囊内展示的精简状态/原因文本 */
+export function instanceBadgeCompactText(brief: ReviewInstanceBrief): string {
+  if (brief.r_multiple != null && Number.isFinite(brief.r_multiple)) {
+    return `${brief.r_multiple >= 0 ? '+' : ''}${brief.r_multiple.toFixed(2)}R`
+  }
+  if (brief.status === 'holding') return '持仓'
+  if (brief.status === 'opened') return '开仓'
+  if (brief.status === 'conditional') return SHORT_REASON_LABELS[brief.reason_code] || '条件'
+  if (brief.reason_code && SHORT_REASON_LABELS[brief.reason_code]) {
+    return SHORT_REASON_LABELS[brief.reason_code]
+  }
+  if (brief.status === 'rejected') return '拦截'
+  if (brief.status === 'expired') return '失效'
+  if (brief.status === 'not_routed') return '未入'
+  return ''
 }
 
 const REASON_LABELS: Record<string, string> = {
@@ -80,32 +141,50 @@ export function instanceBadgeTitle(brief: ReviewInstanceBrief): string {
   return parts.join(' · ')
 }
 
-/** 当前页徽标汇总：x 个实例中 y 个有交易（开仓或持仓）。 */
-export function instanceSummary(briefs: ReviewInstanceBrief[] | undefined): { total: number; traded: number; label: string } {
-  const list = briefs ?? []
-  const traded = list.filter((brief) => brief.status === 'opened' || brief.status === 'holding').length
-  return { total: list.length, traded, label: list.length ? `${traded}/${list.length} 开仓` : '—' }
+export interface InstanceSummary {
+  total: number
+  /** 已开仓或持仓 */
+  traded: number
+  /** 条件中：等待触发或等待成交 */
+  pending: number
+  /** 条件中里已经触发、正在等成交的数量 */
+  fillPending: number
+  label: string
 }
 
-/** 状态排序：有交易 → 条件中 → 被拒/失效 → 未参与，保证多实例时高信息量在前。 */
-export function sortInstanceBriefs(briefs: ReviewInstanceBrief[]): ReviewInstanceBrief[] {
-  const weight = (status: string) => {
-    switch (status) {
-      case 'holding':
-        return 0
-      case 'opened':
-        return 1
-      case 'conditional':
-        return 2
-      case 'rejected':
-        return 3
-      case 'expired':
-        return 4
-      case 'not_routed':
-        return 5
-      default:
-        return 6
-    }
+/** 当前页徽标汇总：x 个实例中 y 个有交易（开仓或持仓），z 个仍在条件中。 */
+export function instanceSummary(briefs: ReviewInstanceBrief[] | undefined): InstanceSummary {
+  const list = briefs ?? []
+  const traded = list.filter((brief) => brief.status === 'opened' || brief.status === 'holding').length
+  const pending = list.filter((brief) => brief.status === 'conditional').length
+  const fillPending = list.filter(
+    (brief) => brief.status === 'conditional' && brief.reason_code === 'awaiting_fill',
+  ).length
+  return {
+    total: list.length,
+    traded,
+    pending,
+    fillPending,
+    label: list.length ? `${traded}/${list.length} 成${pending ? ` · ${pending} 待` : ''}` : '—',
   }
-  return [...briefs].sort((a, b) => weight(a.status) - weight(b.status))
+}
+
+/** 按用户自定义顺序或默认固定顺序排列实例，确保每一行胶囊位置对齐、不随状态跳动。 */
+export function sortInstanceBriefs(
+  briefs: ReviewInstanceBrief[],
+  customOrder?: string[],
+): ReviewInstanceBrief[] {
+  const orderMap = customOrder?.length ? new Map(customOrder.map((id, idx) => [id, idx])) : null
+  return [...briefs].sort((a, b) => {
+    if (orderMap) {
+      const ia = orderMap.get(a.instance_id)
+      const ib = orderMap.get(b.instance_id)
+      if (ia != null && ib != null) return ia - ib
+      if (ia != null) return -1
+      if (ib != null) return 1
+    }
+    if (a.instance_id === 'default' && b.instance_id !== 'default') return -1
+    if (b.instance_id === 'default' && a.instance_id !== 'default') return 1
+    return (a.instance_name || a.instance_id).localeCompare(b.instance_name || b.instance_id, 'zh-CN')
+  })
 }

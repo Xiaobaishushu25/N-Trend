@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref } from 'vue'
-import { NButton, NIcon, NInputNumber, NSelect } from 'naive-ui'
-import { Refresh } from '@vicons/tabler'
+import { NButton, NIcon, NInput, NInputNumber, NSelect } from 'naive-ui'
+import { AdjustmentsHorizontal, RotateClockwise } from '@vicons/tabler'
 import { usePublishedReviewStore } from '../../stores/publishedReview'
 import { defaultReviewFilters, reviewScoreOptions } from '../../utils/reviewFilters'
 import { fmtShortTime } from '../../utils/format'
@@ -12,6 +12,7 @@ const props = defineProps<{
   hideStageStates?: boolean
 }>()
 const published = usePublishedReviewStore()
+const showAdvanced = ref(false)
 
 const STAGE_STATE_KEYS = new Set(['closed', 'open', 'pending', 'closed,open'])
 function isStageStates(states?: string[]): boolean {
@@ -166,100 +167,170 @@ onBeforeUnmount(() => {
         multiple
         filterable
         clearable
-        size="small"
-        placeholder="品种"
+        size="tiny"
+        placeholder="全部品种"
         :options="symbolOptions"
         :max-tag-count="1"
-        style="width: 170px"
+        style="width: 158px"
         @update:value="(value: string[]) => apply({ symbols: value, symbol: value.length ? value[0] : '' })"
       />
       <n-select
         :value="filters.direction"
-        size="small"
+        size="tiny"
         clearable
         placeholder="方向"
         :options="directionOptions"
-        style="width: 88px"
+        style="width: 76px"
         @update:value="(value) => apply({ direction: value })"
       />
       <n-select
-        :value="filters.level"
-        size="small"
-        clearable
-        placeholder="级别"
-        :options="levelOptions"
-        style="width: 82px"
-        @update:value="(value) => apply({ level: value })"
-      />
-      <n-select
-        :value="filters.grade"
-        size="small"
-        clearable
-        placeholder="等级"
-        :options="gradeOptions"
-        style="width: 86px"
-        @update:value="(value) => apply({ grade: value })"
-      />
-      <n-select
         :value="filters.outcome"
-        size="small"
+        size="tiny"
         clearable
-        placeholder="结局"
+        placeholder="全部结局"
         :options="outcomeOptions"
-        style="width: 100px"
+        style="width: 96px"
         @update:value="(value) => apply({ outcome: value, states: [], outcomes: [], terminalReasons: [] })"
       />
       <n-select
         :value="filters.qualityMetric || 'quality_v2'"
-        size="small"
+        size="tiny"
         :options="reviewScoreOptions"
-        style="width: 128px"
+        style="width: 120px"
         @update:value="(value) => apply({ qualityMetric: value, qualityMin: null, qualityMax: null })"
       />
       <n-input-number
         :value="filters.qualityMin ?? null"
-        size="small"
+        size="tiny"
         clearable
         :show-button="false"
-        placeholder="下限"
+        placeholder="分≥"
         :min="0"
         :max="scoreMax"
         :step="filters.qualityMetric === 'old' ? 0.1 : 1"
-        style="width: 72px"
+        style="width: 60px"
         @update:value="(value) => apply({ qualityMin: value ?? null })"
       />
-      <span class="filter-sep">~</span>
+      <span class="filter-sep">-</span>
       <n-input-number
         :value="filters.qualityMax ?? null"
-        size="small"
+        size="tiny"
         clearable
         :show-button="false"
-        placeholder="上限"
+        placeholder="分≤"
         :min="0"
         :max="scoreMax"
         :step="filters.qualityMetric === 'old' ? 0.1 : 1"
-        style="width: 72px"
+        style="width: 60px"
         @update:value="(value) => apply({ qualityMax: value ?? null })"
       />
       <n-select
         :value="filters.sortBy || 'time_desc'"
-        size="small"
+        size="tiny"
         :options="sortOptions"
-        style="width: 104px"
+        style="width: 96px"
         @update:value="(value) => apply({ sortBy: value })"
       />
+      <div class="scope-switch" title="去重：同族信号仅保留锚点；全量：包含全部重复预警">
+        <button
+          type="button"
+          class="scope-btn"
+          :class="{ 'is-active': (filters.sampleScope || 'deduplicated') === 'deduplicated' }"
+          @click="apply({ sampleScope: 'deduplicated' })"
+        >
+          去重
+        </button>
+        <button
+          type="button"
+          class="scope-btn"
+          :class="{ 'is-active': filters.sampleScope === 'all' }"
+          @click="apply({ sampleScope: 'all' })"
+        >
+          全量
+        </button>
+      </div>
+
       <div class="filter-actions">
-        <n-button size="small" secondary :disabled="!hasFilters" @click="clearAll">清空筛选</n-button>
-        <n-button size="small" secondary type="primary" :loading="published.browserLoading" @click="published.loadReviewPage()">
-          <template #icon><n-icon :component="Refresh" /></template>
-          刷新
+        <n-button
+          size="tiny"
+          quaternary
+          :type="showAdvanced ? 'primary' : 'default'"
+          @click="showAdvanced = !showAdvanced"
+        >
+          <template #icon><n-icon :component="AdjustmentsHorizontal" /></template>
+          高级
+        </n-button>
+        <n-button size="tiny" quaternary :disabled="!hasFilters" @click="clearAll">
+          <template #icon><n-icon :component="RotateClockwise" /></template>
+          重置
         </n-button>
       </div>
     </div>
 
+    <div v-if="showAdvanced" class="filter-advanced">
+      <n-select
+        :value="filters.level"
+        size="tiny"
+        clearable
+        placeholder="结构级别"
+        :options="levelOptions"
+        style="width: 92px"
+        @update:value="(value) => apply({ level: value })"
+      />
+      <n-select
+        :value="filters.grade"
+        size="tiny"
+        clearable
+        placeholder="信号等级"
+        :options="gradeOptions"
+        style="width: 92px"
+        @update:value="(value) => apply({ grade: value })"
+      />
+      <div class="adv-group">
+        <span class="adv-label">时段</span>
+        <n-input
+          :value="filters.hourStart ?? ''"
+          size="tiny"
+          clearable
+          placeholder="09:00"
+          style="width: 68px"
+          @update:value="(value) => apply({ hourStart: value || null })"
+        />
+        <span class="filter-sep">-</span>
+        <n-input
+          :value="filters.hourEnd ?? ''"
+          size="tiny"
+          clearable
+          placeholder="15:00"
+          style="width: 68px"
+          @update:value="(value) => apply({ hourEnd: value || null })"
+        />
+      </div>
+      <div class="adv-group">
+        <span class="adv-label">时间范围</span>
+        <n-input
+          :value="filters.timeStart ?? ''"
+          size="tiny"
+          clearable
+          placeholder="YYYY-MM-DD HH:mm:ss"
+          style="width: 152px"
+          @update:value="(value) => apply({ timeStart: value || null })"
+        />
+        <span class="filter-sep">-</span>
+        <n-input
+          :value="filters.timeEnd ?? ''"
+          size="tiny"
+          clearable
+          placeholder="YYYY-MM-DD HH:mm:ss"
+          style="width: 152px"
+          @update:value="(value) => apply({ timeEnd: value || null })"
+        />
+      </div>
+    </div>
+
     <div v-if="hasActive" class="chip-row">
-      <span class="chip-label">下钻条件</span>
-      <span v-for="chip in activeChips" :key="chip.key" class="rv-pill chip">
+      <span class="chip-label">已选条件</span>
+      <span v-for="chip in activeChips" :key="chip.key" class="rv-badge chip">
         {{ chip.text }}
         <button type="button" class="chip-close" title="移除" @click="apply(chip.patch)">×</button>
       </span>
@@ -272,9 +343,8 @@ onBeforeUnmount(() => {
   flex: none;
   display: flex;
   flex-direction: column;
-  gap: 8px;
-  padding: 10px 12px;
-  margin-bottom: 10px;
+  gap: 6px;
+  padding: 7px 10px;
 }
 .filter-row {
   display: flex;
@@ -282,14 +352,56 @@ onBeforeUnmount(() => {
   gap: 6px;
   flex-wrap: wrap;
 }
-.filter-sep {
+.filter-advanced {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding-top: 6px;
+  border-top: 1px dashed var(--rv-border);
+}
+.adv-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.adv-label {
   font-size: 11px;
   color: var(--rv-text-3);
+}
+.filter-sep {
+  font-size: 11px;
+  color: var(--rv-text-4);
+}
+.scope-switch {
+  display: inline-flex;
+  align-items: center;
+  background: var(--rv-bg-subtle);
+  border: 1px solid var(--rv-border);
+  border-radius: 4px;
+  padding: 1px;
+}
+.scope-btn {
+  border: 0;
+  background: transparent;
+  color: var(--rv-text-3);
+  font-size: 11px;
+  font-weight: 500;
+  padding: 1px 7px;
+  border-radius: 3px;
+  cursor: pointer;
+  transition: all 0.12s ease;
+}
+.scope-btn.is-active {
+  background: #ffffff;
+  color: var(--rv-primary);
+  font-weight: 600;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.06);
 }
 .filter-actions {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 4px;
   margin-left: auto;
 }
 .chip-row {
@@ -297,18 +409,18 @@ onBeforeUnmount(() => {
   align-items: center;
   gap: 6px;
   flex-wrap: wrap;
-  padding-top: 2px;
+  padding-top: 5px;
   border-top: 1px dashed var(--rv-border);
 }
 .chip-label {
-  font-size: 10px;
+  font-size: 11px;
   color: var(--rv-text-3);
 }
 .chip {
   gap: 4px;
   height: 20px;
-  padding: 0 7px;
-  font-size: 10px;
+  padding: 0 6px;
+  font-size: 11px;
 }
 .chip-close {
   border: 0;

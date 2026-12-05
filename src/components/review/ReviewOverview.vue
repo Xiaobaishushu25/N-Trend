@@ -26,6 +26,7 @@ const published = usePublishedReviewStore()
 const dimensions = REVIEW_GROUP_DIMENSIONS.map((item) => ({ ...item }))
 
 const dimension = ref('score_band')
+const distMode = ref<'exit' | 'band'>('exit')
 const extraGroups = ref<Record<string, ReviewGroup[]>>({})
 const extraLoading = ref(false)
 const extraError = ref('')
@@ -121,16 +122,6 @@ function drill(group: ReviewGroup) {
 
 <template>
   <div class="overview">
-    <div class="overview-meta">
-      <span v-if="result" class="rv-pill rv-pill-primary"><i class="rv-dot" />快照 r{{ result.revision }}</span>
-      <span v-if="result" class="rv-pill">匹配 {{ fmtNumber(result.total, 0) }} · 去重前 {{ fmtNumber(result.raw_count, 0) }}</span>
-      <span v-if="coverage.published_signals != null" class="rv-pill">
-        已发布 {{ fmtNumber(coverage.published_signals, 0) }} / 源信号 {{ fmtNumber(coverage.source_signals ?? 0, 0) }}
-      </span>
-      <span class="rv-pill">固定一手 · 1R止盈 · 5分钟回放 · 成本 {{ published.metadata?.cost_version || '—' }}</span>
-      <span v-if="jobTone" class="rv-pill" :class="{ 'rv-pill-primary': jobTone.type === 'primary' }">{{ jobTone.text }}</span>
-    </div>
-
     <div v-if="published.browserError" class="rv-error">
       <span>{{ published.browserError }}</span>
       <n-button size="tiny" secondary @click="published.loadReviewPage()">重试</n-button>
@@ -142,7 +133,7 @@ function drill(group: ReviewGroup) {
 
         <div v-if="expectancyText" class="overview-diagnosis">
           <span class="diag-dot" />
-          {{ expectancyText }}
+          <span>{{ expectancyText }}</span>
         </div>
 
         <div class="overview-main">
@@ -152,16 +143,16 @@ function drill(group: ReviewGroup) {
 
           <section class="rv-card dist-card">
             <div class="rv-card-head">
-              <div v-if="showExit">
-                <span class="rv-card-title">出场结构</span>
-                <span class="rv-card-sub">{{ exitTotal }} 笔结算 · 按回放规则</span>
+              <div>
+                <span class="rv-card-title">{{ distMode === 'exit' && showExit ? '出场结构' : usingGross ? '毛R分布' : '净R分布' }}</span>
+                <span class="rv-card-sub rv-num">{{ distMode === 'exit' && showExit ? `${exitTotal} 笔` : `${bandTotal} 笔` }}</span>
               </div>
-              <div v-else>
-                <span class="rv-card-title">{{ usingGross ? '毛R分布' : '净R分布' }}</span>
-                <span class="rv-card-sub">{{ bandTotal }} 笔结算</span>
+              <div v-if="showExit" class="dist-switch">
+                <button type="button" class="dist-btn" :class="{ 'is-active': distMode === 'exit' }" @click="distMode = 'exit'">出场</button>
+                <button type="button" class="dist-btn" :class="{ 'is-active': distMode === 'band' }" @click="distMode = 'band'">分布</button>
               </div>
             </div>
-            <div v-if="showExit" class="dist-body">
+            <div v-if="distMode === 'exit' && showExit" class="dist-body">
               <div
                 v-for="row in exitRows"
                 :key="row.key"
@@ -181,7 +172,7 @@ function drill(group: ReviewGroup) {
               </div>
               <div v-if="capped" class="exit-note">
                 <span class="exit-note-tag">1R 上限</span>
-                回放固定 1R 止盈，净 R 上限低于 1R；1–2R / ≥2R 恒为 0，不是缺样本。
+                回放固定 1R 止盈，净 R 上限低于 1R；1–2R / ≥2R 恒为 0。
               </div>
             </div>
             <div v-else class="dist-body">
@@ -205,12 +196,12 @@ function drill(group: ReviewGroup) {
         <section class="rv-card groups-card">
           <div class="rv-card-head">
             <div>
-              <span class="rv-card-title">分组统计</span>
-              <span class="rv-card-sub">点击任意一行，下钻到对应信号清单</span>
+              <span class="rv-card-title">多维归因透视</span>
+              <span class="rv-card-sub">点击任意行下钻至信号与票据明细</span>
             </div>
             <n-select
               v-model:value="dimension"
-              size="small"
+              size="tiny"
               :options="dimensions"
               style="width: 132px"
               :consistent-menu-width="false"
@@ -230,7 +221,7 @@ function drill(group: ReviewGroup) {
         </section>
 
         <div v-if="!result && !loading" class="overview-empty">
-          尚未生成复盘数据。后台回填完成后会自动出现；也可以在右上角执行「重建全部信号」。
+          尚未生成复盘数据。后台回填完成后会自动出现；也可以在右上角执行「全量重建」。
         </div>
       </div>
     </n-spin>
@@ -241,20 +232,13 @@ function drill(group: ReviewGroup) {
 .overview {
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: 10px;
   min-height: 0;
-}
-.overview-meta {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 6px;
-  flex: none;
 }
 .overview-body {
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: 10px;
 }
 .overview-placeholder {
   opacity: 0.6;
@@ -263,12 +247,14 @@ function drill(group: ReviewGroup) {
   display: flex;
   align-items: center;
   gap: 7px;
-  padding: 7px 11px;
-  border-radius: 8px;
+  padding: 6px 10px;
+  border: 1px solid var(--rv-warn-border);
+  border-left: 3px solid var(--rv-warn);
+  border-radius: var(--rv-radius-sm);
   background: var(--rv-warn-weak);
   color: var(--rv-warn);
   font-size: 11px;
-  line-height: 1.5;
+  line-height: 1.45;
 }
 .diag-dot {
   width: 6px;
@@ -279,8 +265,8 @@ function drill(group: ReviewGroup) {
 }
 .overview-main {
   display: grid;
-  grid-template-columns: minmax(0, 1.75fr) minmax(260px, 1fr);
-  gap: 12px;
+  grid-template-columns: minmax(0, 1.8fr) minmax(260px, 1fr);
+  gap: 10px;
   align-items: stretch;
 }
 @media (max-width: 1080px) {
@@ -293,15 +279,36 @@ function drill(group: ReviewGroup) {
 .groups-card {
   min-width: 0;
 }
+.dist-switch {
+  display: inline-flex;
+  background: var(--rv-bg-subtle);
+  border: 1px solid var(--rv-border);
+  border-radius: 4px;
+  padding: 1px;
+}
+.dist-btn {
+  border: 0;
+  background: transparent;
+  color: var(--rv-text-3);
+  font-size: 11px;
+  padding: 1px 7px;
+  border-radius: 3px;
+  cursor: pointer;
+}
+.dist-btn.is-active {
+  background: #ffffff;
+  color: var(--rv-primary);
+  font-weight: 600;
+}
 .dist-body {
-  padding: 12px 16px 14px;
+  padding: 10px 12px 12px;
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 7px;
 }
 .dist-row {
   display: grid;
-  grid-template-columns: 72px minmax(0, 1fr) 40px 48px;
+  grid-template-columns: 72px minmax(0, 1fr) 38px 48px;
   align-items: center;
   gap: 8px;
   font-size: 11px;
@@ -311,26 +318,26 @@ function drill(group: ReviewGroup) {
   font-variant-numeric: tabular-nums;
 }
 .dist-track {
-  height: 8px;
-  border-radius: 4px;
-  background: #f1f4f9;
+  height: 7px;
+  border-radius: 3px;
+  background: var(--rv-bg-subtle);
   overflow: hidden;
 }
 .dist-bar {
   height: 100%;
-  border-radius: 4px;
+  border-radius: 3px;
   transition: width 0.25s ease;
 }
 .dist-up {
   background: var(--rv-up);
-  opacity: 0.75;
+  opacity: 0.8;
 }
 .dist-down {
   background: var(--rv-down);
-  opacity: 0.75;
+  opacity: 0.8;
 }
 .dist-flat {
-  background: #98a2b3;
+  background: var(--rv-text-4);
 }
 .dist-count {
   text-align: right;
@@ -343,19 +350,20 @@ function drill(group: ReviewGroup) {
 }
 .exit-note {
   margin-top: 2px;
-  padding: 6px 8px;
-  border-radius: 6px;
+  padding: 5px 8px;
+  border-radius: 4px;
+  border: 1px solid var(--rv-warn-border);
   background: var(--rv-warn-weak);
   color: var(--rv-warn);
-  font-size: 10.5px;
-  line-height: 1.55;
+  font-size: 11px;
+  line-height: 1.45;
 }
 .exit-note-tag {
   display: inline-block;
   margin-right: 4px;
   padding: 0 4px;
   border-radius: 3px;
-  background: rgba(217, 119, 6, 0.14);
+  background: rgba(180, 83, 9, 0.14);
   font-weight: 600;
 }
 .groups-body {
@@ -368,6 +376,6 @@ function drill(group: ReviewGroup) {
   font-size: 12px;
 }
 :deep(.n-spin-container) {
-  min-height: 320px;
+  min-height: 280px;
 }
 </style>

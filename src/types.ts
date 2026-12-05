@@ -719,6 +719,7 @@ export interface RecentOutcomeFilters {
   hourStart?: string | null
   hourEnd?: string | null
   sortBy?: 'score_desc' | 'score_asc' | 'time_desc' | 'time_asc' | 'net_r_desc' | 'net_r_asc' | 'net_amount_desc' | 'net_amount_asc' | 'bars_held_desc' | 'bars_held_asc'
+  sampleScope?: 'deduplicated' | 'all'
   /** Navigation context only; never a signal admission condition. */
   pageOffset?: number
   pageSize?: number

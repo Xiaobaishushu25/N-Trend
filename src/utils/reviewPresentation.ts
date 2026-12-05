@@ -136,7 +136,7 @@ export function publishedQuery(f: RecentOutcomeFilters, size: number): ReviewQue
           : [],
       score_metric: f.qualityMetric || 'quality_v2', score_min: f.qualityMin ?? null, score_max: f.qualityMax ?? null, score_status: f.qualityStatus || 'all',
       time_field: f.timeField === 'trigger' ? 'entry' : 'warning', time_start: f.timeStart || null, time_end: f.timeEnd || null,
-      sessions: f.hourStart || f.hourEnd ? [{ start: f.hourStart || '00:00', end: f.hourEnd || '23:59' }] : [], sample_scope: 'deduplicated',
+      sessions: f.hourStart || f.hourEnd ? [{ start: f.hourStart || '00:00', end: f.hourEnd || '23:59' }] : [], sample_scope: f.sampleScope || 'deduplicated',
     },
     sort_by: f.sortBy?.startsWith('score') ? 'score'
       : f.sortBy?.startsWith('net_r') ? 'net_r'

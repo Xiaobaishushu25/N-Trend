@@ -276,7 +276,7 @@ watch(
       </div>
 
       <div class="legend">
-        <span class="lg"><i style="background: #1677ff"></i>已开仓</span>
+        <span class="lg"><i style="background: #1d4ed8"></i>已开仓</span>
         <span class="lg"><i style="background: #d97706"></i>持仓中</span>
         <span class="lg"><i style="background: #7c3aed"></i>条件中</span>
         <span class="lg"><i style="background: #b42318"></i>未通过</span>

@@ -44,26 +44,39 @@ test('status, reason and badge title carry enough context without opening the dr
   assert.match(title, /2026-11-01 10:05:00/)
 })
 
-test('summary counts traded instances and sorts high-signal statuses first', () => {
+test('summary counts traded instances and keeps an explicit, stable instance order', () => {
   const list = [
     brief('a', '未参与', 'n_pattern', 'not_routed'),
     brief('b', '已平仓', 'p2', 'opened'),
     brief('c', '持仓中', 'p3', 'holding'),
-    brief('d', '条件中', 'b5', 'conditional'),
+    brief('d', '条件中', 'b5', 'conditional', { reason_code: 'awaiting_fill' }),
   ]
   const summary = trace.instanceSummary(list)
   assert.equal(summary.total, 4)
   assert.equal(summary.traded, 2)
-  assert.equal(summary.label, '2/4 开仓')
-  assert.equal(trace.sortInstanceBriefs(list)[0].status, 'holding')
-  assert.equal(trace.sortInstanceBriefs(list)[1].status, 'opened')
+  assert.equal(summary.pending, 1)
+  assert.equal(summary.fillPending, 1)
+  assert.equal(summary.label, '2/4 成 · 1 待')
+  assert.equal(
+    trace.sortInstanceBriefs(list, ['d', 'c', 'b', 'a']).map((item) => item.instance_id).join(','),
+    'd,c,b,a',
+  )
   assert.equal(trace.instanceSummary([]).label, '—')
 })
 
 test('badge renders chips, overflow count and the unavailable fallback', async () => {
   const { descriptor } = parse(fs.readFileSync('src/components/review/ReviewInstanceBadge.vue', 'utf8'))
   const source = compileScript(descriptor, { id: 'instance-badge', inlineTemplate: true }).content
-  const component = evaluate('', { vue, '../../utils/instanceTrace': trace, '../../types/review': {} }, source).default
+  const component = evaluate(
+    '',
+    {
+      vue,
+      '../../utils/instanceTrace': trace,
+      '../../types/review': {},
+      '../../stores/reviewInstances': { useReviewInstancesStore: () => ({ instanceOrder: [] }) },
+    },
+    source,
+  ).default
   const render = async (props) => {
     const app = vue.createSSRApp(component, props)
     app.config.warnHandler = () => {}
@@ -73,8 +86,20 @@ test('badge renders chips, overflow count and the unavailable fallback', async (
   const text = await render({ briefs: many, available: true, max: 2 })
   assert.match(text, /默/)
   assert.match(text, /\+1/)
+  assert.match(text, /2\/3成/)
+  const pending = [brief('a', '默认', 'n_pattern', 'not_routed'), brief('b', 'P2', 'p2', 'conditional', { reason_code: 'awaiting_fill' })]
+  const pendingText = await render({ briefs: pending, available: true, max: 8 })
+  assert.match(pendingText, /0\/2成/)
+  assert.match(pendingText, /1待/)
   const unavailable = await render({ briefs: [], available: false })
   assert.match(unavailable, /未启用/)
   const empty = await render({ briefs: [], available: true })
   assert.match(empty, /—/)
+})
+
+test('awaiting fill gets its own tone instead of generic conditional purple', () => {
+  const fill = trace.instanceBadgeStyle(brief('a', 'P2', 'p2', 'conditional', { reason_code: 'awaiting_fill' }))
+  const trigger = trace.instanceBadgeStyle(brief('b', 'P2', 'p2', 'conditional', { reason_code: 'awaiting_trigger' }))
+  assert.equal(fill.color, '#b45309')
+  assert.notEqual(fill.color, trigger.color)
 })

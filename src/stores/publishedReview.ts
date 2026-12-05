@@ -14,9 +14,9 @@ let request = 0
 export const usePublishedReviewStore = defineStore('published-review', {
   state: () => ({
     browserFilters: savedFilters(), browserRows: [] as ReviewSummary[], browserTotal: 0, browserScored: 0, browserUnscored: 0,
-    browserSymbols: [] as string[], browserPage: 1, browserPageSize: 80, browserLoading: false, browserError: '',
+    browserSymbols: [] as string[], browserPage: 1, browserPageSize: 100, browserLoading: false, browserError: '',
     currentSnapshotId: '', query: null as ReviewQuery | null, result: null as ReviewQueryResponse | null, metadata: null as ReviewMetadata | null,
-    metadataAt: 0,
+    metadataAt: 0, displayLots: 1,
   }),
   getters: {
     /** 总览统计 / 分组 / 权益曲线直接取自查询快照，不再二次请求。 */

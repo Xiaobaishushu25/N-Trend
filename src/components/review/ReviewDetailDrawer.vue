@@ -412,7 +412,7 @@ function onShow(value: boolean) {
   width: 6px;
   height: 6px;
   border-radius: 50%;
-  background: #1677ff;
+  background: #1d4ed8;
   flex: none;
 }
 .life-line {

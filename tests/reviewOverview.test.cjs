@@ -101,15 +101,12 @@ function store(overrides = {}) {
   }
 }
 
-test('overview renders snapshot metadata, distribution and ordered groups', async () => {
+test('overview renders distribution and ordered groups', async () => {
   const text = await render(store())
-  assert.match(text, /快照 r7/)
-  assert.match(text, /匹配 3 · 去重前 4/)
-  assert.match(text, /已发布 3 \/ 源信号 5/)
   assert.match(text, /出场结构/)
   assert.match(text, /1R 止盈/)
   assert.match(text, /1R 上限/)
-  assert.match(text, /分组统计/)
+  assert.match(text, /多维归因透视/)
 })
 
 test('overview renders empty state without a snapshot and keeps the error visible', async () => {
@@ -117,11 +114,6 @@ test('overview renders empty state without a snapshot and keeps the error visibl
   assert.match(empty, /复盘快照过期/)
   assert.match(empty, /尚未生成复盘数据/)
   assert.match(empty, /暂无已结算样本/)
-})
-
-test('overview shows rebuild progress from the latest job', async () => {
-  const text = await render(store({ metadata: { coverage: {}, jobs: [{ status: 'running' }] } }))
-  assert.match(text, /重建进行中/)
 })
 
 test('overview falls back to net R distribution when exit groups are missing', async () => {

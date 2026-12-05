@@ -18,13 +18,33 @@ const format = evaluate('src/utils/format.ts')
 const trace = evaluate('src/utils/instanceTrace.ts', { './format': format })
 const presentation = evaluate('src/utils/reviewPresentation.ts')
 const filters = evaluate('src/utils/reviewFilters.ts')
-const Pass = vue.defineComponent({ inheritAttrs: false, setup: (_, { slots }) => () => vue.h('div', [slots.header?.(), slots.default?.(), slots.footer?.(), slots.extra?.()].filter(Boolean)) })
+const Pass = vue.defineComponent({
+  inheritAttrs: false,
+  setup: (_, { slots }) => () => vue.h('div', null, [slots.header?.(), slots.default?.(), slots.footer?.(), slots.extra?.()].flat().filter(Boolean)),
+})
+const Table = vue.defineComponent({
+  props: { columns: Array, data: Array },
+  setup: (props, { slots }) => () => vue.h('div', null, [
+    ...props.columns.map((column) => vue.h('div', null, typeof column.title === 'function' ? column.title() : column.title)),
+    ...props.data.flatMap((row) => props.columns.map((column) => vue.h('div', null, column.render ? column.render(row) : ''))),
+    slots.empty?.(),
+  ].filter(Boolean)),
+})
+const Pagination = vue.defineComponent({
+  props: { pageSize: Number, pageSizes: Array },
+  setup: (props) => () => vue.h('div', [
+    `page-size=${props.pageSize}`,
+    `sizes=${(props.pageSizes ?? []).join(',')}`,
+  ]),
+})
 const Empty = vue.defineComponent({
   inheritAttrs: false,
   props: { description: String },
   setup: (props, { slots }) => () => vue.h('div', [props.description, slots.extra?.()]),
 })
-const Naive = new Proxy({}, { get: (_target, key) => (key === 'NEmpty' ? Empty : Pass) })
+const Naive = new Proxy({}, {
+  get: (_target, key) => key === 'NDataTable' ? Table : key === 'NPagination' ? Pagination : key === 'NEmpty' ? Empty : Pass,
+})
 const Noop = vue.defineComponent({ render: () => null })
 
 async function render(file, props, mocks, id) {
@@ -51,7 +71,12 @@ function publishedStore(rows) {
     browserFilters: { states: rows.length ? ['closed'] : [], qualityMetric: 'quality_v2', exitReasons: [] },
     browserRows: rows, browserTotal: rows.length, browserLoading: false,
     browserScored: rows.length, browserUnscored: 0, browserError: '',
-    metadata: { exit_reasons: { target_1r: '止盈 1R' }, terminal_reasons: {} },
+    metadata: {
+      coverage: { published_signals: rows.length, source_signals: rows.length },
+      exit_reasons: { target_1r: '止盈 1R' },
+      terminal_reasons: {},
+      jobs: [],
+    },
     overview: {
       metrics: {
         win_rate_net_r: { value: 1 }, total_net_r: { value: 1.1 }, total_net_amount: { value: 110 },
@@ -59,7 +84,7 @@ function publishedStore(rows) {
       },
       counts: { settled: 1, open: 0, pending: 0 },
     },
-    currentSnapshotId: 'snap', browserPage: 1, browserPageSize: 80, query: {},
+    currentSnapshotId: 'snap', browserPage: 1, browserPageSize: 100, displayLots: 1, query: {},
     loadReviewPage: async () => {},
     updateBrowserFilterDraft() {},
   }
@@ -70,6 +95,12 @@ const ticketMocks = (store) => ({
   '@vicons/tabler': {},
   '../../services/api': { api: { reviewItems: async () => ({ items: [], next_cursor: null }) } },
   '../../stores/publishedReview': { usePublishedReviewStore: () => store },
+  '../../stores/reviewInstances': {
+    useReviewInstancesStore: () => ({
+      instanceOrder: [], knownInstances: [], briefs: {}, briefsLoading: false, briefsAvailable: true,
+      loadBriefs() {}, setInstanceOrder() {}, resetInstanceOrder() {},
+    }),
+  },
   '../../stores/symbols': { useSymbolsStore: () => ({ symbols: [{ code: 'RB0', name: '螺纹钢' }], load: async () => {} }) },
   '../../utils/format': format,
   '../../utils/reviewPresentation': presentation,
@@ -77,19 +108,24 @@ const ticketMocks = (store) => ({
   '../../utils/openReviewChartWindow': { openReviewChartWindow: async () => {} },
   '../../utils/notify': { notify: { success() {}, error() {}, warning() {} } },
   './ReviewDetailDrawer.vue': Noop,
+  './ReviewInstanceBadge.vue': Noop,
 })
 
-test('ticket feed renders the full lifecycle, net result and stage summary', async () => {
-  const text = await render('src/components/review/ReviewTicketFeed.vue', {}, ticketMocks(publishedStore([row])), 'ticket-feed')
-  for (const value of ['交易票据', '螺纹钢', '已平仓', '预警拟定', '开仓执行', '平仓归因', '止盈 1R', '+1.10R', '¥110', '固定 1 手', '全周期详情']) {
+test('signal table renders the full lifecycle, net result and 50/100/150 pagination', async () => {
+  const text = await render('src/components/review/ReviewSignalTable.vue', {}, ticketMocks(publishedStore([row])), 'signal-table')
+  for (const value of [
+    'RB0', '止盈 1R', '100 / 90 / 112', '+1.10R', '¥110',
+    '基准净额', '点击任意行打开右侧生命周期与成本拆解抽屉',
+    'page-size=100', 'sizes=50,100,150',
+  ]) {
     assert.ok(text.includes(value), value)
   }
 })
 
-test('ticket feed keeps an explicit empty state for an empty snapshot', async () => {
-  const text = await render('src/components/review/ReviewTicketFeed.vue', {}, ticketMocks(publishedStore([])), 'ticket-feed-empty')
-  assert.match(text, /交易票据/)
-  assert.match(text, /暂无已开仓或已平仓信号/)
+test('signal table keeps an explicit empty state for an empty snapshot', async () => {
+  const text = await render('src/components/review/ReviewSignalTable.vue', {}, ticketMocks(publishedStore([])), 'signal-table-empty')
+  assert.match(text, /尚无已发布复盘结果/)
+  assert.match(text, /sizes=50,100,150/)
 })
 
 const aggregate = (id, name, strategy, changes = {}) => ({

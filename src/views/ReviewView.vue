@@ -1,15 +1,15 @@
 <script setup lang="ts">
-import { onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { isTauri } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
-import { NButton, NIcon, NTabPane, NTabs } from 'naive-ui'
-import { AlertTriangle, Binary, ChartLine, Columns, List, Receipt, Refresh } from '@vicons/tabler'
+import { NButton, NIcon, NSelect } from 'naive-ui'
+import { AlertTriangle, Binary, ChartLine, Columns, List, Refresh } from '@vicons/tabler'
+import TitleBar from '../components/TitleBar.vue'
 import ReviewOverview from '../components/review/ReviewOverview.vue'
 import ReviewModelsPanel from '../components/review/ReviewModelsPanel.vue'
 import ReviewFilterBar from '../components/review/ReviewFilterBar.vue'
 import ReviewSignalTable from '../components/review/ReviewSignalTable.vue'
-import ReviewTicketFeed from '../components/review/ReviewTicketFeed.vue'
 import ReviewInstanceMatrix from '../components/review/ReviewInstanceMatrix.vue'
 import { usePublishedReviewStore } from '../stores/publishedReview'
 import { useReviewInstancesStore } from '../stores/reviewInstances'
@@ -19,8 +19,15 @@ import { notify } from '../utils/notify'
 import type { RecentOutcomeFilters } from '../types'
 import { fmtNumber } from '../utils/format'
 
-type TabKey = 'overview' | 'signals' | 'tickets' | 'instances' | 'models'
-const TABS: TabKey[] = ['overview', 'signals', 'tickets', 'instances', 'models']
+type TabKey = 'overview' | 'signals' | 'instances' | 'models'
+const TABS: TabKey[] = ['overview', 'signals', 'instances', 'models']
+const TAB_ITEMS: { key: TabKey; label: string; icon: typeof ChartLine }[] = [
+  { key: 'overview', label: '绩效总览', icon: ChartLine },
+  { key: 'signals', label: '信号与票据', icon: List },
+  { key: 'instances', label: '实例对照', icon: Columns },
+  { key: 'models', label: '模型诊断', icon: Binary },
+]
+const LOT_OPTIONS = [1, 2, 5, 10].map((v) => ({ label: `${v} 手`, value: v }))
 
 const route = useRoute()
 const router = useRouter()
@@ -30,19 +37,17 @@ const tab = ref<TabKey>('overview')
 
 function readTab(): TabKey {
   const value = typeof route.query.tab === 'string' ? route.query.tab : ''
+  if (value === 'tickets') return 'signals'
   return TABS.includes(value as TabKey) ? (value as TabKey) : 'overview'
 }
 
-function syncTab(value: TabKey) {
-  tab.value = value
+function syncTab(value: TabKey | string) {
+  const next: TabKey = value === 'tickets' ? 'signals' : TABS.includes(value as TabKey) ? (value as TabKey) : 'overview'
+  tab.value = next
   const query = { ...route.query }
-  if (value === 'overview') delete query.tab
-  else query.tab = value
+  if (next === 'overview') delete query.tab
+  else query.tab = next
   void router.replace({ query })
-}
-
-function onTabUpdate(value: string | number) {
-  syncTab(value as TabKey)
 }
 
 function reload(force = false) {
@@ -60,19 +65,32 @@ async function rebuild() {
 function onDrill(patch: Partial<RecentOutcomeFilters>) {
   published.updateBrowserFilterDraft(patch)
   syncTab('signals')
+  void published.loadReviewPage()
 }
+
+const showFilterBar = computed(() => tab.value !== 'models')
+const coverage = computed(() => published.metadata?.coverage ?? {})
+const activeJob = computed(() => published.metadata?.jobs?.find((j) => j.status === 'running' || j.status === 'queued') ?? null)
 
 let unlistenReview: (() => void) | null = null
 let unlistenTab: (() => void) | null = null
 onMounted(async () => {
   tab.value = readTab()
-  // 信号清单、交易票据、实例对照由各自组件按需加载，避免打开窗口时重复查询。
-  if (tab.value === 'overview') reload()
+  if (route.query.tab === 'tickets') {
+    published.updateBrowserFilterDraft({ states: ['closed', 'open'] })
+  }
+  reload()
   if (isTauri()) {
     try {
       unlistenTab = await listen<{ tab?: string }>('review-tab', (event) => {
         const next = event.payload?.tab
-        if (next && TABS.includes(next as TabKey)) syncTab(next as TabKey)
+        if (next === 'tickets') {
+          published.updateBrowserFilterDraft({ states: ['closed', 'open'] })
+          syncTab('signals')
+          void published.loadReviewPage()
+        } else if (next && TABS.includes(next as TabKey)) {
+          syncTab(next)
+        }
       })
     } catch {
       // 非独立窗口或旧客户端没有事件通道时忽略
@@ -98,155 +116,252 @@ watch(() => route.query.tab, () => { tab.value = readTab() })
 
 <template>
   <div class="review-shell">
-    <header class="review-head">
-      <div class="review-title">
-        <div class="review-eyebrow">REVIEW CENTER</div>
-        <h1>复盘中心</h1>
-        <p>基准回放：固定一手、固定 1R 止盈、5 分钟；总览、信号、票据与实例对照共用同一快照口径。</p>
+    <!-- 1. 量化终端风格无边框顶栏 -->
+    <TitleBar :height="38">
+      <template #left>
+        <div class="rv-topbar-left">
+          <span class="rv-brand">复盘统计终端</span>
+          <span class="rv-mode-tag">基准回放 · 1手 · 1R止盈 · 5m</span>
+          <span
+            class="rv-snap-pill font-num"
+            :class="{ 'is-ready': !!published.result }"
+            :title="published.result ? `快照修订号 r${published.result.revision}；当前筛选命中 ${fmtNumber(published.browserTotal, 0)} 条，已发布 ${fmtNumber(coverage.published_signals ?? 0, 0)} 条 / 源信号 ${fmtNumber(coverage.source_signals ?? 0, 0)} 条` : '尚未加载复盘快照'"
+          >
+            <span class="rv-snap-dot" />
+            <template v-if="activeJob">
+              重建中 {{ activeJob.completed_symbols }}/{{ activeJob.total_symbols }}
+            </template>
+            <template v-else-if="published.result">
+              快照 r{{ published.result.revision }} · 命中 {{ fmtNumber(published.browserTotal, 0) }} 条
+            </template>
+            <template v-else>尚未加载快照</template>
+          </span>
+        </div>
+      </template>
+
+      <template #right>
+        <div class="rv-topbar-actions" data-titlebar-ignore>
+          <div class="rv-lot-wrap" title="复盘基准为固定1手，此处仅按手数线性估算金额">
+            <span class="rv-lot-label">手数</span>
+            <n-select
+              v-model:value="published.displayLots"
+              size="tiny"
+              :options="LOT_OPTIONS"
+              style="width: 70px"
+            />
+          </div>
+          <n-button size="tiny" secondary :loading="published.browserLoading" @click="reload()">
+            <template #icon><n-icon :component="Refresh" /></template>
+            刷新
+          </n-button>
+          <n-button size="tiny" type="warning" secondary :loading="isRebuildingAllSignals" @click="rebuild">
+            <template #icon><n-icon :component="AlertTriangle" /></template>
+            全量重建
+          </n-button>
+        </div>
+      </template>
+    </TitleBar>
+
+    <!-- 2. 终端页签导航栏 -->
+    <nav class="rv-nav">
+      <div class="rv-nav-tabs">
+        <button
+          v-for="item in TAB_ITEMS"
+          :key="item.key"
+          type="button"
+          class="rv-nav-tab"
+          :class="{ 'is-active': tab === item.key }"
+          @click="syncTab(item.key)"
+        >
+          <n-icon :component="item.icon" :size="14" />
+          <span>{{ item.label }}</span>
+        </button>
       </div>
-      <div class="review-actions">
-        <span class="rv-pill rv-num">
-          {{ published.result ? `快照 r${published.result.revision} · ${fmtNumber(published.browserTotal, 0)} 条` : '尚未加载快照' }}
-        </span>
-        <n-button size="small" quaternary :loading="published.browserLoading" @click="reload()">
-          <template #icon><n-icon :component="Refresh" /></template>
-          刷新
-        </n-button>
-        <n-button size="small" type="warning" secondary :loading="isRebuildingAllSignals" @click="rebuild">
-          <template #icon><n-icon :component="AlertTriangle" /></template>
-          重建全部信号
-        </n-button>
+      <div class="rv-nav-meta font-num">
+        <span>成本 {{ published.metadata?.cost_version || '—' }}</span>
+        <span class="rv-nav-sep">·</span>
+        <span>{{ published.metadata?.timezone || 'Asia/Shanghai' }}</span>
       </div>
-    </header>
+    </nav>
 
-    <n-tabs
-      :value="tab"
-      type="line"
-      class="review-tabs"
-      display-directive="if"
-      @update:value="onTabUpdate"
-    >
-      <n-tab-pane name="overview">
-        <template #tab><span class="review-tab"><n-icon :component="ChartLine" :size="14" />总览</span></template>
-        <div class="review-pane">
-          <ReviewOverview @drill="onDrill" />
-        </div>
-      </n-tab-pane>
+    <!-- 3. 全局统一筛选条（总览 / 信号与票据 / 实例对照 共享同一口径） -->
+    <div v-if="showFilterBar" class="rv-filter-host">
+      <ReviewFilterBar />
+    </div>
 
-      <n-tab-pane name="signals">
-        <template #tab><span class="review-tab"><n-icon :component="List" :size="14" />信号清单</span></template>
-        <div class="review-pane review-pane-flush">
-          <ReviewFilterBar />
-          <ReviewSignalTable />
-        </div>
-      </n-tab-pane>
-
-      <n-tab-pane name="tickets">
-        <template #tab><span class="review-tab"><n-icon :component="Receipt" :size="14" />交易票据</span></template>
-        <div class="review-pane review-pane-flush">
-          <ReviewFilterBar hide-stage-states />
-          <ReviewTicketFeed />
-        </div>
-      </n-tab-pane>
-
-      <n-tab-pane name="instances">
-        <template #tab><span class="review-tab"><n-icon :component="Columns" :size="14" />实例对照</span></template>
-        <div class="review-pane">
-          <ReviewInstanceMatrix />
-        </div>
-      </n-tab-pane>
-
-      <n-tab-pane name="models">
-        <template #tab><span class="review-tab"><n-icon :component="Binary" :size="14" />模型诊断</span></template>
-        <div class="review-pane">
-          <ReviewModelsPanel />
-        </div>
-      </n-tab-pane>
-    </n-tabs>
+    <!-- 4. 主工作区 -->
+    <main class="rv-workspace">
+      <div v-if="tab === 'overview'" class="rv-pane">
+        <ReviewOverview @drill="onDrill" />
+      </div>
+      <div v-else-if="tab === 'signals'" class="rv-pane rv-pane-flush">
+        <ReviewSignalTable />
+      </div>
+      <div v-else-if="tab === 'instances'" class="rv-pane">
+        <ReviewInstanceMatrix />
+      </div>
+      <div v-else class="rv-pane">
+        <ReviewModelsPanel />
+      </div>
+    </main>
   </div>
 </template>
 
 <style scoped>
-.review-head {
-  flex: none;
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 16px;
-  padding: 14px 20px 12px;
-  background: #fff;
-  border-bottom: 1px solid var(--rv-border);
-}
-.review-title {
-  min-width: 0;
-}
-.review-eyebrow {
-  font-size: 9px;
-  letter-spacing: 2.1px;
-  color: #8699b6;
-  font-weight: 600;
-}
-.review-title h1 {
-  margin: 3px 0 4px;
-  font-size: 21px;
-  line-height: 1.2;
-  font-weight: 650;
-  color: #273d5c;
-  letter-spacing: 0.3px;
-}
-.review-title p {
-  margin: 0;
-  font-size: 11px;
-  color: var(--rv-text-3);
-}
-.review-actions {
+.rv-topbar-left {
   display: flex;
   align-items: center;
   gap: 8px;
-  flex: none;
-  padding-top: 2px;
+  min-width: 0;
 }
-.review-tabs {
-  flex: 1;
-  min-height: 0;
-  display: flex;
-  flex-direction: column;
+.rv-brand {
+  font-size: 13px;
+  font-weight: 700;
+  color: #0f172a;
+  letter-spacing: 0.2px;
+  white-space: nowrap;
 }
-.review-tabs :deep(.n-tabs-nav) {
-  flex: none;
-  padding: 0 20px;
-  background: #fff;
-  border-bottom: 1px solid var(--rv-border);
+.rv-mode-tag {
+  font-size: 11px;
+  font-weight: 600;
+  color: #475569;
+  background: #f1f5f9;
+  border: 1px solid #e2e8f0;
+  padding: 1px 7px;
+  border-radius: 4px;
+  white-space: nowrap;
 }
-.review-tabs :deep(.n-tabs-tab) {
-  font-size: 12px;
-  padding: 9px 0;
-}
-.review-tabs :deep(.n-tabs-pane-wrapper) {
-  flex: 1;
-  min-height: 0;
-}
-.review-tabs :deep(.n-tab-pane) {
-  height: 100%;
-}
-.review-tab {
+.rv-snap-pill {
   display: inline-flex;
   align-items: center;
   gap: 5px;
+  font-size: 11px;
+  font-weight: 500;
+  color: #64748b;
+  background: #f8fafc;
+  border: 1px solid #e2e8f0;
+  padding: 1px 8px;
+  border-radius: 4px;
+  white-space: nowrap;
 }
-.review-pane {
+.rv-snap-pill.is-ready {
+  color: #1e293b;
+  background: #ffffff;
+}
+.rv-snap-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #94a3b8;
+}
+.rv-snap-pill.is-ready .rv-snap-dot {
+  background: #16a34a;
+}
+.rv-topbar-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.rv-lot-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.rv-lot-label {
+  font-size: 11px;
+  color: #64748b;
+}
+
+.rv-nav {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 0 14px;
+  height: 34px;
+  background: #ffffff;
+  border-bottom: 1px solid #e2e8f0;
+}
+.rv-nav-tabs {
+  display: flex;
+  align-items: stretch;
+  gap: 2px;
   height: 100%;
-  overflow: auto;
-  padding: 14px 20px 20px;
 }
-.review-pane-flush {
+.rv-nav-tab {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 0 12px;
+  border: none;
+  background: transparent;
+  color: #64748b;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: color 0.15s ease, background 0.15s ease;
+}
+.rv-nav-tab:hover {
+  color: #0f172a;
+  background: #f8fafc;
+}
+.rv-nav-tab.is-active {
+  color: #1d4ed8;
+  font-weight: 600;
+}
+.rv-nav-tab.is-active::after {
+  content: '';
+  position: absolute;
+  left: 8px;
+  right: 8px;
+  bottom: 0;
+  height: 2px;
+  background: #1d4ed8;
+  border-radius: 2px 2px 0 0;
+}
+.rv-nav-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  color: #64748b;
+}
+.rv-nav-sep {
+  color: #cbd5e1;
+}
+
+.rv-filter-host {
+  flex: none;
+  padding: 8px 14px 0;
+  background: #f8fafc;
+}
+
+.rv-workspace {
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
   display: flex;
   flex-direction: column;
-  overflow: auto;
-  padding: 12px 20px 16px;
 }
-@media (max-width: 860px) {
-  .review-title p { display: none; }
-  .review-actions .rv-pill { display: none; }
+.rv-pane {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  padding: 10px 14px 14px;
+}
+.rv-pane-flush {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  padding: 8px 14px 10px;
+}
+
+@media (max-width: 900px) {
+  .rv-mode-tag,
+  .rv-nav-meta {
+    display: none;
+  }
 }
 </style>
