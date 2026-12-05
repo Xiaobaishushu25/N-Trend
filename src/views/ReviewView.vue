@@ -5,7 +5,8 @@ import { NButton, NIcon, NTabPane, NTabs } from 'naive-ui'
 import { AlertTriangle, Binary, ChartLine, Columns, List, Receipt, Refresh } from '@vicons/tabler'
 import ReviewOverview from '../components/review/ReviewOverview.vue'
 import ReviewModelsPanel from '../components/review/ReviewModelsPanel.vue'
-import ReviewWorkbench from '../components/ReviewWorkbench.vue'
+import ReviewFilterBar from '../components/review/ReviewFilterBar.vue'
+import ReviewSignalTable from '../components/review/ReviewSignalTable.vue'
 import { usePublishedReviewStore } from '../stores/publishedReview'
 import { onReviewChanged } from '../services/api'
 import { isRebuildingAllSignals, runRebuildAllSignals } from '../utils/reviewRebuild'
@@ -116,7 +117,8 @@ watch(() => route.query.tab, () => { tab.value = readTab() })
       <n-tab-pane name="signals">
         <template #tab><span class="review-tab"><n-icon :component="List" :size="14" />信号清单</span></template>
         <div class="review-pane review-pane-flush">
-          <ReviewWorkbench />
+          <ReviewFilterBar />
+          <ReviewSignalTable />
         </div>
       </n-tab-pane>
 

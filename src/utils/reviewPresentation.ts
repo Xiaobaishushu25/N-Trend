@@ -138,7 +138,12 @@ export function publishedQuery(f: RecentOutcomeFilters, size: number): ReviewQue
       time_field: f.timeField === 'trigger' ? 'entry' : 'warning', time_start: f.timeStart || null, time_end: f.timeEnd || null,
       sessions: f.hourStart || f.hourEnd ? [{ start: f.hourStart || '00:00', end: f.hourEnd || '23:59' }] : [], sample_scope: 'deduplicated',
     },
-    sort_by: f.sortBy?.startsWith('score') ? 'score' : 'time', descending: !f.sortBy?.endsWith('asc'), page_size: size,
+    sort_by: f.sortBy?.startsWith('score') ? 'score'
+      : f.sortBy?.startsWith('net_r') ? 'net_r'
+        : f.sortBy?.startsWith('net_amount') ? 'net_amount'
+          : f.sortBy?.startsWith('bars_held') ? 'bars_held'
+            : 'time',
+    descending: !f.sortBy?.endsWith('asc'), page_size: size,
   }
 }
 export function validatePublishedPage(page: ReviewItemsPage): void {
