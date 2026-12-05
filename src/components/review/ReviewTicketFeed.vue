@@ -321,7 +321,7 @@ onMounted(async () => {
         <strong>交易票据</strong>
         <span class="count rv-num">{{ published.browserLoading ? '…' : fmtCount(published.browserTotal) }} 笔</span>
         <span class="sub">
-          固定一手复盘口径 · 含滑点与估算费用 · 与实例实际成交分开
+          固定一手 · 1R止盈回放 · 含滑点与估算费用 · 与实例实际成交分开
           <template v-if="displayLots > 1"> · 金额按 {{ displayLots }} 手线性估算，R 不变</template>
         </span>
       </div>

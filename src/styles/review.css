@@ -93,6 +93,10 @@
   color: var(--rv-text-2);
 }
 
+.rv-warn {
+  color: var(--rv-warn);
+}
+
 .rv-pill {
   display: inline-flex;
   align-items: center;

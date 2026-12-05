@@ -115,7 +115,7 @@ test('detail drawer separates simulation, instance, scores and cost tabs', async
   assert.match(text, /实例表现/)
   assert.match(text, /评分状态：评分可用/)
   assert.match(text, /成本版本/)
-  assert.match(text, /固定一手、5 分钟回放/)
+  assert.match(text, /固定一手、固定 1R 止盈、5 分钟回放/)
   assert.match(text, /复盘K线/)
 })
 

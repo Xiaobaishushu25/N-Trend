@@ -1,11 +1,12 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import type { ReviewEquityPoint } from '../../types/review'
+import { equityStats, equityView, monthlyPnl, type EquityMode, type EquityUnit } from '../../utils/reviewEquity'
 import { fmtAmount, fmtNumber, fmtR, fmtShortTime, pnlTone } from '../../utils/format'
 
 const props = defineProps<{ points: ReviewEquityPoint[]; loading?: boolean }>()
 
-const metric = ref<'net_r' | 'net_amount'>('net_r')
+const metric = ref<EquityMode>('net_r')
 const wrap = ref<HTMLElement | null>(null)
 const width = ref(680)
 const hover = ref<number | null>(null)
@@ -13,29 +14,29 @@ const hover = ref<number | null>(null)
 const HEIGHT = 212
 const PAD = { left: 46, right: 14, top: 14, bottom: 22 }
 
-const series = computed(() =>
-  props.points
-    .map((point) => ({
-      value: (metric.value === 'net_r' ? point.net_r : point.net_amount) as number | null,
-      ts: point.exit_ts,
-      id: point.event_id,
-    }))
-    .filter((point): point is { value: number; ts: string; id: number } =>
-      typeof point.value === 'number' && Number.isFinite(point.value)),
-)
+const series = computed(() => equityView(props.points, metric.value))
+const unit = computed<EquityUnit>(() => (metric.value === 'net_amount' ? 'net_amount' : 'net_r'))
+const stats = computed(() => equityStats(props.points, unit.value))
+const months = computed(() => monthlyPnl(props.points, unit.value))
 
 const innerW = computed(() => Math.max(40, width.value - PAD.left - PAD.right))
 const innerH = HEIGHT - PAD.top - PAD.bottom
 
 const range = computed(() => {
   if (!series.value.length) return { min: -1, max: 1 }
-  let min = Math.min(0, ...series.value.map((point) => point.value))
-  let max = Math.max(0, ...series.value.map((point) => point.value))
+  const min = Math.min(0, ...series.value.map((point) => point.value))
+  const max = Math.max(0, ...series.value.map((point) => point.value))
   if (Math.abs(max - min) < 1e-9) {
-    min -= 1
-    max += 1
+    return { min: -1, max: 1 }
   }
-  const pad = (max - min) * 0.08
+  // 全负时不再给 0 上方留白，避免把空白误读成“曾经盈利”。
+  if (max <= 0) {
+    return { min: min - Math.max(1e-6, -min * 0.06), max: 0 }
+  }
+  if (min >= 0) {
+    return { min: 0, max: max + Math.max(1e-6, max * 0.06) }
+  }
+  const pad = (max - min) * 0.06
   return { min: min - pad, max: max + pad }
 })
 
@@ -57,13 +58,23 @@ const areaPath = computed(() => {
 
 const ticks = computed(() => {
   const { min, max } = range.value
-  const values = [max, 0, min].filter((value, index, all) => all.findIndex((v) => Math.abs(v - value) < 1e-9) === index)
-  return values.map((value) => ({ value, y: yAt(value) }))
+  const mid = (min + max) / 2
+  const values = [max, mid, min, 0]
+  const unique = values.filter((value, index) => values.findIndex((v) => Math.abs(v - value) < 1e-6) === index)
+  return unique.map((value) => ({ value, y: yAt(value) }))
 })
 
 const last = computed(() => series.value[series.value.length - 1] ?? null)
-const lastTone = computed(() => pnlTone(last.value?.value ?? null))
-const fmtValue = (value: number) => (metric.value === 'net_r' ? fmtR(value) : fmtAmount(value, 0))
+const lastClass = computed(() =>
+  metric.value === 'drawdown' ? 'rv-warn' : `rv-${pnlTone(last.value?.value ?? null)}`,
+)
+const fmtValue = (value: number) => (metric.value === 'net_amount' ? fmtAmount(value, 0) : fmtR(value))
+const fmtStat = (value: number) => (unit.value === 'net_amount' ? fmtAmount(value, 0) : fmtR(value))
+const monthNote = computed(() => {
+  if (months.value.length < 2 || months.value.some((item) => item.value >= -1e-9)) return ''
+  const worst = months.value.reduce((a, b) => (a.value <= b.value ? a : b))
+  return `${months.value.length} 个月全部为负 · 最差 ${worst.month.slice(5)}月 ${fmtStat(worst.value)}`
+})
 
 const hoverPoint = computed(() => {
   if (hover.value == null) return null
@@ -71,6 +82,12 @@ const hoverPoint = computed(() => {
   if (!point) return null
   return { ...point, x: xAt(hover.value), y: yAt(point.value) }
 })
+
+const subtitle = computed(() =>
+  metric.value === 'drawdown'
+    ? `从历史峰值回落 · ${series.value.length} 个结算点`
+    : `按平仓时间累计 · ${series.value.length} 个结算点`,
+)
 
 function onMove(event: MouseEvent) {
   if (!series.value.length) return
@@ -101,63 +118,87 @@ onBeforeUnmount(() => observer?.disconnect())
     <div class="equity-head">
       <div class="equity-title">
         <span class="rv-card-title">累计盈亏曲线</span>
-        <span class="rv-card-sub">按平仓时间累计 · {{ series.length }} 个结算点</span>
+        <span class="rv-card-sub">{{ subtitle }}</span>
       </div>
       <div class="equity-side">
-        <span v-if="last" class="equity-last rv-num" :class="`rv-${lastTone}`">{{ fmtValue(last.value) }}</span>
+        <span v-if="last" class="equity-last rv-num" :class="lastClass">{{ fmtValue(last.value) }}</span>
         <div class="seg">
           <button type="button" :class="{ active: metric === 'net_r' }" @click="metric = 'net_r'">净R</button>
           <button type="button" :class="{ active: metric === 'net_amount' }" @click="metric = 'net_amount'">净金额</button>
+          <button
+            type="button"
+            title="从历史峰值回落；0 表示仍在历史新高"
+            :class="{ active: metric === 'drawdown' }"
+            @click="metric = 'drawdown'"
+          >回撤</button>
         </div>
       </div>
     </div>
     <div v-if="!series.length" class="rv-empty">{{ loading ? '正在加载权益曲线…' : '暂无可结算信号，暂无权益曲线' }}</div>
-    <div v-else class="equity-canvas" @mousemove="onMove" @mouseleave="onLeave">
-      <svg :viewBox="`0 0 ${width} ${HEIGHT}`" :width="width" :height="HEIGHT" role="img" aria-label="累计盈亏曲线">
-        <defs>
-          <linearGradient id="rv-equity-fill" x1="0" y1="0" x2="0" y2="1">
-            <stop offset="0%" stop-color="#1677ff" stop-opacity="0.18" />
-            <stop offset="100%" stop-color="#1677ff" stop-opacity="0.01" />
-          </linearGradient>
-        </defs>
-        <g class="grid">
-          <line v-for="tick in ticks" :key="tick.value" :x1="PAD.left" :x2="width - PAD.right" :y1="tick.y" :y2="tick.y" />
-        </g>
-        <text
-          v-for="tick in ticks"
-          :key="`label-${tick.value}`"
-          class="axis"
-          :x="PAD.left - 7"
-          :y="tick.y + 3.5"
-          text-anchor="end"
-        >{{ metric === 'net_r' ? fmtNumber(tick.value, 1) + 'R' : fmtNumber(tick.value, 0) }}</text>
-        <line class="zero" :x1="PAD.left" :x2="width - PAD.right" :y1="zeroY" :y2="zeroY" />
-        <path class="area" :d="areaPath" fill="url(#rv-equity-fill)" />
-        <path class="line" :d="linePath" />
-        <template v-if="hoverPoint">
-          <line class="cross" :x1="hoverPoint.x" :x2="hoverPoint.x" :y1="PAD.top" :y2="HEIGHT - PAD.bottom" />
-          <circle class="dot" :cx="hoverPoint.x" :cy="hoverPoint.y" r="3.5" />
-        </template>
-        <circle
-          v-if="last"
-          :cx="xAt(series.length - 1)"
-          :cy="yAt(last.value)"
-          r="3"
-          :fill="lastTone === 'up' ? 'var(--rv-up)' : lastTone === 'down' ? 'var(--rv-down)' : '#8a94a6'"
-        />
-        <text class="axis" :x="PAD.left" :y="HEIGHT - 5" text-anchor="start">{{ fmtShortTime(series[0].ts) }}</text>
-        <text class="axis" :x="width - PAD.right" :y="HEIGHT - 5" text-anchor="end">{{ fmtShortTime(series[series.length - 1].ts) }}</text>
-      </svg>
-      <div
-        v-if="hoverPoint"
-        class="tooltip rv-num"
-        :style="{ left: `${Math.min(Math.max(hoverPoint.x + 10, 8), width - 168)}px`, top: `${Math.max(hoverPoint.y - 54, 4)}px` }"
-      >
-        <div class="tooltip-time">{{ hoverPoint.ts }}</div>
-        <div class="tooltip-value" :class="`rv-${pnlTone(hoverPoint.value)}`">{{ fmtValue(hoverPoint.value) }}</div>
-        <div class="tooltip-id">#{{ hoverPoint.id }}</div>
+    <template v-else>
+      <div class="equity-canvas" @mousemove="onMove" @mouseleave="onLeave">
+        <svg :viewBox="`0 0 ${width} ${HEIGHT}`" :width="width" :height="HEIGHT" role="img" aria-label="累计盈亏曲线">
+          <defs>
+            <linearGradient id="rv-equity-fill" x1="0" y1="0" x2="0" y2="1">
+              <stop offset="0%" stop-color="#1677ff" stop-opacity="0.18" />
+              <stop offset="100%" stop-color="#1677ff" stop-opacity="0.01" />
+            </linearGradient>
+            <linearGradient id="rv-drawdown-fill" x1="0" y1="0" x2="0" y2="1">
+              <stop offset="0%" stop-color="#d97706" stop-opacity="0.16" />
+              <stop offset="100%" stop-color="#d97706" stop-opacity="0.02" />
+            </linearGradient>
+          </defs>
+          <g class="grid">
+            <line v-for="tick in ticks" :key="tick.value" :x1="PAD.left" :x2="width - PAD.right" :y1="tick.y" :y2="tick.y" />
+          </g>
+          <text
+            v-for="tick in ticks"
+            :key="`label-${tick.value}`"
+            class="axis"
+            :x="PAD.left - 7"
+            :y="tick.y + 3.5"
+            text-anchor="end"
+          >{{ metric === 'net_amount' ? fmtNumber(tick.value, 0) : fmtNumber(tick.value, 1) + 'R' }}</text>
+          <line class="zero" :x1="PAD.left" :x2="width - PAD.right" :y1="zeroY" :y2="zeroY" />
+          <path
+            class="area"
+            :d="areaPath"
+            :fill="metric === 'drawdown' ? 'url(#rv-drawdown-fill)' : 'url(#rv-equity-fill)'"
+          />
+          <path class="line" :class="{ 'line-dd': metric === 'drawdown' }" :d="linePath" />
+          <template v-if="hoverPoint">
+            <line class="cross" :x1="hoverPoint.x" :x2="hoverPoint.x" :y1="PAD.top" :y2="HEIGHT - PAD.bottom" />
+            <circle class="dot" :class="{ 'dot-dd': metric === 'drawdown' }" :cx="hoverPoint.x" :cy="hoverPoint.y" r="3.5" />
+          </template>
+          <circle
+            v-if="last"
+            :cx="xAt(series.length - 1)"
+            :cy="yAt(last.value)"
+            r="3"
+            :fill="metric === 'drawdown' ? 'var(--rv-warn)' : lastClass === 'rv-up' ? 'var(--rv-up)' : lastClass === 'rv-down' ? 'var(--rv-down)' : '#8a94a6'"
+          />
+          <text class="axis" :x="PAD.left" :y="HEIGHT - 5" text-anchor="start">{{ fmtShortTime(series[0].ts) }}</text>
+          <text class="axis" :x="width - PAD.right" :y="HEIGHT - 5" text-anchor="end">{{ fmtShortTime(series[series.length - 1].ts) }}</text>
+        </svg>
+        <div
+          v-if="hoverPoint"
+          class="tooltip rv-num"
+          :style="{ left: `${Math.min(Math.max(hoverPoint.x + 10, 8), width - 168)}px`, top: `${Math.max(hoverPoint.y - 54, 4)}px` }"
+        >
+          <div class="tooltip-time">{{ hoverPoint.ts }}</div>
+          <div class="tooltip-value" :class="metric === 'drawdown' ? 'rv-warn' : `rv-${pnlTone(hoverPoint.value)}`">{{ fmtValue(hoverPoint.value) }}</div>
+          <div v-if="metric === 'drawdown'" class="tooltip-sub">权益 {{ fmtR(hoverPoint.equity) }}</div>
+          <div class="tooltip-id">#{{ hoverPoint.event_id }}</div>
+        </div>
       </div>
-    </div>
+      <div class="equity-foot rv-num">
+        <span>峰值 <b :class="`rv-${pnlTone(stats.peak)}`">{{ fmtStat(stats.peak) }}</b></span>
+        <span>{{ metric === 'drawdown' ? '权益' : '当前' }} <b :class="`rv-${pnlTone(stats.final)}`">{{ fmtStat(stats.final) }}</b></span>
+        <span>最大回撤 <b class="rv-down">{{ stats.maxDrawdown > 1e-9 ? fmtStat(-stats.maxDrawdown) : '—' }}</b></span>
+        <span v-if="stats.peak <= 1e-9 && stats.final < -1e-9" class="foot-note">全程未回到 0 以上</span>
+        <span v-if="monthNote" class="foot-sub">{{ monthNote }}</span>
+      </div>
+    </template>
   </div>
 </template>
 
@@ -242,6 +283,9 @@ onBeforeUnmount(() => observer?.disconnect())
   stroke-linejoin: round;
   stroke-linecap: round;
 }
+.line-dd {
+  stroke: var(--rv-warn);
+}
 .cross {
   stroke: #b9c6dd;
   stroke-width: 1;
@@ -252,34 +296,63 @@ onBeforeUnmount(() => observer?.disconnect())
   stroke: #fff;
   stroke-width: 1.5;
 }
+.dot-dd {
+  fill: var(--rv-warn);
+}
+.equity-foot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+  padding: 2px 16px 10px;
+  color: var(--rv-text-3);
+  font-size: 10.5px;
+}
+.equity-foot b {
+  font-weight: 600;
+}
+.foot-note {
+  color: var(--rv-warn);
+}
+.foot-sub {
+  color: var(--rv-text-3);
+  opacity: 0.9;
+}
 .tooltip {
   position: absolute;
   pointer-events: none;
   background: rgba(31, 35, 41, 0.92);
   color: #fff;
   border-radius: 7px;
-  padding: 6px 9px;
-  min-width: 120px;
-  box-shadow: 0 4px 14px rgba(15, 23, 42, 0.18);
-  z-index: 2;
+  padding: 6px 8px;
+  font-size: 11px;
+  line-height: 1.45;
+  box-shadow: 0 6px 18px rgba(15, 23, 42, 0.18);
+  white-space: nowrap;
 }
 .tooltip-time {
+  opacity: 0.7;
   font-size: 10px;
-  color: #c9d2e0;
 }
 .tooltip-value {
-  font-size: 14px;
+  font-size: 13px;
   font-weight: 650;
-  margin: 1px 0;
 }
 .tooltip-value.rv-up {
   color: #ff8a8a;
 }
 .tooltip-value.rv-down {
-  color: #6ee7a8;
+  color: #6fd6a3;
+}
+.tooltip-value.rv-warn {
+  color: #ffc46b;
+}
+.tooltip-sub {
+  opacity: 0.76;
+  font-size: 10px;
 }
 .tooltip-id {
-  font-size: 10px;
-  color: #9aa7bb;
+  opacity: 0.55;
+  font-size: 9px;
 }
 </style>

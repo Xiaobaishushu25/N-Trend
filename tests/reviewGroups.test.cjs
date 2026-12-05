@@ -79,3 +79,23 @@ test('groups are ordered by sample size descending', () => {
   ]
   assert.equal(groups.sortReviewGroups(rows)[0].key[0], 'B')
 })
+
+test('exit structure keeps only settled exits and maps reason, tone and average R', () => {
+  const rows = groups.exitReasonRows([
+    { key: ['stop'], statistics: { count: 60, metrics: { avg_net_r: { value: -1.22, n: 60 } } } },
+    { key: ['target_1r'], statistics: { count: 36, metrics: { avg_net_r: { value: 0.88, n: 36 } } } },
+    { key: ['no_follow'], statistics: { count: 4, metrics: { avg_net_r: { value: -0.35, n: 4 } } } },
+    { key: ['unsettled:untriggered'], statistics: { count: 10, metrics: {} } },
+    { key: ['none'], statistics: { count: 5, metrics: {} } },
+  ], { stop: '止损' })
+  assert.equal(rows.length, 3)
+  assert.deepEqual(rows.map((row) => row.key), ['stop', 'target_1r', 'no_follow'])
+  assert.equal(rows[0].label, '止损')
+  assert.equal(rows[0].tone, 'down')
+  assert.equal(rows[0].rTone, 'down')
+  assert.equal(rows[0].share, 0.6)
+  assert.equal(rows[1].label, '1R 止盈')
+  assert.equal(rows[1].tone, 'up')
+  assert.equal(rows[1].rTone, 'up')
+  assert.equal(rows[2].count, 4)
+})

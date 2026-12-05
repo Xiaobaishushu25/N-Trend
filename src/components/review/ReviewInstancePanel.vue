@@ -133,7 +133,7 @@ function rowClass(item: ReviewInstanceTrace) {
     </div>
 
     <template v-else-if="trace">
-      <div class="panel-note">实例结果为账户实际成交，与「生命周期」的固定一手复盘模拟分开统计。</div>
+      <div class="panel-note">实例结果为账户实际成交，与「生命周期」的固定一手 1R 止盈回放分开统计。</div>
       <div class="status-strip">
         <span v-if="counts.opened" class="pill pill-opened">已开仓 {{ counts.opened }}</span>
         <span v-if="counts.holding" class="pill pill-holding">持仓中 {{ counts.holding }}</span>

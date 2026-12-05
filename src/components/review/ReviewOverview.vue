@@ -5,11 +5,12 @@ import { usePublishedReviewStore } from '../../stores/publishedReview'
 import { api } from '../../services/api'
 import type { RecentOutcomeFilters } from '../../types'
 import type { ReviewGroup, ReviewStatistics } from '../../types/review'
-import { fmtNumber, fmtPct } from '../../utils/format'
+import { fmtNumber, fmtPct, fmtR } from '../../utils/format'
 import {
   DEFAULT_REVIEW_GROUPS,
   DRILLABLE_REVIEW_GROUPS,
   REVIEW_GROUP_DIMENSIONS,
+  exitReasonRows,
   netRBands,
   reviewGroupDrill,
   reviewGroupLabel,
@@ -57,6 +58,17 @@ const bandMax = computed(() => Math.max(1, ...bands.value.map((band) => band.cou
 const bandTotal = computed(() => bands.value.reduce((sum, band) => sum + band.count, 0))
 const usingGross = computed(() => !statistics.value?.net_r_histogram && !!statistics.value?.gross_r_histogram)
 
+const exitRows = computed(() => exitReasonRows(published.groups.exit_reason, published.metadata?.exit_reasons))
+const exitTotal = computed(() => exitRows.value.reduce((sum, row) => sum + row.count, 0))
+const exitMax = computed(() => Math.max(1, ...exitRows.value.map((row) => row.count)))
+const showExit = computed(() => exitRows.value.length > 0)
+/** 固定 1R 止盈时，净R 天然到不了 1R；用直方图上半段为空来确认，而不是写死文案。 */
+const capped = computed(() => {
+  const histogram = statistics.value?.net_r_histogram
+  if (!histogram || !exitRows.value.some((row) => row.key === 'target_1r')) return false
+  return !(histogram['[1, 2)'] || histogram['>=2'])
+})
+
 const coverage = computed(() => published.metadata?.coverage ?? {})
 const lastJob = computed(() => published.metadata?.jobs?.[0] ?? null)
 const jobTone = computed(() => {
@@ -100,7 +112,7 @@ function drill(group: ReviewGroup) {
       <span v-if="coverage.published_signals != null" class="rv-pill">
         已发布 {{ fmtNumber(coverage.published_signals, 0) }} / 源信号 {{ fmtNumber(coverage.source_signals ?? 0, 0) }}
       </span>
-      <span class="rv-pill">固定一手 · 5分钟回放 · 成本 {{ published.metadata?.cost_version || '—' }}</span>
+      <span class="rv-pill">固定一手 · 1R止盈 · 5分钟回放 · 成本 {{ published.metadata?.cost_version || '—' }}</span>
       <span v-if="jobTone" class="rv-pill" :class="{ 'rv-pill-primary': jobTone.type === 'primary' }">{{ jobTone.text }}</span>
     </div>
 
@@ -120,12 +132,39 @@ function drill(group: ReviewGroup) {
 
           <section class="rv-card dist-card">
             <div class="rv-card-head">
-              <div>
+              <div v-if="showExit">
+                <span class="rv-card-title">出场结构</span>
+                <span class="rv-card-sub">{{ exitTotal }} 笔结算 · 按回放规则</span>
+              </div>
+              <div v-else>
                 <span class="rv-card-title">{{ usingGross ? '毛R分布' : '净R分布' }}</span>
                 <span class="rv-card-sub">{{ bandTotal }} 笔结算</span>
               </div>
             </div>
-            <div class="dist-body">
+            <div v-if="showExit" class="dist-body">
+              <div
+                v-for="row in exitRows"
+                :key="row.key"
+                class="dist-row"
+                :title="`${row.label} · ${row.count} 笔 · 占比 ${fmtPct(row.share, 0)}`"
+              >
+                <span class="dist-label">{{ row.label }}</span>
+                <div class="dist-track">
+                  <div
+                    class="dist-bar"
+                    :class="`dist-${row.tone}`"
+                    :style="{ width: `${row.count ? Math.max(2, (row.count / exitMax) * 100) : 0}%` }"
+                  />
+                </div>
+                <span class="dist-count rv-num">{{ row.count }}</span>
+                <span class="dist-share rv-num" :class="`rv-${row.rTone}`">{{ fmtR(row.avgR) }}</span>
+              </div>
+              <div v-if="capped" class="exit-note">
+                <span class="exit-note-tag">1R 上限</span>
+                回放固定 1R 止盈，净 R 上限低于 1R；1–2R / ≥2R 恒为 0，不是缺样本。
+              </div>
+            </div>
+            <div v-else class="dist-body">
               <div v-for="band in bands" :key="band.key" class="dist-row">
                 <span class="dist-label">{{ band.label }}</span>
                 <div class="dist-track">
@@ -224,7 +263,7 @@ function drill(group: ReviewGroup) {
 }
 .dist-row {
   display: grid;
-  grid-template-columns: 72px minmax(0, 1fr) 40px 42px;
+  grid-template-columns: 72px minmax(0, 1fr) 40px 48px;
   align-items: center;
   gap: 8px;
   font-size: 11px;
@@ -263,6 +302,23 @@ function drill(group: ReviewGroup) {
 .dist-share {
   text-align: right;
   color: var(--rv-text-3);
+}
+.exit-note {
+  margin-top: 2px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: var(--rv-warn-weak);
+  color: var(--rv-warn);
+  font-size: 10.5px;
+  line-height: 1.55;
+}
+.exit-note-tag {
+  display: inline-block;
+  margin-right: 4px;
+  padding: 0 4px;
+  border-radius: 3px;
+  background: rgba(217, 119, 6, 0.14);
+  font-weight: 600;
 }
 .groups-body {
   padding: 4px 8px 8px;

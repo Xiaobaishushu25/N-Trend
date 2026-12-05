@@ -33,7 +33,7 @@ function statistics() {
       avg_bars_held: { value: 4, n: 3 },
       avg_wait_bars: { value: 1, n: 3 },
     },
-    net_r_histogram: { '<-1': 0, '[-1, 0)': 1, '[0, 1)': 0, '[1, 2)': 2, '>=2': 0 },
+    net_r_histogram: { '<-1': 0, '[-1, 0)': 1, '[0, 1)': 2, '[1, 2)': 0, '>=2': 0 },
     gross_r_histogram: {},
     mfe_r_histogram: {},
     mae_r_histogram: {},
@@ -56,7 +56,10 @@ function result(overrides = {}) {
       score_band: [{ key: ['[60, 70)'], statistics: statistics() }],
       symbol: [{ key: ['RB0'], statistics: statistics() }],
       hour: [],
-      exit_reason: [],
+      exit_reason: [
+        { key: ['stop'], statistics: { ...statistics(), count: 2, metrics: { ...statistics().metrics, avg_net_r: { value: -1.22, n: 2 } } } },
+        { key: ['target_1r'], statistics: { ...statistics(), count: 1, metrics: { ...statistics().metrics, avg_net_r: { value: 0.88, n: 1 } } } },
+      ],
     },
     equity: [
       { event_id: 1, exit_ts: '2026-11-01 10:10:00', gross_amount: 100, net_amount: 90, gross_r: 1, net_r: 0.9 },
@@ -103,7 +106,9 @@ test('overview renders snapshot metadata, distribution and ordered groups', asyn
   assert.match(text, /快照 r7/)
   assert.match(text, /匹配 3 · 去重前 4/)
   assert.match(text, /已发布 3 \/ 源信号 5/)
-  assert.match(text, /净R分布/)
+  assert.match(text, /出场结构/)
+  assert.match(text, /1R 止盈/)
+  assert.match(text, /1R 上限/)
   assert.match(text, /分组统计/)
 })
 
@@ -117,4 +122,12 @@ test('overview renders empty state without a snapshot and keeps the error visibl
 test('overview shows rebuild progress from the latest job', async () => {
   const text = await render(store({ metadata: { coverage: {}, jobs: [{ status: 'running' }] } }))
   assert.match(text, /重建进行中/)
+})
+
+test('overview falls back to net R distribution when exit groups are missing', async () => {
+  const base = result()
+  base.groups = { ...base.groups, exit_reason: [] }
+  const text = await render(store({ result: base, groups: base.groups }))
+  assert.match(text, /净R分布/)
+  assert.doesNotMatch(text, /出场结构/)
 })

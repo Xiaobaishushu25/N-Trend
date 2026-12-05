@@ -159,7 +159,7 @@ function onShow(value: boolean) {
         <n-tabs v-model:value="tab" type="line" size="small" class="dd-tabs">
           <n-tab-pane name="lifecycle" tab="生命周期">
             <n-alert type="info" :show-icon="false" class="mode-alert">
-              复盘模拟口径：固定一手、5 分钟回放、含滑点与估算费用；与「实例表现」中的实盘/模拟实例实际成交分开统计。
+              复盘模拟口径：固定一手、固定 1R 止盈、5 分钟回放、含滑点与估算费用；与「实例表现」中的实盘/模拟实例实际成交分开统计。
             </n-alert>
 
             <div class="kpi-grid rv-num">

@@ -144,3 +144,60 @@ export function sortReviewGroups(groups: ReviewGroup[]): ReviewGroup[] {
     (a, b) => b.statistics.count - a.statistics.count || a.key.join('/').localeCompare(b.key.join('/')),
   )
 }
+
+export interface ExitReasonRow {
+  key: string
+  label: string
+  count: number
+  share: number
+  /** 该出场方式的平均净R；没有成交样本时为 null。 */
+  avgR: number | null
+  /** 柱子颜色：1R止盈用涨色，止损类用跌色，未知原因中性。 */
+  tone: 'up' | 'down' | 'flat'
+  /** 平均净R的文字颜色。 */
+  rTone: 'up' | 'down' | 'flat'
+}
+
+const EXIT_ORDER = ['stop', 'target_1r', 'no_follow', 'time_exit']
+const EXIT_LABELS: Record<string, string> = {
+  stop: '止损',
+  target_1r: '1R 止盈',
+  no_follow: '未跟随',
+  time_exit: '时间退出',
+}
+
+/**
+ * 出场原因分组 → 出场结构行。
+ * 回放是固定 1R 止盈，R 分布的上半段天然为空，直接展示出场方式比空桶更有解释力。
+ * `unsettled:*`（未结算）和 `none` 不属于已平仓出场，排除。
+ */
+export function exitReasonRows(
+  groups: ReviewGroup[] | undefined,
+  labels?: Record<string, string>,
+): ExitReasonRow[] {
+  const rows = (groups ?? []).filter((group) => {
+    const key = group.key[0] ?? ''
+    return !!key && key !== 'none' && !key.startsWith('unsettled:')
+  })
+  const total = rows.reduce((sum, group) => sum + group.statistics.count, 0)
+  return rows
+    .map((group) => {
+      const key = group.key[0] ?? ''
+      const avgR = group.statistics.metrics.avg_net_r?.value ?? null
+      return {
+        key,
+        label: labels?.[key] ?? EXIT_LABELS[key] ?? key,
+        count: group.statistics.count,
+        share: total ? group.statistics.count / total : 0,
+        avgR,
+        tone: key === 'target_1r' ? ('up' as const) : EXIT_ORDER.includes(key) ? ('down' as const) : ('flat' as const),
+        rTone: avgR == null || Math.abs(avgR) < 1e-9 ? ('flat' as const) : avgR > 0 ? ('up' as const) : ('down' as const),
+      }
+    })
+    .sort((a, b) => {
+      const ai = EXIT_ORDER.indexOf(a.key)
+      const bi = EXIT_ORDER.indexOf(b.key)
+      if (ai !== bi) return (ai < 0 ? 99 : ai) - (bi < 0 ? 99 : bi)
+      return b.count - a.count
+    })
+}

@@ -102,7 +102,7 @@ watch(() => route.query.tab, () => { tab.value = readTab() })
       <div class="review-title">
         <div class="review-eyebrow">REVIEW CENTER</div>
         <h1>复盘中心</h1>
-        <p>固定一手、5 分钟回放；总览、信号、票据与实例对照共用同一快照口径。</p>
+        <p>基准回放：固定一手、固定 1R 止盈、5 分钟；总览、信号、票据与实例对照共用同一快照口径。</p>
       </div>
       <div class="review-actions">
         <span class="rv-pill rv-num">
