@@ -13,8 +13,8 @@ import { AlertTriangle, ChartLine } from '@vicons/tabler'
 import { usePublishedReviewStore } from '../../stores/publishedReview'
 import { useReviewInstancesStore } from '../../stores/reviewInstances'
 import type { ReviewSummary } from '../../types/review'
-import PublishedReviewDetail from '../PublishedReviewDetail.vue'
 import ReviewInstanceBadge from './ReviewInstanceBadge.vue'
+import ReviewDetailDrawer from './ReviewDetailDrawer.vue'
 import { fmtAmount, fmtNumber, fmtR, fmtShortTime, pnlTone } from '../../utils/format'
 import { publishedScore, reviewState } from '../../utils/reviewPresentation'
 import { reviewScoreOptions } from '../../utils/reviewFilters'
@@ -23,7 +23,8 @@ import { notify } from '../../utils/notify'
 
 const published = usePublishedReviewStore()
 const instances = useReviewInstancesStore()
-const expanded = ref<number[]>([])
+const selected = ref<ReviewSummary | null>(null)
+const showDetail = ref(false)
 
 const metricLabel = computed(
   () => reviewScoreOptions.find((option) => option.value === published.browserFilters.qualityMetric)?.label || '评分',
@@ -43,7 +44,6 @@ const emptyMessage = computed(() => {
 })
 
 const columns = computed<DataTableColumns<ReviewSummary>>(() => [
-  { type: 'expand', width: 34, renderExpand: (row) => h(PublishedReviewDetail, { row }) },
   {
     title: '时间',
     key: 'warning_ts',
@@ -156,13 +156,18 @@ async function openChart(row: ReviewSummary) {
   }
 }
 
+function openDetail(row: ReviewSummary) {
+  selected.value = row
+  showDetail.value = true
+}
+
 function rowProps(row: ReviewSummary) {
   return {
     style: 'cursor: pointer',
     onClick: (event: MouseEvent) => {
       const target = event.target as HTMLElement | null
-      if (target?.closest('.n-data-table-expand-trigger, button, a, .n-button, .n-tag, .n-base-icon, .badges')) return
-      void openChart(row)
+      if (target?.closest('button, a, .n-button, .n-tag, .n-base-icon, .badges')) return
+      openDetail(row)
     },
   }
 }
@@ -200,7 +205,7 @@ watch(
         <span class="sub rv-num">{{ metricLabel }} · 已评分 {{ published.browserScored }} · 待评分 {{ published.browserUnscored }}</span>
       </div>
       <div class="head-right">
-        <span class="hint">展开看评分证据 · 点击行打开K线 · 实例徽标可悬停看原因</span>
+        <span class="hint">点击行看详情 · 图表按钮打开K线 · 实例徽标可悬停看原因</span>
         <n-button v-if="published.browserRows.length" size="tiny" secondary type="primary" @click="openChart(published.browserRows[0])">
           从本页第一条复盘 →
         </n-button>
@@ -212,7 +217,6 @@ watch(
         :columns="columns"
         :data="published.browserRows"
         :row-key="(row: ReviewSummary) => row.event_id"
-        :expanded-row-keys="expanded"
         :row-props="rowProps"
         :loading="published.browserLoading"
         :bordered="false"
@@ -221,7 +225,6 @@ watch(
         flex-height
         size="small"
         class="table"
-        @update:expanded-row-keys="(keys) => (expanded = keys as number[])"
       >
         <template #empty>
           <n-empty :description="published.browserLoading ? '正在读取复盘快照…' : emptyMessage">
