@@ -6,7 +6,7 @@ import type { ReviewResultDetail, ReviewSummary } from '../types/review'
 import { qualityText } from '../utils/signalQuality'
 import { reviewScoreStatus } from '../utils/reviewFilters'
 import { costExplanation, excursionText, publishedScore, reviewState, sameReview } from '../utils/reviewPresentation'
-import { fmtR } from '../stores/review'
+import { fmtR } from '../utils/format'
 
 const props = defineProps<{ detail?: ReviewResultDetail | null; summary?: ReviewSummary | null; loading?: boolean; error?: string }>()
 const emit = defineEmits<{ (e: 'close'): void; (e: 'retry'): void }>()

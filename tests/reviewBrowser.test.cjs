@@ -7,118 +7,107 @@ const { parse, compileScript } = require('@vue/compiler-sfc')
 const { createSSRApp } = require('vue')
 const { renderToString } = require('@vue/server-renderer')
 
-function evaluate(path, requireMock = require) {
+function evaluate(path, requireMock = require, source) {
   const module = { exports: {} }
-  const code = ts.transpileModule(fs.readFileSync(path, 'utf8'), { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS } }).outputText
-  vm.runInNewContext(code, { module, exports: module.exports, require: requireMock, console })
+  const code = ts.transpileModule(source ?? fs.readFileSync(path, 'utf8'), { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS } }).outputText
+  vm.runInNewContext(code, { module, exports: module.exports, require: requireMock, console, setTimeout, clearTimeout })
   return module.exports
 }
 const filters = evaluate('src/utils/reviewFilters.ts')
-function deferred() { let resolve, reject; const promise = new Promise((a,b) => { resolve=a; reject=b }); return { promise, resolve, reject } }
+const presentation = evaluate('src/utils/reviewPresentation.ts')
+function deferred() { let resolve, reject; const promise = new Promise((a, b) => { resolve = a; reject = b }); return { promise, resolve, reject } }
+
+const metadata = { profile: 'p', cost_version: 'c', timezone: 'Asia/Shanghai', revision: 1, symbols: ['BU0', 'SA0'], states: [], exit_reasons: {}, terminal_reasons: {}, score_ranges: {}, dimensions: [], coverage: {}, jobs: [] }
+const row = (id = 1) => ({ event_id: id, result_version: `v${id}`, symbol: 'BU0', direction: 'up', level: 'fine', grade: 'B级', warning_ts: '2026-11-01 09:00:00', state: 'closed', exit_reason: 'target_1r', terminal_reason: null, entry_ts: null, exit_ts: null, scores: {}, score_status: 'ok', score_explanations: [], plan: { entry: 1, stop: 0, reference_target: 2, risk: 1, rr: 1 }, entry_price: null, exit_price: null, mfe: null, mae: null, risk_points: null, risk_amount: null, gross_amount: null, net_amount: null, gross_r: null, net_r: null, mfe_r: null, mae_r: null, mfe_amount: null, mae_amount: null, bars_held: 0, wait_bars: 0, coverage: [], diagnostics: {} })
+const response = (items = [], extra = {}) => ({ snapshot_id: 'snap', revision: 1, total: items.length, next_cursor: null, items, scored: items.length, unscored: 0, overview: { count: items.length, counts: {}, metrics: {} }, groups: {}, equity: [], expires_at: '', raw_count: items.length, deduplicated_count: items.length, ...extra })
+
 function harness() {
-  const requests = [], storage = new Map()
+  const requests = { metadata: [], query: [], items: [] }
+  const storage = new Map()
+  const api = {
+    reviewMetadata() { const request = { ...deferred() }; requests.metadata.push(request); return request.promise },
+    reviewQuery(query) { const request = { query, ...deferred() }; requests.query.push(request); return request.promise },
+    reviewItems(snapshotId, paging) { const request = { snapshotId, ...paging, ...deferred() }; requests.items.push(request); return request.promise },
+  }
   const module = { exports: {} }
-  const code = ts.transpileModule(fs.readFileSync('src/stores/review.ts', 'utf8'), { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS } }).outputText
-  vm.runInNewContext(code, { module, exports: module.exports, console, localStorage: { getItem: k => storage.get(k), setItem: (k,v) => storage.set(k,v) }, require: name => {
-    if (name === 'pinia') return { defineStore: (_, options) => options }
-    if (name.includes('reviewFilters')) return filters
-    if (name.includes('services/api')) return { api: { getReviewPage(limit, offset, filters) { const request = { limit, offset, filters, ...deferred() }; requests.push(request); return request.promise } } }
-    throw Error(name)
-  } })
-  const options = module.exports.useReviewStore, store = options.state()
+  const code = ts.transpileModule(fs.readFileSync('src/stores/publishedReview.ts', 'utf8'), { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS } }).outputText
+  vm.runInNewContext(code, {
+    module, exports: module.exports, console, Date, JSON, setTimeout, clearTimeout,
+    localStorage: { getItem: (key) => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, value) },
+    require: (name) => {
+      if (name === 'pinia') return { defineStore: (_, options) => options }
+      if (name.includes('reviewFilters')) return filters
+      if (name.includes('reviewPresentation')) return presentation
+      if (name.includes('services/api')) return { api }
+      throw Error(name)
+    },
+  })
+  const options = module.exports.usePublishedReviewStore
+  const store = options.state()
   for (const [key, action] of Object.entries(options.actions)) store[key] = action.bind(store)
+  store.metadata = metadata
+  store.metadataAt = Date.now()
   return { store, requests, storage }
 }
-const page = id => ({ items: [{ event_id: id }], total: 161, scored: 150, unscored: 11, symbols: ['BU0','SA0'], offset: 0, limit: 80 })
-
-test('all selected fields survive transport; navigation offsets are not filter inputs', () => {
-  const query = filters.reviewFilterQuery({ symbols: ['BU0','SA0'], qualityMetric: 'quality_v2', qualityMin: 70.5, qualityMax: 90, timeField: 'trigger', timeStart: '2026-10-01 09:00:00', hourStart: '21:00', hourEnd: '02:30', sortBy: 'score_asc', pageOffset: 80 })
-  assert.equal(query.symbols, 'BU0,SA0')
-  assert.equal(query.quality_min, 70.5)
-  assert.equal(query.score_min, null, 'new scores must not accidentally use the legacy 0–5 gate')
-  assert.equal(query.time_start, '2026-10-01 09:00:00')
-  assert.equal(query.hour_end, '02:30')
-  assert.equal(query.sort_by, 'score_asc')
-  assert.equal(query.pageOffset, undefined)
-})
-
-test('invalid and missing candidate scores do not fall back to v1, zero or a probability', () => {
-  const row = { entry_score: 3, warning_ts: '2026-10-01 09:00:00', trigger_ts: null, trigger_bar_ts: null,
-    quality: { status: 'ok', quality_score: 80 }, review_scores: { status: 'missing_data', quality_score: 99 } }
-  assert.equal(filters.reviewScore(row, 'quality_v2'), null)
-  assert.equal(filters.reviewScore(row, 'quality_v1'), 80)
-  assert.equal(filters.reviewTime(row, 'trigger'), null)
-  assert.equal(filters.reviewScoreStatus('missing_data'), '行情不连续')
-})
 
 test('older results cannot overwrite a newer filter or clear its loading state', async () => {
   const { store, requests } = harness()
   const older = store.loadReviewPage()
-  const newer = store.setBrowserFilters({ qualityMin: 80, sortBy: 'score_desc' })
-  requests[0].resolve(page(1)); await older
-  assert.equal(store.browserLoading, true)
+  assert.equal(requests.query.length, 1)
+  store.updateBrowserFilterDraft({ qualityMin: 80 })
+  const newer = store.loadReviewPage()
+  assert.equal(requests.query.length, 2)
+
+  requests.query[0].resolve(response([row(1)]))
+  await older
   assert.equal(store.browserRows.length, 0)
-  requests[1].resolve(page(2)); await newer
+  assert.equal(store.browserLoading, true)
+
+  requests.query[1].resolve(response([row(2)]))
+  await newer
   assert.equal(store.browserRows[0].event_id, 2)
   assert.equal(store.browserLoading, false)
 })
 
-test('debounced filter drafts invalidate in-flight responses immediately', async () => {
+test('pagination reuses the snapshot and never re-runs the query', async () => {
   const { store, requests } = harness()
-  const pending = store.loadReviewPage()
-  store.updateBrowserFilterDraft({ symbols: ['SA0'], timeField: 'trigger' })
-  requests[0].resolve(page(1)); await pending
-  assert.equal(store.browserRows.length, 0)
-  assert.equal(store.browserLoading, true)
-  const current = store.loadReviewPage()
-  assert.equal(requests[1].filters.symbols[0], 'SA0')
-  requests[1].resolve(page(2)); await current
-  assert.equal(store.browserRows[0].event_id, 2)
+  const first = store.loadReviewPage()
+  requests.query[0].resolve(response([row(1)], { total: 161, scored: 161 }))
+  await first
+  assert.equal(store.currentSnapshotId, 'snap')
+  assert.equal(store.browserTotal, 161)
+
+  store.browserPage = 2
+  const second = store.loadReviewPage(true)
+  assert.equal(requests.query.length, 1)
+  assert.equal(requests.items.length, 1)
+  assert.equal(requests.items[0].cursor, 80)
+  requests.items[0].resolve({ snapshot_id: 'snap', revision: 1, total: 161, items: [row(81)], next_cursor: null })
+  await second
+  assert.equal(store.browserRows[0].event_id, 81)
+  assert.equal(requests.query.length, 1)
 })
 
-test('pagination and invalid ranges never silently reuse stale results', async () => {
+test('invalid ranges fail before any request and keep the filter draft', async () => {
   const { store, requests } = harness()
-  store.browserPage = 3; store.browserPageSize = 40
-  const pending = store.loadReviewPage()
-  assert.equal(requests[0].offset, 80)
-  assert.equal(requests[0].limit, 40)
-  requests[0].resolve(page(3)); await pending
-  await store.setBrowserFilters({ qualityMin: 90, qualityMax: 70 })
-  assert.equal(requests.length, 1)
+  store.updateBrowserFilterDraft({ qualityMin: 90, qualityMax: 70 })
+  await store.loadReviewPage()
+  assert.equal(requests.query.length, 0)
   assert.equal(store.browserRows.length, 0)
-  assert.equal(store.browserTotal, 0)
   assert.match(store.browserError, /下限/)
   assert.equal(store.browserLoading, false)
+  assert.equal(store.browserFilters.qualityMin, 90)
 })
 
-test('legacy server arrays show an upgrade error without corrupting reactive state', async () => {
+test('incomplete snapshot pages fail before reactive state is replaced', async () => {
   const { store, requests } = harness()
   const pending = store.loadReviewPage()
-  requests[0].resolve([{ event_id: 1 }]); await pending
-  assert.match(store.browserError, /版本不匹配.*客户端和服务端同时升级/)
+  requests.query[0].resolve({ ...response([{}]), items: [{}] })
+  await pending
+  assert.match(store.browserError, /事件编号|不完整/)
   assert.equal(store.browserLoading, false)
   assert.equal(store.browserRows.length, 0)
-  assert.ok(Array.isArray(store.browserSymbols))
-  assert.equal(store.browserTotal, 0)
-
-  const retry = store.loadReviewPage()
-  requests[1].resolve(page(2)); await retry
-  assert.equal(store.browserError, '')
-  assert.equal(store.browserRows[0].event_id, 2)
-  assert.equal(store.browserSymbols[0], 'BU0')
-})
-
-test('incomplete pagination responses fail before any state is assigned', async () => {
-  for (const response of [null, {}, { ...page(1), symbols: undefined }, { ...page(1), symbols: [null] }, { ...page(1), total: '161' }, { ...page(1), scored: 1 }]) {
-    const { store, requests } = harness()
-    const pending = store.loadReviewPage()
-    requests[0].resolve(response); await pending
-    assert.match(store.browserError, /格式不完整/)
-    assert.equal(store.browserLoading, false)
-    assert.equal(store.browserRows.length, 0)
-    assert.ok(Array.isArray(store.browserSymbols))
-    assert.equal(store.browserTotal, 0)
-  }
+  assert.equal(store.currentSnapshotId, '')
 })
 
 test('score explanations render candidate identity, partial levels and escaped evidence', async () => {

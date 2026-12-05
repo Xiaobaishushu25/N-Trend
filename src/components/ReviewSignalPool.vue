@@ -30,7 +30,7 @@ import { publishedScore, reviewState, sameReview, excursionText } from '../utils
 import { reviewScoreStatus } from '../utils/reviewFilters'
 import { reviewScoreOptions } from '../utils/reviewFilters'
 import { qualityText } from '../utils/signalQuality'
-import { fmtR } from '../stores/review'
+import { fmtR } from '../utils/format'
 import { useSymbolsStore } from '../stores/symbols'
 import ReviewSignalDetailDrawer from './ReviewSignalDetailDrawer.vue'
 

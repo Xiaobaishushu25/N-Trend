@@ -32,11 +32,11 @@ import { useSymbolsStore } from '../stores/symbols'
 import { useKlinesStore } from '../stores/klines'
 import { useScansStore } from '../stores/scans'
 import { singleBarBadgeStyle, singleBarTitle } from '../utils/singleBar'
-import { useReviewStore } from "../stores/review"
+import { useReviewModelsStore } from '../stores/reviewModels'
 import { useSettingsStore } from '../stores/settings'
 import { useManualLevelsStore } from '../stores/manualLevels'
 import { useAppStore } from '../stores/app'
-import { fmtR } from '../stores/review'
+import { fmtR } from '../utils/format'
 import { confirmAction } from '../utils/confirm'
 import { notify } from '../utils/notify'
 import { manualLevelEventLabel, manualLevelPhaseLabel, manualLevelRoleLabel } from '../utils/manualLevel'
@@ -140,10 +140,10 @@ const integrityChecking = ref(false)
 const integrityRepairing = ref(false)
 const integrityReport = ref<any>(null)
 const lastRepairResult = ref<any>(null)
-const reviewStore = useReviewStore()
+const reviewModels = useReviewModelsStore()
 const v2PwinByEvent = computed(() => {
   const result = new Map<number, number>()
-  const rows = [...reviewStore.v2Predictions].sort((a, b) => {
+  const rows = [...reviewModels.marketPredictions].sort((a, b) => {
     const aLogistic = a.model_id.startsWith('logistic-') ? 0 : 1
     const bLogistic = b.model_id.startsWith('logistic-') ? 0 : 1
     return aLogistic - bLogistic
@@ -158,9 +158,9 @@ function pwinFor(eventId: number) {
 }
 async function refreshV2Predictions() {
   try {
-    await reviewStore.loadV2Predictions()
+    await reviewModels.loadMarketPredictions()
   } catch {
-    reviewStore.v2Predictions = []
+    reviewModels.marketPredictions = []
   }
 }
 function integrityGapsOf(report: any): any[] {

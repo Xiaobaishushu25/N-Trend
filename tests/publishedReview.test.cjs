@@ -47,7 +47,7 @@ async function renderDrawer(props) {
   const Pass = vue.defineComponent({ inheritAttrs: false, setup: (_, { slots }) => () => vue.h('div', slots.default?.()) })
   const source = compileScript(descriptor, { id: 'published-review', inlineTemplate: true }).content
   const component = evaluate('', { vue, 'naive-ui': new Proxy({}, { get: () => Pass }), '@vicons/tabler': {}, '../utils/reviewPresentation': presentation, '../utils/reviewFilters': filters,
-    '../utils/signalQuality': quality, '../stores/review': { fmtR: v => v == null ? '—' : `${v >= 0 ? '+' : ''}${v.toFixed(2)}R` } }, source).default
+    '../utils/signalQuality': quality, '../utils/format': evaluate('src/utils/format.ts') }, source).default
   const app = vue.createSSRApp(component, props)
   app.config.warnHandler = () => {}
   return (await renderToString(app)).replace(/<[^>]*>/g, '').replace(/\s+/g, ' ')
