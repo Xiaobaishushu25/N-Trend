@@ -129,7 +129,11 @@ export function publishedQuery(f: RecentOutcomeFilters, size: number): ReviewQue
       symbols: f.symbols?.length ? f.symbols : f.symbol ? [f.symbol] : [],
       directions: f.direction ? [f.direction as 'up' | 'down'] : [], levels: f.level ? [f.level] : [], grades: f.grade ? [f.grade] : [],
       outcomes, states, exit_reasons: f.exitReasons ?? [],
-      terminal_reasons: outcome === 'no_trigger' && !f.states?.length && !f.outcomes?.length ? ['untriggered'] : [],
+      terminal_reasons: f.terminalReasons?.length
+        ? f.terminalReasons
+        : outcome === 'no_trigger' && !f.states?.length && !f.outcomes?.length
+          ? ['untriggered']
+          : [],
       score_metric: f.qualityMetric || 'quality_v2', score_min: f.qualityMin ?? null, score_max: f.qualityMax ?? null, score_status: f.qualityStatus || 'all',
       time_field: f.timeField === 'trigger' ? 'entry' : 'warning', time_start: f.timeStart || null, time_end: f.timeEnd || null,
       sessions: f.hourStart || f.hourEnd ? [{ start: f.hourStart || '00:00', end: f.hourEnd || '23:59' }] : [], sample_scope: 'deduplicated',

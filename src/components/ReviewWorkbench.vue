@@ -451,7 +451,8 @@ function rowProps(row: ReviewSummary) {
 }
 
 onMounted(() => {
-  void review.loadReviewPage()
+  // 复盘中心的总览已建立快照时直接复用，避免切页签重复查询整表。
+  void review.loadReviewPage(!!review.currentSnapshotId)
   void api
     .getSymbols()
     .then((value) => {

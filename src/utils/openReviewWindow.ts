@@ -26,7 +26,7 @@ export async function openReviewWindow() {
     if (await showAndFocusWindow("review")) return
     const webview = new WebviewWindow("review", {
       url: "/#/review",
-      title: "形态与评分复盘",
+      title: "复盘中心",
       width: 1280,
       height: 820,
       minWidth: 960,

@@ -705,6 +705,7 @@ export interface RecentOutcomeFilters {
   states?: string[]
   outcomes?: ('win' | 'loss' | 'flat')[]
   exitReasons?: string[]
+  terminalReasons?: string[]
   scoreMin?: number | null
   scoreMax?: number | null
   symbols?: string[]

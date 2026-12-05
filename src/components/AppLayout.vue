@@ -99,7 +99,7 @@ const windowTitle = computed(() => {
   return route.name === 'settings'
     ? '系统设置'
     : route.name === 'review'
-      ? '复盘统计'
+      ? '复盘中心'
       : route.name === 'trade-review'
         ? '量化复盘工作台'
         : route.name === 'live-trader'
@@ -285,7 +285,7 @@ const mobileActionOptions = computed<DropdownOption[]>(() => [
     icon: () => h(NIcon, { component: ReportAnalytics, size: 16 }),
   },
   {
-    label: '复盘统计',
+    label: '复盘中心',
     key: 'review',
     icon: () => h(NIcon, { component: History, size: 16 }),
   },
@@ -749,7 +749,7 @@ onBeforeUnmount(() => {
             quaternary
             circle
             size="small"
-            title="复盘统计"
+            title="复盘中心"
             class="review-button"
             @click="openReviewWindow"
           >

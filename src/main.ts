@@ -4,6 +4,7 @@ import { invoke, isTauri } from '@tauri-apps/api/core'
 import App from './App.vue'
 import router from './router'
 import './styles.css'
+import './styles/review.css'
 import { reportPerformance } from './utils/performanceLog'
 
 function reportStartup(stage: string, elapsedMs = performance.now()) {
