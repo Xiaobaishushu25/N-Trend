@@ -234,6 +234,8 @@ pub struct ReviewHoldingPoint {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReviewResultDetail {
+    /// 存储时被剥离（与 summary_json 重复），读取时从 review_results.summary_json 回填。
+    #[serde(default)]
     pub summary: ReviewSummary,
     pub profile: String,
     pub cost_version: String,
@@ -249,8 +251,12 @@ pub struct ReviewResultDetail {
     pub exit_price: Option<f64>,
     pub cost: serde_json::Value,
     pub original_event: serde_json::Value,
+    /// 不再随 detail_json 落库，读取时按 event_id 从 signal_quality_evaluations 取回。
+    #[serde(default)]
     pub quality: Option<crate::quality::SignalQualityDto>,
     pub review_scores: Option<crate::quality::ReviewScoreDto>,
+    /// 生命周期节点单独存 review_nodes，detail_json 中恒为空。
+    #[serde(default)]
     pub lifecycle: Vec<ReviewLifecycleNode>,
     pub mfe: ReviewExcursion,
     pub mae: ReviewExcursion,

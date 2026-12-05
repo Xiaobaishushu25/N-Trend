@@ -407,12 +407,20 @@ async fn seed(db: &sea_orm::DatabaseConnection, symbol: &str, id: i64) {
 
 async fn install_job_calendar(db: &sea_orm::DatabaseConnection, id: &str) {
     use sea_orm::ConnectionTrait;
+    let calendar = calendar();
+    let version = calendar.version();
     db.execute(store::sql(
-        "UPDATE review_jobs SET calendar_json=? WHERE id=?",
+        "INSERT INTO review_calendars(version,json) VALUES (?,?) ON CONFLICT(version) DO UPDATE SET json=excluded.json",
         vec![
-            serde_json::to_string(&calendar()).unwrap().into(),
-            id.into(),
+            version.clone().into(),
+            serde_json::to_string(&calendar).unwrap().into(),
         ],
+    ))
+    .await
+    .unwrap();
+    db.execute(store::sql(
+        "UPDATE review_jobs SET calendar_version=? WHERE id=?",
+        vec![version.into(), id.into()],
     ))
     .await
     .unwrap();
@@ -540,15 +548,10 @@ async fn transactional_outbox_atomic_publication_resume_and_immutable_details() 
             .state,
         "closed"
     );
-    assert_eq!(
-        resumed
-            .detail(1, &old.result_version)
-            .await
-            .unwrap()
-            .summary
-            .net_amount,
-        Some(95.)
-    );
+    // 只保留已发布的最新版本：第一轮快照的 result_version 已随重建回收，
+    // 旧页面需要重新拉列表；当前 head 仍然可读。
+    assert!(resumed.detail(1, &old.result_version).await.is_err());
+    assert!(resumed.holding(1, &old.result_version, 0, 1).await.is_err());
     assert!(engine
         .items(
             "another_device",
@@ -652,11 +655,11 @@ async fn orphan_review_artifacts_are_pruned_on_new_versions() {
         .try_get::<i64>("", "n")
         .unwrap();
     assert_eq!(
-        count2, 2,
-        "1 current + 1 historical fallback version retained"
+        count2, 1,
+        "only the published head is retained; previous versions are pruned"
     );
 
-    // 3rd run with further modified data -> version 1 should be pruned, retaining max 2 versions
+    // 3rd run with further modified data -> still exactly one version per event
     db.execute(store::sql(
         "UPDATE klines SET high=108,close=107 WHERE symbol='RB0' AND ts='2026-01-05 09:55:00'",
         vec![],
@@ -680,9 +683,107 @@ async fn orphan_review_artifacts_are_pruned_on_new_versions() {
         .try_get::<i64>("", "n")
         .unwrap();
     assert_eq!(
-        count3, 2,
-        "excess orphan versions are automatically pruned, capped at 2 versions per event"
+        count3, 1,
+        "excess orphan versions are automatically pruned; only the published head remains"
     );
+}
+
+#[test]
+fn node_evidence_is_stripped_only_when_module_evidence_exists() {
+    use n_protocol::quality::ReviewScoreDto;
+    let module = serde_json::json!({
+        "facts":["事实"],"limitations":"限制","reading":"读法","metrics":{"a":1.0}
+    });
+    let scores: ReviewScoreDto = serde_json::from_value(serde_json::json!({
+        "candidate_version":"quality-rules-v2-candidate-01",
+        "status":"ok",
+        "morphology_score":1.0,"quality_score":2.0,"a_score":3.0,"b_score":4.0,
+        "levels_score":null,"levels_partial":true,
+        "explanations":["理由一"],
+        "evidence":{"modules":{"a_process":module.clone(),"b_process":module}}
+    }))
+    .unwrap();
+    let node: ReviewLifecycleNode = serde_json::from_value(serde_json::json!({
+        "sequence":1,"stage":"a_segment",
+        "occurred_at":"2026-01-05 09:45:00","known_at":"2026-01-05 09:45:00",
+        "recorded_at":"2026-01-05 09:45:00","origin":"historical_rebuild","comment":"",
+        "evidence":{
+            "process":{"facts":["事实"],"limitations":"限制","reading":"读法","metrics":{"a":1.0}},
+            "score_explanations":["理由一"],
+            "bars":3
+        }
+    }))
+    .unwrap();
+    let modules = scores.evidence.as_ref().and_then(|e| e.get("modules"));
+    let stripped = store::strip_node_for_test(&node, modules);
+    assert!(stripped["evidence"].get("process").is_none());
+    assert!(stripped["evidence"].get("score_explanations").is_none());
+    let mut nodes: Vec<ReviewLifecycleNode> = vec![serde_json::from_value(stripped).unwrap()];
+    store::rehydrate_nodes_for_test(&mut nodes, Some(&scores));
+    assert_eq!(nodes[0].evidence["process"]["metrics"]["a"], 1.0);
+    assert_eq!(nodes[0].evidence["score_explanations"][0], "理由一");
+    // 没有模块证据时不得剥离，否则数据不可恢复。
+    let kept = store::strip_node_for_test(&node, None);
+    assert!(kept["evidence"].get("process").is_some());
+}
+
+#[tokio::test]
+async fn legacy_jobs_calendar_is_split_into_a_versioned_table() {
+    use sea_orm::ConnectionTrait;
+    let dir = std::env::temp_dir().join(format!("ntrend-legacy-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("legacy.db");
+    {
+        let con = rusqlite::Connection::open(&path).unwrap();
+        con.execute_batch(
+            "CREATE TABLE review_jobs(id TEXT PRIMARY KEY,status TEXT NOT NULL,data TEXT NOT NULL,calendar_json TEXT NOT NULL,implementation_version TEXT NOT NULL)",
+        )
+        .unwrap();
+        con.execute(
+            "INSERT INTO review_jobs(id,status,data,calendar_json,implementation_version) VALUES ('j','completed','{}',?1,'v')",
+            [serde_json::to_string(&calendar()).unwrap()],
+        )
+        .unwrap();
+    }
+    let db = crate::storage::connect(&path).await.unwrap();
+    let version: String = db
+        .query_one(store::sql(
+            "SELECT calendar_version FROM review_jobs WHERE id='j'",
+            vec![],
+        ))
+        .await
+        .unwrap()
+        .unwrap()
+        .try_get("", "calendar_version")
+        .unwrap();
+    assert_eq!(version, calendar().version());
+    let stored: String = db
+        .query_one(store::sql(
+            "SELECT json FROM review_calendars WHERE version=?",
+            vec![version.into()],
+        ))
+        .await
+        .unwrap()
+        .unwrap()
+        .try_get("", "json")
+        .unwrap();
+    assert_eq!(stored, serde_json::to_string(&calendar()).unwrap());
+    let legacy: String = db
+        .query_one(store::sql(
+            "SELECT calendar_json FROM review_jobs WHERE id='j'",
+            vec![],
+        ))
+        .await
+        .unwrap()
+        .unwrap()
+        .try_get("", "calendar_json")
+        .unwrap();
+    assert!(
+        legacy.is_empty(),
+        "duplicate calendar payload should be cleared"
+    );
+    store::ensure(&db).await.unwrap(); // 幂等
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]

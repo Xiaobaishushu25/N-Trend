@@ -9,12 +9,13 @@ use crate::{
 };
 use anyhow::Result;
 use chrono::{Duration, Utc};
+use n_protocol::quality::{ReviewScoreDto, SignalQualityDto};
 use n_protocol::review::*;
 use sea_orm::{
     ColumnTrait, ConnectionTrait, DatabaseConnection, DbBackend, EntityTrait, QueryFilter,
     QueryOrder, Statement, TransactionTrait,
 };
-use serde_json::json;
+use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 pub(crate) fn sql(text: &str, values: Vec<sea_orm::Value>) -> Statement {
@@ -48,7 +49,170 @@ fn implementation_version() -> String {
 
 pub async fn ensure(db: &DatabaseConnection) -> Result<()> {
     db.execute_unprepared(include_str!("schema.sql")).await?;
+    migrate_calendar(db).await?;
     Ok(())
+}
+
+/// 旧库升级：日历从 review_jobs 拆到 review_calendars，按版本只存一份。
+///
+/// 同一份交易日历曾被每个任务各存一份（实测 4367 份只有 2 种取值），
+/// 拆表后 `review_jobs.calendar_json` 恒为空串，只保留 `calendar_version` 引用。
+async fn migrate_calendar(db: &DatabaseConnection) -> Result<()> {
+    let cols = db
+        .query_all(sql("PRAGMA table_info(review_jobs)", vec![]))
+        .await?;
+    let has_column = cols.iter().any(|row| {
+        row.try_get::<String>("", "name")
+            .map(|name| name == "calendar_version")
+            .unwrap_or(false)
+    });
+    if !has_column {
+        db.execute_unprepared("ALTER TABLE review_jobs ADD COLUMN calendar_version TEXT NOT NULL DEFAULT ''")
+            .await?;
+    }
+    let pending = db
+        .query_all(sql(
+            "SELECT DISTINCT calendar_json FROM review_jobs WHERE calendar_json<>''",
+            vec![],
+        ))
+        .await?;
+    if pending.is_empty() {
+        return Ok(());
+    }
+    let tx = db.begin().await?;
+    for row in pending {
+        let raw: String = row.try_get("", "calendar_json")?;
+        let parsed: CalendarInput = serde_json::from_str(&raw)?;
+        let version = parsed.version();
+        tx.execute(
+            sql(
+                "INSERT INTO review_calendars(version,json) VALUES (?,?) ON CONFLICT(version) DO NOTHING",
+                vec![version.clone().into(), raw.clone().into()],
+            ),
+        )
+        .await?;
+        tx.execute(
+            sql(
+                "UPDATE review_jobs SET calendar_version=? WHERE calendar_json=?",
+                vec![version.into(), raw.into()],
+            ),
+        )
+        .await?;
+    }
+    tx.execute_unprepared("UPDATE review_jobs SET calendar_json='' WHERE calendar_json<>''")
+        .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// 节点与持仓打点是纯展示数据、只在本模块读取，落库前 zlib 压缩（实测约 40~57%）。
+/// 保留 TEXT 兼容：历史未压缩行按 typeof 判定后直接当字符串用。
+fn pack_json(raw: &str) -> Vec<u8> {
+    use flate2::{write::ZlibEncoder, Compression};
+    use std::io::Write;
+    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::fast());
+    match encoder.write_all(raw.as_bytes()) {
+        Ok(()) => encoder.finish().unwrap_or_else(|_| raw.as_bytes().to_vec()),
+        Err(_) => raw.as_bytes().to_vec(),
+    }
+}
+
+fn unpack_json(row: &sea_orm::QueryResult, column: &str, kind: &str) -> Result<String> {
+    if kind == "blob" {
+        use flate2::read::ZlibDecoder;
+        use std::io::Read;
+        let bytes: Vec<u8> = row.try_get("", column)?;
+        let mut out = Vec::new();
+        ZlibDecoder::new(&bytes[..]).read_to_end(&mut out)?;
+        Ok(String::from_utf8(out)?)
+    } else {
+        Ok(row.try_get("", column)?)
+    }
+}
+
+/// `detail_json` 只保留不可从其它表推导的字段。
+///
+/// - `summary` 与 `review_results.summary_json` 逐字节相同；
+/// - `quality` 在 `signal_quality_evaluations` 有权威副本；
+/// - `lifecycle` 单独存 `review_nodes`。
+fn strip_detail(detail: &ReviewResultDetail) -> Result<String> {
+    let mut value = serde_json::to_value(detail)?;
+    if let Some(obj) = value.as_object_mut() {
+        obj.remove("summary");
+        obj.remove("quality");
+        obj.remove("lifecycle");
+    }
+    Ok(serde_json::to_string(&value)?)
+}
+
+/// `a_segment` / `b_segment` 节点的 `process` 与 `review_scores.evidence.modules.{a,b}_process`
+/// 逐字段相同，`score_explanations` 也与 `review_scores.explanations` 相同，落库时去掉、读取时回填，
+/// 避免同一份证据在一条结果里存两遍。
+fn strip_node(node: &ReviewLifecycleNode, modules: Option<&Value>) -> Value {
+    let mut value = serde_json::to_value(node).unwrap_or(Value::Null);
+    let key = match node.stage.as_str() {
+        "a_segment" => "a_process",
+        "b_segment" => "b_process",
+        _ => return value,
+    };
+    // 只有 review_scores 里确实存着对应模块证据时才去掉，否则会丢数据。
+    if modules.and_then(|modules| modules.get(key)).is_none() {
+        return value;
+    }
+    if let Some(evidence) = value.get_mut("evidence").and_then(Value::as_object_mut) {
+        evidence.remove("process");
+        evidence.remove("score_explanations");
+    }
+    value
+}
+
+fn rehydrate_nodes(nodes: &mut [ReviewLifecycleNode], scores: Option<&ReviewScoreDto>) {
+    let modules = scores
+        .and_then(|scores| scores.evidence.as_ref())
+        .and_then(|evidence| evidence.get("modules"));
+    let explanations = scores
+        .map(|scores| scores.explanations.clone())
+        .unwrap_or_default();
+    for node in nodes.iter_mut() {
+        let key = match node.stage.as_str() {
+            "a_segment" => "a_process",
+            "b_segment" => "b_process",
+            _ => continue,
+        };
+        let Some(module) = modules.and_then(|modules| modules.get(key)) else {
+            continue;
+        };
+        let Some(evidence) = node.evidence.as_object_mut() else {
+            continue;
+        };
+        if !evidence.contains_key("process") {
+            evidence.insert(
+                "process".into(),
+                json!({
+                    "facts": module.get("facts").cloned().unwrap_or_else(|| json!([])),
+                    "limitations": module.get("limitations").cloned().unwrap_or_else(|| json!("")),
+                    "metrics": module.get("metrics").cloned().unwrap_or_else(|| json!({})),
+                    "reading": module.get("reading").cloned().unwrap_or_else(|| json!("")),
+                }),
+            );
+        }
+        if !evidence.contains_key("score_explanations") {
+            evidence.insert("score_explanations".into(), json!(explanations));
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn strip_node_for_test(node: &ReviewLifecycleNode, modules: Option<&Value>) -> Value {
+    strip_node(node, modules)
+}
+
+#[cfg(test)]
+pub(crate) fn rehydrate_nodes_for_test(
+    nodes: &mut [ReviewLifecycleNode],
+    scores: Option<&ReviewScoreDto>,
+) {
+    rehydrate_nodes(nodes, scores)
 }
 
 pub(crate) async fn revision(db: &DatabaseConnection) -> Result<i64> {
@@ -150,6 +314,8 @@ impl ReviewEngine {
             revision: None,
         };
         let tx = self.db.begin().await?;
+        let calendar = CalendarInput::current();
+        let calendar_version = calendar.version();
         let waiting = tx
             .query_one(sql(
                 "SELECT count(*) AS n FROM review_jobs WHERE status IN ('queued','running')",
@@ -162,12 +328,20 @@ impl ReviewEngine {
             return Err(super::error("QUEUE_FULL", "review queue full"));
         }
         tx.execute(sql(
-            "INSERT INTO review_jobs(id,status,data,calendar_json,implementation_version) VALUES (?,'queued',?,?,?)",
+            "INSERT INTO review_calendars(version,json) VALUES (?,?) ON CONFLICT(version) DO UPDATE SET json=excluded.json",
+            vec![
+                calendar_version.clone().into(),
+                serde_json::to_string(&calendar)?.into(),
+            ],
+        ))
+        .await?;
+        tx.execute(sql(
+            "INSERT INTO review_jobs(id,status,data,calendar_json,implementation_version,calendar_version) VALUES (?,'queued',?,'',?,?)",
             vec![
                 job.id.clone().into(),
                 serde_json::to_string(&job)?.into(),
-                serde_json::to_string(&CalendarInput::current())?.into(),
                 implementation_version().into(),
+                calendar_version.into(),
             ],
         ))
         .await?;
@@ -211,12 +385,12 @@ impl ReviewEngine {
             let calendar: String = self
                 .db
                 .query_one(sql(
-                    "SELECT calendar_json FROM review_jobs WHERE id=?",
+                    "SELECT c.json AS json FROM review_jobs j JOIN review_calendars c ON c.version=j.calendar_version WHERE j.id=?",
                     vec![job.id.clone().into()],
                 ))
                 .await?
-                .unwrap()
-                .try_get("", "calendar_json")?;
+                .ok_or_else(|| super::error("NOT_FOUND", "review job calendar missing"))?
+                .try_get("", "json")?;
             let mut build_res = None;
             for attempt in 0..4 {
                 match self
@@ -582,16 +756,24 @@ impl ReviewEngine {
         }
         let mut head = detail.clone();
         head.lifecycle.clear();
+        // summary 与 summary_json 列逐字节相同；quality 在 signal_quality_evaluations 有权威副本。
+        // 两者都不再随 detail_json 落库，读取时回填（见 detail()）。
+        let detail_json = strip_detail(&head)?;
+        let modules = detail
+            .review_scores
+            .as_ref()
+            .and_then(|scores| scores.evidence.as_ref())
+            .and_then(|evidence| evidence.get("modules"));
         tx.execute(sql("INSERT OR IGNORE INTO review_results(result_version,event_id,symbol,family_id,warning_ts,entry_ts,exit_ts,direction,level,grade,state,exit_reason,terminal_reason,old,quality_v1,morphology_v1,quality_v2,morphology_v2,a_score,b_score,score_status,gross_amount,net_amount,gross_r,net_r,mfe_r,mae_r,bars_held,summary_json,detail_json) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             vec![s.result_version.clone().into(),s.event_id.into(),s.symbol.clone().into(),s.family_id.into(),s.warning_ts.clone().into(),s.entry_ts.clone().into(),s.exit_ts.clone().into(),s.direction.clone().into(),s.level.clone().into(),s.grade.clone().into(),s.state.clone().into(),s.exit_reason.clone().into(),s.terminal_reason.clone().into(),
-                s.scores.get("old").copied().flatten().into(),s.scores.get("quality_v1").copied().flatten().into(),s.scores.get("morphology_v1").copied().flatten().into(),s.scores.get("quality_v2").copied().flatten().into(),s.scores.get("morphology_v2").copied().flatten().into(),s.scores.get("a_score").copied().flatten().into(),s.scores.get("b_score").copied().flatten().into(),s.score_status.clone().into(),s.gross_amount.into(),s.net_amount.into(),s.gross_r.into(),s.net_r.into(),s.mfe_r.into(),s.mae_r.into(),(s.bars_held as i64).into(),serde_json::to_string(s)?.into(),serde_json::to_string(&head)?.into()])).await?;
+                s.scores.get("old").copied().flatten().into(),s.scores.get("quality_v1").copied().flatten().into(),s.scores.get("morphology_v1").copied().flatten().into(),s.scores.get("quality_v2").copied().flatten().into(),s.scores.get("morphology_v2").copied().flatten().into(),s.scores.get("a_score").copied().flatten().into(),s.scores.get("b_score").copied().flatten().into(),s.score_status.clone().into(),s.gross_amount.into(),s.net_amount.into(),s.gross_r.into(),s.net_r.into(),s.mfe_r.into(),s.mae_r.into(),(s.bars_held as i64).into(),serde_json::to_string(s)?.into(),detail_json.into()])).await?;
         for n in &detail.lifecycle {
             tx.execute(sql(
                 "INSERT OR IGNORE INTO review_nodes(result_version,sequence,data) VALUES (?,?,?)",
                 vec![
                     s.result_version.clone().into(),
                     (n.sequence as i64).into(),
-                    serde_json::to_string(n)?.into(),
+                    pack_json(&serde_json::to_string(&strip_node(n, modules))?).into(),
                 ],
             ))
             .await?;
@@ -603,7 +785,7 @@ impl ReviewEngine {
                 values.extend([
                     s.result_version.clone().into(),
                     (p.sequence as i64).into(),
-                    serde_json::to_string(p)?.into(),
+                    pack_json(&serde_json::to_string(p)?).into(),
                 ]);
             }
             tx.execute(sql(&format!("INSERT OR IGNORE INTO review_holding(result_version,sequence,data) VALUES {placeholders}"),values)).await?;
@@ -628,21 +810,16 @@ impl ReviewEngine {
         tx: &sea_orm::DatabaseTransaction,
         job_id: &str,
     ) -> Result<()> {
-        // 保留当前版本、其他任务仍待发布的版本，以及每个事件最近的旧版本。
+        // 只保留当前版本：历史版本不再留档（需要时按品种 rebuild 重算）。
+        // review_staging 中的在途版本仍然保留。
         tx.execute(sql(
             "DELETE FROM review_holding WHERE result_version IN (
                 SELECT r.result_version FROM review_results r
                 WHERE r.symbol IN (SELECT symbol FROM review_job_symbols WHERE job_id=?)
                   AND r.result_version NOT IN (SELECT result_version FROM review_current)
                   AND r.result_version NOT IN (SELECT result_version FROM review_staging)
-                  AND r.rowid NOT IN (
-                      SELECT MAX(r2.rowid) FROM review_results r2
-                      WHERE r2.symbol IN (SELECT symbol FROM review_job_symbols WHERE job_id=?)
-                        AND r2.result_version NOT IN (SELECT result_version FROM review_current)
-                      GROUP BY r2.event_id
-                  )
             )",
-            vec![job_id.into(), job_id.into()],
+            vec![job_id.into()],
         ))
         .await?;
 
@@ -652,14 +829,8 @@ impl ReviewEngine {
                 WHERE r.symbol IN (SELECT symbol FROM review_job_symbols WHERE job_id=?)
                   AND r.result_version NOT IN (SELECT result_version FROM review_current)
                   AND r.result_version NOT IN (SELECT result_version FROM review_staging)
-                  AND r.rowid NOT IN (
-                      SELECT MAX(r2.rowid) FROM review_results r2
-                      WHERE r2.symbol IN (SELECT symbol FROM review_job_symbols WHERE job_id=?)
-                        AND r2.result_version NOT IN (SELECT result_version FROM review_current)
-                      GROUP BY r2.event_id
-                  )
             )",
-            vec![job_id.into(), job_id.into()],
+            vec![job_id.into()],
         ))
         .await?;
 
@@ -667,14 +838,8 @@ impl ReviewEngine {
             "DELETE FROM review_results
             WHERE symbol IN (SELECT symbol FROM review_job_symbols WHERE job_id=?)
               AND result_version NOT IN (SELECT result_version FROM review_current)
-              AND result_version NOT IN (SELECT result_version FROM review_staging)
-              AND rowid NOT IN (
-                  SELECT MAX(r2.rowid) FROM review_results r2
-                  WHERE r2.symbol IN (SELECT symbol FROM review_job_symbols WHERE job_id=?)
-                    AND r2.result_version NOT IN (SELECT result_version FROM review_current)
-                  GROUP BY r2.event_id
-              )",
-            vec![job_id.into(), job_id.into()],
+              AND result_version NOT IN (SELECT result_version FROM review_staging)",
+            vec![job_id.into()],
         ))
         .await?;
 
@@ -718,17 +883,12 @@ impl ReviewEngine {
         ))
         .await?;
 
-        // 3. 清理多余历史版本；review_staging 中的在途版本仍然有效，不能回收。
+        // 3. 清理非当前版本（含每个事件的上一版）；review_staging 中的在途版本仍然有效，不能回收。
         tx.execute(sql(
             "DELETE FROM review_holding WHERE result_version IN (
                 SELECT r.result_version FROM review_results r
                 WHERE r.result_version NOT IN (SELECT result_version FROM review_current)
                   AND r.result_version NOT IN (SELECT result_version FROM review_staging)
-                  AND r.rowid NOT IN (
-                      SELECT MAX(r2.rowid) FROM review_results r2
-                      WHERE r2.result_version NOT IN (SELECT result_version FROM review_current)
-                      GROUP BY r2.event_id
-                  )
             )",
             vec![],
         ))
@@ -739,11 +899,6 @@ impl ReviewEngine {
                 SELECT r.result_version FROM review_results r
                 WHERE r.result_version NOT IN (SELECT result_version FROM review_current)
                   AND r.result_version NOT IN (SELECT result_version FROM review_staging)
-                  AND r.rowid NOT IN (
-                      SELECT MAX(r2.rowid) FROM review_results r2
-                      WHERE r2.result_version NOT IN (SELECT result_version FROM review_current)
-                      GROUP BY r2.event_id
-                  )
             )",
             vec![],
         ))
@@ -752,12 +907,7 @@ impl ReviewEngine {
         tx.execute(sql(
             "DELETE FROM review_results
             WHERE result_version NOT IN (SELECT result_version FROM review_current)
-              AND result_version NOT IN (SELECT result_version FROM review_staging)
-              AND rowid NOT IN (
-                  SELECT MAX(r2.rowid) FROM review_results r2
-                  WHERE r2.result_version NOT IN (SELECT result_version FROM review_current)
-                  GROUP BY r2.event_id
-              )",
+              AND result_version NOT IN (SELECT result_version FROM review_staging)",
             vec![],
         ))
         .await?;
@@ -770,24 +920,49 @@ impl ReviewEngine {
         let row = self
             .db
             .query_one(sql(
-                "SELECT detail_json FROM review_results WHERE event_id=? AND result_version=?",
+                "SELECT detail_json,summary_json FROM review_results WHERE event_id=? AND result_version=?",
                 vec![event_id.into(), version.into()],
             ))
             .await?
             .ok_or_else(|| super::error("NOT_FOUND", "review result not found"))?;
         let mut detail: ReviewResultDetail =
             serde_json::from_str(&row.try_get::<String>("", "detail_json")?)?;
+        if detail.summary.result_version.is_empty() {
+            detail.summary = serde_json::from_str(&row.try_get::<String>("", "summary_json")?)?;
+        }
+        if detail.quality.is_none() {
+            detail.quality = self.quality_evaluation(event_id).await?;
+        }
         detail.lifecycle = self
             .db
             .query_all(sql(
-                "SELECT data FROM review_nodes WHERE result_version=? ORDER BY sequence",
+                "SELECT typeof(data) AS kind, data FROM review_nodes WHERE result_version=? ORDER BY sequence",
                 vec![version.into()],
             ))
             .await?
             .into_iter()
-            .map(|r| Ok(serde_json::from_str(&r.try_get::<String>("", "data")?)?))
+            .map(|row| {
+                let kind: String = row.try_get("", "kind")?;
+                Ok(serde_json::from_str(&unpack_json(&row, "data", &kind)?)?)
+            })
             .collect::<Result<_>>()?;
+        rehydrate_nodes(&mut detail.lifecycle, detail.review_scores.as_ref());
         Ok(detail)
+    }
+
+    /// detail_json 不再内嵌 quality；优先取预警时冻结的那份，其次取最近一次评价。
+    async fn quality_evaluation(&self, event_id: i64) -> Result<Option<SignalQualityDto>> {
+        let row = self
+            .db
+            .query_one(sql(
+                "SELECT evaluation_json FROM signal_quality_evaluations WHERE event_id=? \
+                 ORDER BY CASE origin WHEN 'live_frozen' THEN 0 WHEN 'review_recompute' THEN 1 ELSE 2 END, id DESC LIMIT 1",
+                vec![event_id.into()],
+            ))
+            .await?;
+        Ok(row
+            .and_then(|row| row.try_get::<String>("", "evaluation_json").ok())
+            .and_then(|raw| serde_json::from_str(&raw).ok()))
     }
 
     /// Resolve a legacy event-only link to a published immutable head, never to a profile name.
@@ -815,7 +990,7 @@ impl ReviewEngine {
     ) -> Result<ReviewHoldingPage> {
         anyhow::ensure!((1..=500).contains(&limit), "holding limit must be 1..500");
         let total=self.db.query_one(sql("SELECT json_extract(detail_json,'$.holding_count') AS n FROM review_results WHERE event_id=? AND result_version=?",vec![event_id.into(),version.into()])).await?.ok_or_else(||super::error("NOT_FOUND","review result not found"))?.try_get::<i64>("","n")? as usize;
-        let items=self.db.query_all(sql("SELECT data FROM review_holding WHERE result_version=? AND sequence>=? ORDER BY sequence LIMIT ?",vec![version.into(),(cursor as i64).into(),(limit as i64).into()])).await?.into_iter().map(|r|Ok(serde_json::from_str(&r.try_get::<String>("","data")?)?)).collect::<Result<Vec<_>>>()?;
+        let items=self.db.query_all(sql("SELECT typeof(data) AS kind, data FROM review_holding WHERE result_version=? AND sequence>=? ORDER BY sequence LIMIT ?",vec![version.into(),(cursor as i64).into(),(limit as i64).into()])).await?.into_iter().map(|row|{let kind:String=row.try_get("","kind")?;Ok(serde_json::from_str(&unpack_json(&row,"data",&kind)?)?)}).collect::<Result<Vec<_>>>()?;
         let next = cursor.saturating_add(items.len());
         Ok(ReviewHoldingPage {
             event_id,

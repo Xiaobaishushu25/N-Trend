@@ -4,8 +4,10 @@ INSERT OR IGNORE INTO review_state(id) VALUES (1);
 CREATE TABLE IF NOT EXISTS review_dirty(symbol TEXT PRIMARY KEY,revision INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS review_event_origins(event_id INTEGER PRIMARY KEY,origin TEXT NOT NULL);
 INSERT OR IGNORE INTO review_event_origins(event_id,origin) SELECT id,'historical_rebuild' FROM pattern_events;
-CREATE TABLE IF NOT EXISTS review_jobs(id TEXT PRIMARY KEY,status TEXT NOT NULL,data TEXT NOT NULL,calendar_json TEXT NOT NULL,implementation_version TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS review_jobs(id TEXT PRIMARY KEY,status TEXT NOT NULL,data TEXT NOT NULL,calendar_json TEXT NOT NULL,implementation_version TEXT NOT NULL,calendar_version TEXT NOT NULL DEFAULT '');
 CREATE INDEX IF NOT EXISTS idx_review_jobs_status ON review_jobs(status);
+-- 日历按版本只存一份；review_jobs.calendar_json 仅为旧版本兼容，新任务写入空串。
+CREATE TABLE IF NOT EXISTS review_calendars(version TEXT PRIMARY KEY,json TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS review_job_symbols(job_id TEXT NOT NULL,symbol TEXT NOT NULL,dirty_revision INTEGER NOT NULL,done INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(job_id,symbol));
 CREATE TABLE IF NOT EXISTS review_results(
  result_version TEXT PRIMARY KEY,event_id INTEGER NOT NULL,symbol TEXT NOT NULL,family_id INTEGER NOT NULL,
