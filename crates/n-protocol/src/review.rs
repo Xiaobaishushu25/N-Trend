@@ -144,6 +144,9 @@ pub struct ReviewStatistics {
     pub counts: BTreeMap<String, usize>,
     pub metrics: BTreeMap<String, ReviewMetric>,
     pub gross_r_histogram: BTreeMap<String, usize>,
+    /// 净R分布；与毛R分开，避免把成本口径混在一起。
+    #[serde(default)]
+    pub net_r_histogram: BTreeMap<String, usize>,
     pub mfe_r_histogram: BTreeMap<String, usize>,
     pub mae_r_histogram: BTreeMap<String, usize>,
 }
@@ -307,4 +310,145 @@ pub struct ReviewMetadata {
     pub dimensions: Vec<String>,
     pub coverage: BTreeMap<String, usize>,
     pub jobs: Vec<ReviewJob>,
+}
+
+/// 复盘信号在策略实例侧的定位信息。
+///
+/// 只读接口使用该结构匹配实例条件、持仓、成交与策略决策；
+/// `entry_score` 是复盘摘要里的旧入场分（0–5），用于推断“评分门槛未路由”。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SignalRef {
+    pub event_id: i64,
+    pub symbol: String,
+    pub direction: String,
+    pub warning_ts: String,
+    pub entry_score: Option<f64>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ReviewInstanceNode {
+    pub stage: String,
+    pub at: String,
+    pub title: String,
+    pub detail: String,
+    pub tone: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ReviewInstanceTrace {
+    pub instance_id: String,
+    pub instance_name: String,
+    pub strategy_id: String,
+    pub strategy_version: String,
+    /// opened | holding | conditional | rejected | expired | not_routed | unknown
+    pub status: String,
+    /// 机器可读原因码；前端负责中文文案与配色。
+    pub reason_code: String,
+    /// 条件备注或计划原因原文，可能为空。
+    pub reason_text: String,
+    /// trade | position | condition | decision | inferred | none
+    pub reason_source: String,
+    pub event_id: i64,
+    pub symbol: String,
+    pub direction: String,
+    pub condition_id: Option<String>,
+    pub condition_state: Option<String>,
+    pub opened_at: Option<String>,
+    pub closed_at: Option<String>,
+    pub entry_price: Option<f64>,
+    pub exit_price: Option<f64>,
+    pub volume: Option<i32>,
+    pub r_multiple: Option<f64>,
+    pub pnl_amount: Option<f64>,
+    pub pnl_points: Option<f64>,
+    pub bars_held: Option<usize>,
+    pub exit_reason: Option<String>,
+    pub mfe_r: Option<f64>,
+    pub mae_r: Option<f64>,
+    pub trade_count: usize,
+    pub condition_count: usize,
+    pub timeline: Vec<ReviewInstanceNode>,
+    pub evidence: BTreeMap<String, serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ReviewInstanceBrief {
+    pub instance_id: String,
+    pub instance_name: String,
+    pub strategy_id: String,
+    pub status: String,
+    pub reason_code: String,
+    pub r_multiple: Option<f64>,
+    pub opened_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ReviewSignalInstances {
+    pub event_id: i64,
+    pub warning_ts: String,
+    pub symbol: String,
+    pub direction: String,
+    pub generated_at: String,
+    /// 服务端没有实例管理器时为 false；客户端应展示“实例对照不可用”而不是报错。
+    pub available: bool,
+    pub instances: Vec<ReviewInstanceTrace>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ReviewInstanceBatchRequest {
+    pub signals: Vec<SignalRef>,
+    pub refresh: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ReviewInstanceBatchResponse {
+    pub generated_at: String,
+    pub available: bool,
+    pub items: BTreeMap<i64, Vec<ReviewInstanceBrief>>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ReviewInstanceSummaryRequest {
+    pub snapshot_id: String,
+    /// 为空表示快照内全部信号。
+    pub event_ids: Vec<i64>,
+    pub refresh: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ReviewInstanceAggregate {
+    pub instance_id: String,
+    pub instance_name: String,
+    pub strategy_id: String,
+    pub total: usize,
+    pub opened: usize,
+    pub holding: usize,
+    pub conditional: usize,
+    pub rejected: usize,
+    pub expired: usize,
+    pub not_routed: usize,
+    pub unknown: usize,
+    pub opened_rate: Option<f64>,
+    pub win_rate: Option<f64>,
+    pub avg_r: Option<f64>,
+    pub total_r: Option<f64>,
+    pub reason_counts: BTreeMap<String, usize>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ReviewInstanceSummaryResponse {
+    pub generated_at: String,
+    pub available: bool,
+    pub total_signals: usize,
+    pub instances: Vec<ReviewInstanceAggregate>,
 }

@@ -1,10 +1,13 @@
 //! SQLite-backed instance registry; all order state remains isolated on disk.
-use super::{broker::*, model::ReceivedExecutionQuote, strategy::*, *};
+use super::{broker::*, model::ReceivedExecutionQuote, signal_trace, strategy::*, *};
 use crate::{
     sea_orm::{ConnectionTrait, DatabaseConnection, DbBackend, Statement},
     storage::repo,
 };
 use anyhow::{ensure, Context, Result};
+use n_protocol::review::{
+    ReviewInstanceBatchResponse, ReviewInstanceSummaryResponse, ReviewSignalInstances, SignalRef,
+};
 use n_protocol::trader_stream::SharedTraderSnapshot;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -82,6 +85,8 @@ pub struct InstanceManager {
     equity_sampled_minutes: RwLock<HashMap<String, i64>>,
     pub registry: Arc<StrategyRegistry>,
     comparisons: Arc<comparison::Comparisons>,
+    /// 复盘「信号 × 实例」只读索引；不参与交易状态，仅缓存展示所需字段。
+    trace_cache: Arc<signal_trace::TraceCache>,
 }
 
 /// A completion marker is written only after validating and backing up all old files.
@@ -187,6 +192,7 @@ impl InstanceManager {
             equity_sampled_minutes: RwLock::new(HashMap::new()),
             comparisons: Arc::new(comparison::Comparisons::default()),
             registry,
+            trace_cache: Arc::new(signal_trace::TraceCache::default()),
         });
         let c = m.catalog.lock().await.clone();
         m.persist(&c).await?;
@@ -413,6 +419,39 @@ impl InstanceManager {
     }
     pub async fn all(&self) -> Vec<Arc<InstanceRuntime>> {
         self.runtimes.read().await.values().cloned().collect()
+    }
+    /// 复盘信号在全部实例上的完整轨迹（只读）。
+    pub async fn signal_trace(
+        &self,
+        signal: &SignalRef,
+        refresh: bool,
+    ) -> Result<ReviewSignalInstances> {
+        signal_trace::signal_trace(self, &self.trace_cache, signal, refresh).await
+    }
+    /// 信号清单/矩阵所需的逐实例简要状态（只读、批量）。
+    pub async fn signal_trace_batch(
+        &self,
+        signals: &[SignalRef],
+        refresh: bool,
+    ) -> Result<ReviewInstanceBatchResponse> {
+        signal_trace::signal_trace_batch(self, &self.trace_cache, signals, refresh).await
+    }
+    /// 当前筛选集合的逐实例聚合（只读）。
+    pub async fn signal_trace_summary(
+        &self,
+        signals: &[SignalRef],
+        refresh: bool,
+    ) -> Result<ReviewInstanceSummaryResponse> {
+        signal_trace::signal_trace_summary(self, &self.trace_cache, signals, refresh).await
+    }
+    /// 实盘信号接入时间；早于它的预警不属于该实例的“漏开仓”。
+    pub(crate) async fn execution_not_before(&self) -> i64 {
+        repo::get_setting(&self.db, "execution_signal_not_before")
+            .await
+            .ok()
+            .flatten()
+            .and_then(|value| value.parse::<i64>().ok())
+            .unwrap_or(0)
     }
     pub async fn account(&self, id: &str) -> Result<AccountDefinition> {
         let catalog = self.catalog.lock().await;

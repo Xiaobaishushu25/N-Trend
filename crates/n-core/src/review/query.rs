@@ -693,6 +693,11 @@ fn statistics_refs(rows: &[&ReviewSummary]) -> ReviewStatistics {
                 .entry(number_band(v, &[-1., 0., 1., 2.]))
                 .or_default() += 1;
         }
+        if let Some(v) = r.net_r {
+            *out.net_r_histogram
+                .entry(number_band(v, &[-1., 0., 1., 2.]))
+                .or_default() += 1;
+        }
         if let Some(v) = r.mfe_r {
             *out.mfe_r_histogram
                 .entry(number_band(v, &[0.5, 1., 2.]))

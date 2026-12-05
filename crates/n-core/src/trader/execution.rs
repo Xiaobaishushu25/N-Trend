@@ -19,6 +19,7 @@ mod execution_timing;
 use super::client::CtpTraderClient;
 use super::model::*;
 use super::overnight::{append_snapshot_jsonl, check_pre_close_checkpoint, OvernightSnapshot};
+use super::signal_trace::SignalTraceSource;
 use super::strategy::*;
 use crate::analyze::model::Dir;
 use crate::analyze::outcome::PENDING_BARS;
@@ -1636,6 +1637,21 @@ impl ExecutionEngine {
     }
     pub async fn update_config(&self, cfg: ExecutionConfig) -> Result<()> {
         self.configure_strategy(self.definition().await, cfg).await
+    }
+    /// 只读快照：状态锁内只克隆 `Arc`，过滤/解析由调用方在锁外完成。
+    ///
+    /// 供复盘「信号 × 实例」只读索引使用，不写任何交易状态。
+    pub(crate) async fn signal_trace_source(&self) -> SignalTraceSource {
+        let state = self.state.lock().await;
+        SignalTraceSource {
+            definition: state.definition.clone(),
+            paused: state.paused,
+            conditions: state.conditions.0.clone(),
+            positions: state.positions.0.clone(),
+            history: state.history.0.clone(),
+            entry_decisions: state.entry_decisions.0.clone(),
+            strategy_states: state.strategy_states.0.clone(),
+        }
     }
     pub async fn list_conditions(&self) -> Vec<ConditionOrder> {
         self.state
