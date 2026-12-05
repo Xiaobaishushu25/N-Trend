@@ -57,6 +57,7 @@ function tone(value: number | null | undefined) {
           {{ scope === 'page' ? `当前页 ${fmtCount(totalSignals)} 个信号` : `快照全量 ${fmtCount(totalSignals)} 个信号` }}
         </span>
         <span v-if="generatedAt" class="weak rv-num">更新于 {{ generatedAt }}</span>
+        <span v-if="loading" class="weak">更新中…</span>
       </div>
       <n-radio-group
         :value="scope"
@@ -81,7 +82,7 @@ function tone(value: number | null | undefined) {
 
     <div v-else-if="!instances.length" class="summary-state">当前范围内没有可对照的策略实例。</div>
 
-    <div v-else class="summary-grid">
+    <div v-else class="summary-grid" :class="{ loading }">
       <button
         v-for="item in instances"
         :key="item.instance_id"
@@ -194,6 +195,11 @@ function tone(value: number | null | undefined) {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
   gap: 10px;
+  transition: opacity 0.15s ease;
+}
+.summary-grid.loading {
+  opacity: 0.55;
+  pointer-events: none;
 }
 .inst-card {
   text-align: left;
