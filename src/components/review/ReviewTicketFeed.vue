@@ -27,6 +27,9 @@ const symbolsStore = useSymbolsStore()
 const selected = ref<ReviewSummary | null>(null)
 const showDetail = ref(false)
 const exporting = ref(false)
+/** 复盘结算固定一手；金额展示可按 N 手线性估算，R 不随手数变化。 */
+const displayLots = ref(1)
+const lotOptions = [1, 2, 5, 10].map((value) => ({ label: `${value} 手`, value }))
 
 const LEVEL_LABELS: Record<string, string> = { fine: '精细', large: '较大', box: '箱体' }
 
@@ -61,10 +64,19 @@ const kpi = computed(() => [
   { label: '已结算', value: fmtCount(cnt('settled')), tone: 'flat' as const },
   { label: '胜率', value: fmtPct(num('win_rate_net_r')), tone: 'flat' as const },
   { label: '累计净R', value: fmtR(num('total_net_r')), tone: pnlTone(num('total_net_r')) },
-  { label: '累计净金额', value: fmtAmount(num('total_net_amount'), 0), tone: pnlTone(num('total_net_amount')) },
+  {
+    label: displayLots.value > 1 ? `累计净金额 · ${displayLots.value} 手估算` : '累计净金额',
+    value: fmtAmount(scaled(num('total_net_amount')), 0),
+    tone: pnlTone(scaled(num('total_net_amount'))),
+  },
   { label: '盈亏比', value: fmtNumber(num('payoff_net_r'), 2), tone: 'flat' as const },
   { label: '平均持仓', value: num('avg_bars_held') == null ? '—' : `${fmtNumber(num('avg_bars_held'), 1)} K`, tone: 'flat' as const },
 ])
+
+function scaled(value: number | null | undefined): number | null {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return null
+  return value * displayLots.value
+}
 
 const exitReason = computed(() => published.browserFilters.exitReasons?.[0] ?? '')
 const exitReasonOptions = computed(() => [
@@ -223,6 +235,8 @@ async function exportCsv() {
       'risk_points',
       'net_r',
       'net_amount',
+      'display_lots',
+      'net_amount_display',
       'gross_r',
       'bars_held',
       'wait_bars',
@@ -250,6 +264,8 @@ async function exportCsv() {
         row.risk_points,
         row.net_r,
         row.net_amount,
+        displayLots.value,
+        scaled(row.net_amount),
         row.gross_r,
         row.bars_held,
         row.wait_bars,
@@ -304,7 +320,10 @@ onMounted(async () => {
       <div class="head-left">
         <strong>交易票据</strong>
         <span class="count rv-num">{{ published.browserLoading ? '…' : fmtCount(published.browserTotal) }} 笔</span>
-        <span class="sub">固定一手复盘口径 · 含滑点与估算费用 · 与实例实际成交分开</span>
+        <span class="sub">
+          固定一手复盘口径 · 含滑点与估算费用 · 与实例实际成交分开
+          <template v-if="displayLots > 1"> · 金额按 {{ displayLots }} 手线性估算，R 不变</template>
+        </span>
       </div>
       <div class="head-actions">
         <n-radio-group :value="stage" size="small" @update:value="setStage">
@@ -320,6 +339,14 @@ onMounted(async () => {
           :options="exitReasonOptions"
           style="width: 150px"
           @update:value="setExitReason"
+        />
+        <n-select
+          :value="displayLots"
+          size="small"
+          :options="lotOptions"
+          style="width: 78px"
+          title="复盘结算固定 1 手；这里只线性换算展示金额，R 不变"
+          @update:value="(value: number) => (displayLots = value)"
         />
         <n-button size="small" quaternary :loading="published.browserLoading" @click="reload">
           <template #icon><n-icon :component="Refresh" /></template>
@@ -378,7 +405,7 @@ onMounted(async () => {
             </div>
             <div class="t-pnl rv-num">
               <b :class="`rv-${statusTone(row)}`">{{ fmtR(row.net_r) }}</b>
-              <span>{{ fmtAmount(row.net_amount, 0) }}</span>
+              <span>{{ fmtAmount(scaled(row.net_amount), 0) }}</span>
             </div>
           </div>
 
