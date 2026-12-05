@@ -9,6 +9,7 @@ export const reviewScoreOptions: { label: string; value: ReviewScoreMetric }[] =
 ]
 export function defaultReviewFilters(): RecentOutcomeFilters {
   return { symbol: '', symbols: [], version: null, direction: null, level: null, grade: null, outcome: null,
+    states: [], outcomes: [], exitReasons: [],
     scoreMin: null, scoreMax: null, qualityMetric: 'quality_v2', qualityMin: null, qualityMax: null,
     qualityStatus: 'all', timeField: 'warning', timeStart: null, timeEnd: null,
     hourStart: null, hourEnd: null, sortBy: 'time_desc' }

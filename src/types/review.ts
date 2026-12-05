@@ -36,7 +36,8 @@ export interface ReviewSummary {
 export interface ReviewMetric { value: number | null; n: number }
 export interface ReviewStatistics {
   count: number; counts: Record<string, number>; metrics: Record<string, ReviewMetric>
-  gross_r_histogram: Record<string, number>; mfe_r_histogram: Record<string, number>; mae_r_histogram: Record<string, number>
+  gross_r_histogram: Record<string, number>; net_r_histogram?: Record<string, number>
+  mfe_r_histogram: Record<string, number>; mae_r_histogram: Record<string, number>
 }
 export interface ReviewGroup { key: string[]; statistics: ReviewStatistics }
 export interface ReviewEquityPoint { event_id: number; exit_ts: string; gross_amount: number | null; net_amount: number | null; gross_r: number | null; net_r: number | null }
@@ -85,3 +86,51 @@ export interface ReviewMetadata {
   dimensions: string[]; coverage: Record<string, number>; jobs: ReviewJob[]
 }
 export interface ReviewChanged { job_id: string; status: ReviewJob['status']; completed_symbols: number; total_symbols: number; revision: number | null }
+
+/** 信号 × 策略实例只读轨迹；镜像 n-protocol/src/review.rs 的同名 DTO。 */
+export interface SignalRef {
+  event_id: number; symbol: string; direction: string; warning_ts: string; entry_score: number | null
+}
+/** opened | holding | conditional | rejected | expired | not_routed | unknown */
+export type ReviewInstanceStatus = 'opened' | 'holding' | 'conditional' | 'rejected' | 'expired' | 'not_routed' | 'unknown'
+/** trade | position | condition | decision | inferred | none */
+export type ReviewReasonSource = 'trade' | 'position' | 'condition' | 'decision' | 'inferred' | 'none' | string
+export interface ReviewInstanceNode {
+  stage: string; at: string; title: string; detail: string; tone: string
+}
+export interface ReviewInstanceTrace {
+  instance_id: string; instance_name: string; strategy_id: string; strategy_version: string
+  status: ReviewInstanceStatus | string; reason_code: string; reason_text: string; reason_source: ReviewReasonSource
+  event_id: number; symbol: string; direction: string
+  condition_id: string | null; condition_state: string | null
+  opened_at: string | null; closed_at: string | null
+  entry_price: number | null; exit_price: number | null; volume: number | null
+  r_multiple: number | null; pnl_amount: number | null; pnl_points: number | null
+  bars_held: number | null; exit_reason: string | null; mfe_r: number | null; mae_r: number | null
+  trade_count: number
+  timeline: ReviewInstanceNode[]
+  evidence: Record<string, unknown>
+}
+export interface ReviewInstanceBrief {
+  instance_id: string; instance_name: string; strategy_id: string; status: ReviewInstanceStatus | string
+  reason_code: string; r_multiple: number | null; opened_at: string | null
+}
+export interface ReviewSignalInstances {
+  event_id: number; warning_ts: string; symbol: string; direction: string; generated_at: string
+  available: boolean; instances: ReviewInstanceTrace[]
+}
+export interface ReviewInstanceBatchRequest { signals: SignalRef[]; refresh?: boolean }
+export interface ReviewInstanceBatchResponse {
+  generated_at: string; available: boolean; items: Record<string, ReviewInstanceBrief[]>
+}
+export interface ReviewInstanceAggregate {
+  instance_id: string; instance_name: string; strategy_id: string
+  total: number; opened: number; holding: number; conditional: number; rejected: number
+  expired: number; not_routed: number; unknown: number
+  opened_rate: number | null; win_rate: number | null; avg_r: number | null; total_r: number | null
+  reason_counts: Record<string, number>
+}
+export interface ReviewInstanceSummaryRequest { snapshot_id: string; event_ids?: number[]; refresh?: boolean }
+export interface ReviewInstanceSummaryResponse {
+  generated_at: string; available: boolean; total_signals: number; instances: ReviewInstanceAggregate[]
+}

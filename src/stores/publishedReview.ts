@@ -6,6 +6,7 @@ import { defaultReviewFilters, validateReviewFilters } from '../utils/reviewFilt
 import { publishedQuery, validatePublishedPage } from '../utils/reviewPresentation'
 
 const filterKey = 'ntrend.published-review.filters.v1'
+const METADATA_TTL_MS = 5 * 60_000
 function savedFilters(): RecentOutcomeFilters {
   try { return { ...defaultReviewFilters(), ...JSON.parse(localStorage.getItem(filterKey) || '{}') } } catch { return defaultReviewFilters() }
 }
@@ -15,7 +16,16 @@ export const usePublishedReviewStore = defineStore('published-review', {
     browserFilters: savedFilters(), browserRows: [] as ReviewSummary[], browserTotal: 0, browserScored: 0, browserUnscored: 0,
     browserSymbols: [] as string[], browserPage: 1, browserPageSize: 80, browserLoading: false, browserError: '',
     currentSnapshotId: '', query: null as ReviewQuery | null, result: null as ReviewQueryResponse | null, metadata: null as ReviewMetadata | null,
+    metadataAt: 0,
   }),
+  getters: {
+    /** 总览统计 / 分组 / 权益曲线直接取自查询快照，不再二次请求。 */
+    overview: (s) => s.result?.overview ?? null,
+    groups: (s) => s.result?.groups ?? {},
+    equity: (s) => s.result?.equity ?? [],
+    revision: (s) => s.result?.revision ?? 0,
+    overviewReady: (s) => !!s.result,
+  },
   actions: {
     async loadReviewPage(reuseSnapshot = false) {
       const ticket = ++request
@@ -26,10 +36,11 @@ export const usePublishedReviewStore = defineStore('published-review', {
         const query = publishedQuery(this.browserFilters, this.browserPageSize)
         let offset = (this.browserPage - 1) * this.browserPageSize
         const canReuse = reuseSnapshot && this.currentSnapshotId && this.query && JSON.stringify(this.query) === JSON.stringify(query)
-        if (!canReuse || !this.metadata) {
+        const metaStale = !this.metadata || Date.now() - this.metadataAt > METADATA_TTL_MS
+        if (metaStale) {
           const meta = await api.reviewMetadata()
           if (ticket !== request) return
-          this.metadata = meta; this.browserSymbols = meta.symbols
+          this.metadata = meta; this.metadataAt = Date.now(); this.browserSymbols = meta.symbols
         }
         if (canReuse) {
           const page = await api.reviewItems(this.currentSnapshotId, { cursor: offset, limit: this.browserPageSize })

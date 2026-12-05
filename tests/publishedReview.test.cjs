@@ -225,3 +225,16 @@ test('chart automatically recovers from expired snapshots on pagination by reque
   assert.equal(h.poolError.value, '')
 })
 
+test('multi-select filters override the legacy single outcome and drop stale terminal fallbacks', () => {
+  const multi = presentation.publishedQuery({ outcomes: ['win', 'flat'], states: ['open'], exitReasons: ['stop'] }, 80)
+  assert.equal(multi.filters.outcomes.length, 2); assert.equal(multi.filters.outcomes[1], 'flat')
+  assert.equal(multi.filters.states[0], 'open')
+  assert.equal(multi.filters.exit_reasons[0], 'stop')
+  assert.equal(multi.filters.terminal_reasons.length, 0)
+
+  const noTrigger = presentation.publishedQuery({ outcome: 'no_trigger' }, 80)
+  assert.equal(noTrigger.filters.terminal_reasons[0], 'untriggered')
+  const explicit = presentation.publishedQuery({ outcome: 'no_trigger', states: ['open'] }, 80)
+  assert.equal(explicit.filters.terminal_reasons.length, 0)
+  assert.equal(explicit.filters.states[0], 'open')
+})

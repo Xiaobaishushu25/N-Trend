@@ -9,6 +9,8 @@ import type {
   ReviewAggregateRequest, ReviewAggregateResponse, ReviewResultDetail, ReviewHoldingPage,
   ReviewRebuildRequest, ReviewJob,
   ReviewChanged,
+  ReviewSignalInstances, ReviewInstanceBatchRequest, ReviewInstanceBatchResponse,
+  ReviewInstanceSummaryRequest, ReviewInstanceSummaryResponse,
 } from '../types/review'
 import type {
   V2ModelRow,
@@ -80,6 +82,9 @@ export const api = {
   reviewHolding: (eventId: number, version: string, request: ReviewPageRequest = {}) => invoke<ReviewHoldingPage>('review_holding', { eventId, version, request }),
   reviewRebuild: (request: ReviewRebuildRequest = {}) => invoke<ReviewJob>('review_rebuild', { request }),
   reviewJob: (jobId: string) => invoke<ReviewJob>('review_job', { jobId }),
+  reviewSignalInstances: (eventId: number, refresh = false) => invoke<ReviewSignalInstances>('review_signal_instances', { eventId, refresh }),
+  reviewInstancesBatch: (request: ReviewInstanceBatchRequest) => invoke<ReviewInstanceBatchResponse>('review_instances_batch', { request }),
+  reviewInstancesSummary: (request: ReviewInstanceSummaryRequest) => invoke<ReviewInstanceSummaryResponse>('review_instances_summary', { request }),
   appInfo: () => invoke<AppInfo>('app_info'),
   setWindowSize: (width: number, height: number) =>
     invoke<void>('set_window_size', { width, height }),

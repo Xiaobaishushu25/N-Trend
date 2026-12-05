@@ -114,13 +114,22 @@ export function costExplanation(detail: ReviewResultDetail | null | undefined) {
 }
 export function publishedQuery(f: RecentOutcomeFilters, size: number): ReviewQuery {
   const outcome = f.outcome
+  const outcomes: ('win' | 'loss' | 'flat')[] = f.outcomes?.length
+    ? f.outcomes
+    : outcome === 'win' || outcome === 'loss' || outcome === 'flat'
+      ? [outcome]
+      : []
+  const states = f.states?.length
+    ? f.states
+    : outcome && !['win', 'loss', 'flat', 'no_trigger'].includes(outcome)
+      ? [outcome === 'insufficient_data' ? 'missing_data' : outcome]
+      : []
   return {
     filters: {
       symbols: f.symbols?.length ? f.symbols : f.symbol ? [f.symbol] : [],
       directions: f.direction ? [f.direction as 'up' | 'down'] : [], levels: f.level ? [f.level] : [], grades: f.grade ? [f.grade] : [],
-      outcomes: outcome === 'win' || outcome === 'loss' || outcome === 'flat' ? [outcome] : [],
-      states: outcome && !['win', 'loss', 'flat', 'no_trigger'].includes(outcome) ? [outcome === 'insufficient_data' ? 'missing_data' : outcome] : [],
-      terminal_reasons: outcome === 'no_trigger' ? ['untriggered'] : [],
+      outcomes, states, exit_reasons: f.exitReasons ?? [],
+      terminal_reasons: outcome === 'no_trigger' && !f.states?.length && !f.outcomes?.length ? ['untriggered'] : [],
       score_metric: f.qualityMetric || 'quality_v2', score_min: f.qualityMin ?? null, score_max: f.qualityMax ?? null, score_status: f.qualityStatus || 'all',
       time_field: f.timeField === 'trigger' ? 'entry' : 'warning', time_start: f.timeStart || null, time_end: f.timeEnd || null,
       sessions: f.hourStart || f.hourEnd ? [{ start: f.hourStart || '00:00', end: f.hourEnd || '23:59' }] : [], sample_scope: 'deduplicated',

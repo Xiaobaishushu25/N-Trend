@@ -701,6 +701,10 @@ export interface RecentOutcomeFilters {
   level?: string | null
   grade?: string | null
   outcome?: string | null
+  /** 多选口径：设置后优先于 outcome，支持同时看多种状态/结果/出场原因。 */
+  states?: string[]
+  outcomes?: ('win' | 'loss' | 'flat')[]
+  exitReasons?: string[]
   scoreMin?: number | null
   scoreMax?: number | null
   symbols?: string[]

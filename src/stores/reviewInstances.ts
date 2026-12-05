@@ -1,0 +1,157 @@
+import { defineStore } from 'pinia'
+import { api } from '../services/api'
+import type {
+  ReviewInstanceBrief,
+  ReviewInstanceSummaryResponse,
+  ReviewSignalInstances,
+  ReviewSummary,
+  SignalRef,
+} from '../types/review'
+
+/** 服务端轨迹索引 45 秒过期；前端保持同样节奏，避免反复穿透。 */
+const BRIEFS_TTL_MS = 45_000
+const DETAIL_TTL_MS = 45_000
+const DETAIL_LRU = 50
+
+function signalRef(row: ReviewSummary): SignalRef {
+  return {
+    event_id: row.event_id,
+    symbol: row.symbol,
+    direction: row.direction,
+    warning_ts: row.warning_ts,
+    entry_score: row.scores?.old ?? null,
+  }
+}
+
+function batchError(e: unknown): string {
+  const text = (e instanceof Error ? e.message : String(e)).replace(/^Error:\s*/, '')
+  return text.includes('not found') || text.includes('未知命令')
+    ? '当前客户端不支持实例对照，请将客户端与服务端升级到同一版本。'
+    : text
+}
+
+let briefsInFlight: Promise<void> | null = null
+let briefsInFlightKey = ''
+const detailInFlight = new Map<number, Promise<void>>()
+
+export const useReviewInstancesStore = defineStore('review-instances', {
+  state: () => ({
+    briefs: {} as Record<number, ReviewInstanceBrief[]>,
+    briefsAt: 0,
+    briefsAvailable: true,
+    briefsLoading: false,
+    briefsError: '',
+
+    details: {} as Record<number, ReviewSignalInstances>,
+    detailAt: {} as Record<number, number>,
+    detailOrder: [] as number[],
+    detailLoading: {} as Record<number, boolean>,
+    detailError: '',
+
+    summary: null as ReviewInstanceSummaryResponse | null,
+    summaryKey: '',
+    summaryAt: 0,
+    summaryLoading: false,
+    summaryError: '',
+  }),
+  actions: {
+    signalRef(row: ReviewSummary) {
+      return signalRef(row)
+    },
+    /** 当前页徽标：只请求缺失或过期的信号，结果按 event_id 合并。 */
+    async loadBriefs(rows: ReviewSummary[], force = false) {
+      if (!rows.length) return
+      const now = Date.now()
+      const fresh = !force && now - this.briefsAt < BRIEFS_TTL_MS
+      const missing = rows.filter((row) => !fresh || !this.briefs[row.event_id])
+      if (!missing.length && fresh) return
+      const signals = (missing.length ? missing : rows).map(signalRef)
+      const key = signals.map((s) => s.event_id).sort((a, b) => a - b).join(',')
+      if (briefsInFlight && briefsInFlightKey === key) return briefsInFlight
+      this.briefsLoading = true
+      this.briefsError = ''
+      briefsInFlightKey = key
+      briefsInFlight = (async () => {
+        try {
+          const response = await api.reviewInstancesBatch({ signals, refresh: force })
+          this.briefsAvailable = response.available
+          for (const [eventId, briefs] of Object.entries(response.items)) {
+            this.briefs[Number(eventId)] = briefs
+          }
+          this.briefsAt = Date.now()
+        } catch (e) {
+          this.briefsError = batchError(e)
+        } finally {
+          this.briefsLoading = false
+          briefsInFlight = null
+          briefsInFlightKey = ''
+        }
+      })()
+      return briefsInFlight
+    },
+    /** 单个信号的完整实例轨迹；详情抽屉按需加载，最多保留 50 条。 */
+    async loadDetail(row: ReviewSummary, force = false) {
+      const eventId = row.event_id
+      const cached = this.details[eventId]
+      if (!force && cached && Date.now() - (this.detailAt[eventId] || 0) < DETAIL_TTL_MS) return
+      const running = detailInFlight.get(eventId)
+      if (running) return running
+      this.detailError = ''
+      this.detailLoading[eventId] = true
+      const task = (async () => {
+        try {
+          const detail = await api.reviewSignalInstances(eventId, force)
+          this.details[eventId] = detail
+          this.detailAt[eventId] = Date.now()
+          this.detailOrder = [eventId, ...this.detailOrder.filter((id) => id !== eventId)].slice(0, DETAIL_LRU)
+          for (const id of Object.keys(this.details).map(Number)) {
+            if (!this.detailOrder.includes(id)) {
+              delete this.details[id]
+              delete this.detailAt[id]
+            }
+          }
+        } catch (e) {
+          this.detailError = batchError(e)
+        } finally {
+          delete this.detailLoading[eventId]
+          detailInFlight.delete(eventId)
+        }
+      })()
+      detailInFlight.set(eventId, task)
+      return task
+    },
+    /** 实例对照页聚合；event_ids 为空表示快照内全部信号。 */
+    async loadSummary(snapshotId: string, eventIds: number[] = [], force = false) {
+      if (!snapshotId) return
+      const key = `${snapshotId}:${eventIds.length ? eventIds.join(',') : '*'}`
+      if (!force && this.summaryKey === key && this.summary && Date.now() - this.summaryAt < BRIEFS_TTL_MS) return
+      this.summaryLoading = true
+      this.summaryError = ''
+      try {
+        const summary = await api.reviewInstancesSummary({
+          snapshot_id: snapshotId,
+          event_ids: eventIds,
+          refresh: force,
+        })
+        this.summary = summary
+        this.summaryKey = key
+        this.summaryAt = Date.now()
+      } catch (e) {
+        this.summaryError = batchError(e)
+      } finally {
+        this.summaryLoading = false
+      }
+    },
+    /** 复盘结果版本变化或手动刷新时整体失效。 */
+    invalidate() {
+      this.briefs = {}
+      this.briefsAt = 0
+      this.details = {}
+      this.detailAt = {}
+      this.detailOrder = []
+      this.summary = null
+      this.summaryKey = ''
+      this.summaryAt = 0
+    },
+  },
+})
