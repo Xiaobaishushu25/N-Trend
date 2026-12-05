@@ -966,6 +966,21 @@ impl ReviewEngine {
         Ok(())
     }
 
+    /// 当前结果版本的摘要；用于单信号的实例轨迹入口，避免创建快照。
+    pub async fn current_summary(&self, event_id: i64) -> Result<ReviewSummary> {
+        let row = self
+            .db
+            .query_one(sql(
+                "SELECT r.summary_json FROM review_current c JOIN review_results r ON r.result_version=c.result_version WHERE c.event_id=?",
+                vec![event_id.into()],
+            ))
+            .await?
+            .ok_or_else(|| super::error("NOT_FOUND", "review result not found"))?;
+        Ok(serde_json::from_str(
+            &row.try_get::<String>("", "summary_json")?,
+        )?)
+    }
+
     pub async fn detail(&self, event_id: i64, version: &str) -> Result<ReviewResultDetail> {
         let row = self
             .db

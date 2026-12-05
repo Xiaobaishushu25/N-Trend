@@ -96,6 +96,105 @@ pub struct ResultQuery {
 pub struct DetailQuery {
     pub version: Option<String>,
 }
+#[derive(Deserialize, Default)]
+pub struct InstanceQuery {
+    pub refresh: Option<bool>,
+}
+
+fn now_shanghai() -> String {
+    chrono::Utc::now()
+        .with_timezone(&chrono::FixedOffset::east_opt(8 * 3600).unwrap())
+        .format("%Y-%m-%d %H:%M:%S")
+        .to_string()
+}
+
+/// 单个信号在各策略实例的只读轨迹。
+pub async fn signal_instances(
+    State(ctx): State<Arc<ServerContext>>,
+    _device: AuthDevice,
+    Path(id): Path<i64>,
+    Query(q): Query<InstanceQuery>,
+) -> Result<Json<ReviewSignalInstances>, Failure> {
+    let summary = ctx.review.current_summary(id).await.map_err(failure)?;
+    let signal = SignalRef::from_summary(&summary);
+    let refresh = q.refresh.unwrap_or(false);
+    match ctx.instances.get() {
+        Some(manager) => manager
+            .signal_trace(&signal, refresh)
+            .await
+            .map(Json)
+            .map_err(failure),
+        None => Ok(Json(ReviewSignalInstances {
+            event_id: signal.event_id,
+            warning_ts: signal.warning_ts,
+            symbol: signal.symbol,
+            direction: signal.direction,
+            generated_at: now_shanghai(),
+            available: false,
+            instances: vec![],
+        })),
+    }
+}
+
+/// 信号清单当前页的实例徽标，一次批量取回。
+pub async fn instances_batch(
+    State(ctx): State<Arc<ServerContext>>,
+    _device: AuthDevice,
+    Json(q): Json<ReviewInstanceBatchRequest>,
+) -> Result<Json<ReviewInstanceBatchResponse>, Failure> {
+    if q.signals.len() > 200 {
+        return Err(invalid(anyhow::anyhow!(
+            "batch signals must be at most 200"
+        )));
+    }
+    match ctx.instances.get() {
+        Some(manager) => manager
+            .signal_trace_batch(&q.signals, q.refresh)
+            .await
+            .map(Json)
+            .map_err(failure),
+        None => Ok(Json(ReviewInstanceBatchResponse {
+            generated_at: now_shanghai(),
+            available: false,
+            items: q
+                .signals
+                .into_iter()
+                .map(|signal| (signal.event_id, Vec::new()))
+                .collect(),
+        })),
+    }
+}
+
+/// 当前筛选集合的逐实例聚合（实例对照页）。
+pub async fn instances_summary(
+    State(ctx): State<Arc<ServerContext>>,
+    device: AuthDevice,
+    Json(q): Json<ReviewInstanceSummaryRequest>,
+) -> Result<Json<ReviewInstanceSummaryResponse>, Failure> {
+    if q.event_ids.len() > 20_000 {
+        return Err(invalid(anyhow::anyhow!(
+            "summary event_ids must be at most 20000"
+        )));
+    }
+    let signals = ctx
+        .review
+        .snapshot_signals(&device.id, &q.snapshot_id, &q.event_ids)
+        .await
+        .map_err(failure)?;
+    match ctx.instances.get() {
+        Some(manager) => manager
+            .signal_trace_summary(&signals, q.refresh)
+            .await
+            .map(Json)
+            .map_err(failure),
+        None => Ok(Json(ReviewInstanceSummaryResponse {
+            generated_at: now_shanghai(),
+            available: false,
+            total_signals: signals.len(),
+            instances: vec![],
+        })),
+    }
+}
 pub async fn detail(
     State(ctx): State<Arc<ServerContext>>,
     _device: AuthDevice,
@@ -158,6 +257,9 @@ pub fn routes() -> axum::Router<Arc<ServerContext>> {
         .route("/review/aggregate", post(aggregate))
         .route("/review/signals/:id/detail", get(detail))
         .route("/review/signals/:id/holding", get(holding))
+        .route("/review/signals/:id/instances", get(signal_instances))
+        .route("/review/instances/batch", post(instances_batch))
+        .route("/review/instances/summary", post(instances_summary))
         .route("/review/rebuild", post(rebuild))
         .route("/review/jobs/:id", get(job))
         .layer(tower_http::compression::CompressionLayer::new())
@@ -378,6 +480,68 @@ mod tests {
             .await
             .0,
             StatusCode::NOT_FOUND
+        );
+        // 实例轨迹接口：没有已发布摘要时明确 404；批量上限 200。
+        assert_eq!(
+            call(
+                &router,
+                "GET",
+                "/api/v2/review/signals/1/instances",
+                Some("review-read-test"),
+                Value::Null
+            )
+            .await
+            .0,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            call(
+                &router,
+                "POST",
+                "/api/v2/review/instances/batch",
+                Some("review-read-test"),
+                json!({"signals": vec![json!({"event_id": 1}); 201]})
+            )
+            .await
+            .0,
+            StatusCode::BAD_REQUEST
+        );
+        let (status, h, b) = call(
+            &router,
+            "POST",
+            "/api/v2/review/instances/batch",
+            Some("review-read-test"),
+            json!({"signals":[{"event_id":1}]}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let batch = decoded(&h, &b);
+        assert_eq!(batch["available"], false);
+        assert_eq!(batch["items"]["1"], json!([]));
+        let snapshot = page["snapshot_id"].as_str().unwrap();
+        let (status, h, b) = call(
+            &router,
+            "POST",
+            "/api/v2/review/instances/summary",
+            Some("review-read-test"),
+            json!({"snapshot_id": snapshot, "event_ids": []}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let summary = decoded(&h, &b);
+        assert_eq!(summary["available"], false);
+        assert_eq!(summary["total_signals"], 0);
+        assert_eq!(
+            call(
+                &router,
+                "POST",
+                "/api/v2/review/instances/summary",
+                Some("review-read-test"),
+                json!({"snapshot_id": "expired", "event_ids": []})
+            )
+            .await
+            .0,
+            StatusCode::GONE
         );
         let (status, h, b) = call(
             &router,

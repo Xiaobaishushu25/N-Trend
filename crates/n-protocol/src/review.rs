@@ -326,6 +326,19 @@ pub struct SignalRef {
     pub entry_score: Option<f64>,
 }
 
+impl SignalRef {
+    /// 复盘摘要 → 实例轨迹查询入参；只用旧入场分推断评分门槛。
+    pub fn from_summary(summary: &ReviewSummary) -> Self {
+        Self {
+            event_id: summary.event_id,
+            symbol: summary.symbol.clone(),
+            direction: summary.direction.clone(),
+            warning_ts: summary.warning_ts.clone(),
+            entry_score: summary.scores.get("old").copied().flatten(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ReviewInstanceNode {

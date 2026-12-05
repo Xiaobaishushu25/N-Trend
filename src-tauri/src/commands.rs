@@ -94,6 +94,40 @@ pub async fn review_job(
 ) -> Result<ReviewJob, String> {
     state.api.review_job(&job_id).await.map_err(|e| e.message)
 }
+#[tauri::command]
+pub async fn review_signal_instances(
+    state: State<'_, Arc<AppState>>,
+    event_id: i64,
+    refresh: Option<bool>,
+) -> Result<ReviewSignalInstances, String> {
+    state
+        .api
+        .review_signal_instances(event_id, refresh.unwrap_or(false))
+        .await
+        .map_err(|e| e.message)
+}
+#[tauri::command]
+pub async fn review_instances_batch(
+    state: State<'_, Arc<AppState>>,
+    request: ReviewInstanceBatchRequest,
+) -> Result<ReviewInstanceBatchResponse, String> {
+    state
+        .api
+        .review_instances_batch(&request)
+        .await
+        .map_err(|e| e.message)
+}
+#[tauri::command]
+pub async fn review_instances_summary(
+    state: State<'_, Arc<AppState>>,
+    request: ReviewInstanceSummaryRequest,
+) -> Result<ReviewInstanceSummaryResponse, String> {
+    state
+        .api
+        .review_instances_summary(&request)
+        .await
+        .map_err(|e| e.message)
+}
 
 pub(crate) fn local_trader_config() -> Value {
     LOCAL_TRADER_CONFIG

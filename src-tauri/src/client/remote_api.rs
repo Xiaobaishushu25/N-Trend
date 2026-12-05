@@ -894,6 +894,34 @@ impl RemoteApiClient {
         self.execute(self.request(Method::GET, &format!("review/jobs/{job_id}")))
             .await
     }
+    pub async fn review_signal_instances(
+        &self,
+        event_id: i64,
+        refresh: bool,
+    ) -> Result<ReviewSignalInstances, ApiErrorResponse> {
+        self.execute(
+            self.request(Method::GET, &format!("review/signals/{event_id}/instances"))
+                .query(&[("refresh", refresh)]),
+        )
+        .await
+    }
+    pub async fn review_instances_batch(
+        &self,
+        request: &ReviewInstanceBatchRequest,
+    ) -> Result<ReviewInstanceBatchResponse, ApiErrorResponse> {
+        self.execute(self.request(Method::POST, "review/instances/batch").json(request))
+            .await
+    }
+    pub async fn review_instances_summary(
+        &self,
+        request: &ReviewInstanceSummaryRequest,
+    ) -> Result<ReviewInstanceSummaryResponse, ApiErrorResponse> {
+        self.execute(
+            self.request(Method::POST, "review/instances/summary")
+                .json(request),
+        )
+        .await
+    }
 
     // LEGACY_REVIEW_API: current review store/chart call get_review_stats,
     // get_recent_outcomes/get_review_page, get_review_signal and refresh_outcomes_now.

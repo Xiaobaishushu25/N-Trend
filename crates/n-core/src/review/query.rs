@@ -415,6 +415,12 @@ impl ReviewEngine {
         })
     }
     pub async fn metadata(&self) -> Result<ReviewMetadata> {
+        let rev = revision(&self.db).await?;
+        if let Some((cached_rev, meta)) = self.metadata_cache.lock().await.as_ref() {
+            if *cached_rev == rev {
+                return Ok((**meta).clone());
+            }
+        }
         let rows=self.db.query_all(sql("SELECT r.summary_json FROM review_current c JOIN review_results r ON r.result_version=c.result_version",vec![])).await?;
         let summaries: Vec<ReviewSummary> = rows
             .into_iter()
@@ -454,11 +460,11 @@ impl ReviewEngine {
                 .map(|s| (s.to_string(), super::replay::reason_label(s).into()))
                 .collect()
         };
-        Ok(ReviewMetadata {
+        let meta = ReviewMetadata {
             profile: PROFILE.into(),
             cost_version: COST_VERSION.into(),
             timezone: "Asia/Shanghai".into(),
-            revision: revision(&self.db).await?,
+            revision: rev,
             symbols,
             states: [
                 "pending",
@@ -494,7 +500,26 @@ impl ReviewEngine {
             dimensions: DIMENSIONS.iter().map(|s| s.to_string()).collect(),
             coverage,
             jobs,
-        })
+        };
+        *self.metadata_cache.lock().await = Some((rev, Arc::new(meta.clone())));
+        Ok(meta)
+    }
+    /// 从查询快照里取出信号定位信息，供实例对照接口使用。
+    ///
+    /// `event_ids` 为空表示快照内全部信号；只读取已在内存里的快照，不再查库。
+    pub async fn snapshot_signals(
+        &self,
+        owner: &str,
+        id: &str,
+        event_ids: &[i64],
+    ) -> Result<Vec<SignalRef>> {
+        let s = self.snapshot(owner, id).await?;
+        let wanted: std::collections::HashSet<i64> = event_ids.iter().copied().collect();
+        Ok(s.rows
+            .iter()
+            .filter(|row| wanted.is_empty() || wanted.contains(&row.event_id))
+            .map(SignalRef::from_summary)
+            .collect())
     }
 }
 

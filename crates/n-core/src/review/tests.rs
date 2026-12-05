@@ -1093,6 +1093,47 @@ async fn filters_sort_counts_groups_snapshot_expiry_and_paging_share_one_populat
 }
 
 #[tokio::test]
+async fn metadata_cache_follows_revision_and_snapshot_signals_keep_identity() {
+    use sea_orm::ConnectionTrait;
+    let db = db().await;
+    let all = seed_summaries(&db, 6).await;
+    let engine = ReviewEngine::new(db.clone());
+    let first = engine.metadata().await.unwrap();
+    assert_eq!(first.coverage["published_signals"], 6);
+    // 同一修订号命中缓存，不重新解析摘要。
+    let cached = engine.metadata().await.unwrap();
+    assert_eq!(cached.revision, first.revision);
+    assert_eq!(cached.coverage, first.coverage);
+    db.execute(store::sql(
+        "UPDATE review_state SET revision=revision+1 WHERE id=1",
+        vec![],
+    ))
+    .await
+    .unwrap();
+    let bumped = engine.metadata().await.unwrap();
+    assert_eq!(bumped.revision, first.revision + 1);
+
+    let response = engine.query("owner", ReviewQuery::default()).await.unwrap();
+    let signals = engine
+        .snapshot_signals("owner", &response.page.snapshot_id, &[all[0].event_id])
+        .await
+        .unwrap();
+    assert_eq!(signals.len(), 1);
+    assert_eq!(signals[0].event_id, all[0].event_id);
+    assert_eq!(signals[0].symbol, all[0].symbol);
+    assert_eq!(signals[0].direction, all[0].direction);
+    assert_eq!(signals[0].warning_ts, all[0].warning_ts);
+    assert_eq!(signals[0].entry_score, Some(4.));
+    // 空 event_ids 表示快照内全部去重信号。
+    let all_signals = engine
+        .snapshot_signals("owner", &response.page.snapshot_id, &[])
+        .await
+        .unwrap();
+    assert_eq!(all_signals.len(), response.page.total);
+    assert!(all_signals.iter().all(|s| s.event_id > 0));
+}
+
+#[tokio::test]
 async fn published_outcome_filter_uses_only_closed_net_results() {
     let db = db().await;
     let all = seed_summaries(&db, 40).await;

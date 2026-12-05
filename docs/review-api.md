@@ -19,10 +19,23 @@
 | `POST /review/aggregate` | `ReviewAggregateRequest` → `ReviewAggregateResponse` |
 | `GET /review/signals/{id}/detail?version={result_version}` | `ReviewResultDetail`；有版本时精确读取该不可变结果；省略版本时解析该事件当前已发布结果，无发布结果返回404 |
 | `GET /review/signals/{id}/holding?version={result_version}&cursor=0&limit=100` | `ReviewHoldingPage`，版本必填 |
+| `GET /review/signals/{id}/instances?refresh=false` | `ReviewSignalInstances`；单信号在各策略实例的开仓/未开仓、原因与全周期 |
+| `POST /review/instances/batch` | `ReviewInstanceBatchRequest`（≤200 条）→ `ReviewInstanceBatchResponse`；列表徽标批量查询 |
+| `POST /review/instances/summary` | `ReviewInstanceSummaryRequest` → `ReviewInstanceSummaryResponse`；按快照内信号聚合逐实例表现 |
 | `POST /review/rebuild` | `{"symbols":["RB0","SA0"]}`；空对象表示全部；202 + `ReviewJob` |
 | `GET /review/jobs/{id}` | 管理员读取 `ReviewJob` |
 
-完整协议在 `crates/n-protocol/src/review.rs`，TypeScript 镜像在 `src/types/review.ts`。`src/services/api.ts` 提供 `reviewMetadata/Query/Items/Aggregate/Detail/Holding/Rebuild/Job`，对应同名 snake_case 桌面命令；`onReviewChanged` 订阅轻量变化通知。
+完整协议在 `crates/n-protocol/src/review.rs`，TypeScript 镜像在 `src/types/review.ts`。`src/services/api.ts` 提供 `reviewMetadata/Query/Items/Aggregate/Detail/Holding/Rebuild/Job`，以及 `reviewSignalInstances/reviewInstancesBatch/reviewInstancesSummary`，对应同名 snake_case 桌面命令；`onReviewChanged` 订阅轻量变化通知。
+
+## 信号 × 策略实例
+
+实例轨迹只读，不写交易库、不迁移、不改交易规则。服务端按 `event_id` 汇总各实例的 `conditions / positions / history / entry_decisions / strategy_states`，结果缓存 45 秒；`refresh=true` 强制重建。
+
+- `status`：`opened`（已平仓）、`holding`（持仓中）、`conditional`（条件单等待/已触发待成交）、`rejected`（策略或执行拒绝）、`expired`（条件到期/失效）、`not_routed`（未进入该实例）、`unknown`。
+- `reason_source`：`trade/position/condition/decision` 为实例侧有据可查；`inferred` 表示没有记录，只能按实例创建时间、实盘接入时间、暂停状态或评分门槛推断，UI 必须显式标注“推断”。`none` 表示不适用。
+- `timeline` 按“信号 → 策略评估 → 条件单 → 触发 → 成交 → 持仓 → 平仓 → 终态”给出节点，最多 12 个；`r_multiple` 为实例实际成交的 R，`pnl_amount` 为实际人民币盈亏，均与复盘模拟口径分开。
+- `available=false` 表示服务端没有实例管理器（例如纯本地模式），客户端应展示“实例对照不可用”，不要当作错误。
+- 批量接口按 `event_id` 返回逐实例简要状态；聚合接口的 `event_ids` 为空表示快照内全部信号，最多 20000 个。
 
 3.0.4摘要新增 `plan`（计划入场、初始止损、原始参考目标、计划风险、到S1空间R）、模拟开平价格、评分解释及带精度/上下界的 `mfe`/`mae`。查询响应新增所选评分指标的全匹配 `scored`/`unscored` 覆盖计数。分页和详情必须沿用同一快照及真实结果版本，profile不是result_version。
 

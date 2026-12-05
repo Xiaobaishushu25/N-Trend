@@ -54,6 +54,8 @@ pub struct ReviewEngine {
     pub(crate) worker: Mutex<()>,
     query_slots: tokio::sync::Semaphore,
     snapshots: Mutex<HashMap<String, Arc<Snapshot>>>,
+    /// 复盘修订号 + 元数据；修订号不变时不再重解析全部摘要。
+    metadata_cache: Mutex<Option<(i64, Arc<ReviewMetadata>)>>,
 }
 impl ReviewEngine {
     pub fn new(db: DatabaseConnection) -> Self {
@@ -62,6 +64,7 @@ impl ReviewEngine {
             worker: Mutex::new(()),
             query_slots: tokio::sync::Semaphore::new(4),
             snapshots: Mutex::new(HashMap::new()),
+            metadata_cache: Mutex::new(None),
         }
     }
     async fn snapshot(&self, owner: &str, id: &str) -> Result<Arc<Snapshot>> {
