@@ -94,7 +94,7 @@ const metricLabel = computed(
 )
 const metric = computed(() => published.browserFilters.qualityMetric || 'quality_v2')
 const scoreDigits = computed(() => (metric.value === 'old' ? 1 : 0))
-const highScore = computed(() => (metric.value === 'old' ? 3.5 : 70))
+const highScore = computed(() => (metric.value === 'old' ? 3.5 : metric.value === 'v3_clean' ? 50 : 70))
 
 function fmtPrice(value: number | null | undefined): string {
   if (value == null || !Number.isFinite(value)) return '—'

@@ -867,6 +867,8 @@ async fn seed_summaries(db: &sea_orm::DatabaseConnection, n: usize) -> Vec<Revie
                 ("quality_v2".into(), score),
                 ("a_score".into(), score),
                 ("b_score".into(), score),
+                // V3-Clean 与 quality_v2 反相关，确保筛选/排序确实走新 metric。
+                ("v3_clean".into(), score.map(|v| 100. - v)),
             ]),
             score_status: if score.is_some() {
                 "ok"
@@ -1090,6 +1092,50 @@ async fn filters_sort_counts_groups_snapshot_expiry_and_paging_share_one_populat
             .code,
         "SNAPSHOT_EXPIRED"
     );
+}
+
+#[tokio::test]
+async fn v3_clean_filter_sort_and_score_status_use_json_scores() {
+    let db = db().await;
+    let all = seed_summaries(&db, 40).await;
+    let engine = ReviewEngine::new(db);
+    let mut q = ReviewQuery::default();
+    q.filters.sample_scope = Some("all".into());
+    q.filters.score_metric = Some("v3_clean".into());
+    q.filters.score_min = Some(60.);
+    q.filters.score_status = Some("scored".into());
+    q.page_size = Some(100);
+    let response = engine.query("device", q).await.unwrap();
+    let expected: Vec<_> = all
+        .iter()
+        .filter(|r| {
+            r.family_id == r.event_id
+                && r.scores["v3_clean"].is_some_and(|v| v >= 60.)
+        })
+        .collect();
+    assert_eq!(response.page.total, expected.len());
+    assert!(response.page.items.iter().all(|r| {
+        r.scores
+            .get("v3_clean")
+            .copied()
+            .flatten()
+            .is_some_and(|v| v >= 60.)
+    }));
+
+    // 按 v3_clean 排序时，顺序应与该列一致，而不是 quality_v2。
+    let mut q = ReviewQuery::default();
+    q.filters.sample_scope = Some("all".into());
+    q.filters.score_metric = Some("v3_clean".into());
+    q.sort_by = Some("score".into());
+    q.page_size = Some(100);
+    let sorted = engine.query("device", q).await.unwrap();
+    let values: Vec<f64> = sorted
+        .page
+        .items
+        .iter()
+        .filter_map(|r| r.scores.get("v3_clean").copied().flatten())
+        .collect();
+    assert!(values.windows(2).all(|w| w[0] >= w[1]), "v3_clean 排序应降序");
 }
 
 #[tokio::test]

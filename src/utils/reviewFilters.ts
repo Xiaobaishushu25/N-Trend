@@ -5,6 +5,7 @@ export const reviewScoreOptions: { label: string; value: ReviewScoreMetric }[] =
   { label: 'v2 形态 · 候选', value: 'morphology_v2' },
   { label: 'v1 综合', value: 'quality_v1' },
   { label: 'v1 形态', value: 'morphology_v1' },
+  { label: 'V3-Clean 综合', value: 'v3_clean' },
   { label: '旧入场分（0～5）', value: 'old' },
 ]
 export function defaultReviewFilters(): RecentOutcomeFilters {

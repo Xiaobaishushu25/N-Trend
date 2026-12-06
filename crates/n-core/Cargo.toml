@@ -54,5 +54,9 @@ name = "signal-quality"
 path = "src/quality/cli.rs"
 
 [[bin]]
+name = "backfill-v3-clean"
+path = "src/bin/backfill-v3-clean.rs"
+
+[[bin]]
 name = "n-signal-worker"
 path = "src/bin/n_signal_worker.rs"

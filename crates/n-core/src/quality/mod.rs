@@ -8,6 +8,8 @@ pub mod research;
 pub mod review;
 pub mod score_scan;
 pub(crate) mod score_v3;
+/// 供同 crate 的离线工具（如回填 bin）调用，保持 display-only 口径一致。
+pub use score_v3::score as score_v3_clean;
 pub mod store;
 pub mod structure;
 pub mod structure_study;

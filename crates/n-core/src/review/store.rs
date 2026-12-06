@@ -1386,7 +1386,7 @@ pub fn build_batch_filtered(
                 .unwrap_or("historical_rebuild")
         };
         let window = crate::quality::review::warning_window(&event, &bars, &rules);
-        let quality = crate::quality::evaluate(
+        let mut quality = crate::quality::evaluate(
             &event,
             window,
             tick.unwrap_or(0.),
@@ -1394,6 +1394,13 @@ pub fn build_batch_filtered(
             "review_recompute",
             &rules,
         );
+        // V3 是后补的展示口径；复盘构建时就算好，保证落库的评价与 summary 都带 v3_clean。
+        quality.v3 = Some(crate::quality::score_v3::score(&quality));
+        let v3_clean = quality
+            .v3
+            .as_ref()
+            .and_then(|v3| v3.v3_clean)
+            .filter(|v| v.is_finite());
         let candidate = crate::quality::review::score(&event, window, &quality, tick.unwrap_or(0.));
         let scores = BTreeMap::from([
             (
@@ -1424,6 +1431,7 @@ pub fn build_batch_filtered(
                 "b_score".into(),
                 candidate.b_score.filter(|v| v.is_finite()),
             ),
+            ("v3_clean".into(), v3_clean),
         ]);
         let policy = replay::EligibilityPolicy::ObserveAll;
         let start = raw.partition_point(|b| b.datetime < event.warning_ts);

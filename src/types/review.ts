@@ -1,7 +1,7 @@
 /** New fixed-one-lot review API; mirrors n-protocol/src/review.rs. */
 import type { SignalQualityDto, ReviewScoreDto } from '../types'
 
-export type ReviewScoreMetric = 'old' | 'quality_v1' | 'morphology_v1' | 'quality_v2' | 'morphology_v2' | 'a_score' | 'b_score'
+export type ReviewScoreMetric = 'old' | 'quality_v1' | 'morphology_v1' | 'quality_v2' | 'morphology_v2' | 'a_score' | 'b_score' | 'v3_clean'
 export interface ReviewSession { start: string; end: string }
 export interface ReviewFiltersV2 {
   symbols?: string[]; directions?: ('up' | 'down')[]; levels?: string[]; grades?: string[]

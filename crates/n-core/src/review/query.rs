@@ -16,7 +16,18 @@ pub(crate) const SCORES: &[&str] = &[
     "morphology_v2",
     "a_score",
     "b_score",
+    "v3_clean",
 ];
+/// 评分字段的 SQL 表达式。v3_clean 是后补的展示分，存在 summary_json.scores 里，
+/// 用 json_extract 读取；其余分数在 review_current 上有 generated 列。
+fn score_expr(metric: &str) -> String {
+    if metric == "v3_clean" {
+        "json_extract(r.summary_json,'$.scores.v3_clean')".into()
+    } else {
+        format!("r.{metric}")
+    }
+}
+
 pub(crate) const DIMENSIONS: &[&str] = &[
     "score_band",
     "a_score_band",
@@ -237,15 +248,16 @@ pub(crate) fn selection(q: &ReviewQuery) -> (String, Vec<sea_orm::Value>) {
             }
         }
     }
+    let score_column = score_expr(metric);
     for (value, op) in [(f.score_min, ">="), (f.score_max, "<=")] {
         if let Some(v) = value {
-            conditions.push(format!("r.{metric}{op}?"));
+            conditions.push(format!("{score_column}{op}?"));
             values.push(v.into());
         }
     }
     match f.score_status.as_deref() {
-        Some("scored") => conditions.push(format!("r.{metric} IS NOT NULL")),
-        Some("unscored") => conditions.push(format!("r.{metric} IS NULL")),
+        Some("scored") => conditions.push(format!("{score_column} IS NOT NULL")),
+        Some("unscored") => conditions.push(format!("{score_column} IS NULL")),
         _ => {}
     }
     for (v, op) in [(&f.time_start, ">="), (&f.time_end, "<")] {
@@ -265,22 +277,22 @@ pub(crate) fn selection(q: &ReviewQuery) -> (String, Vec<sea_orm::Value>) {
         }
         conditions.push(format!("({})", sessions.join(" OR ")));
     }
-    let column = match q.sort_by.as_deref().unwrap_or("time") {
-        "score" => metric,
-        "time" => time,
-        x => x,
+    let (column_expr, is_time) = match q.sort_by.as_deref().unwrap_or("time") {
+        "score" => (score_expr(metric), false),
+        "time" => (format!("r.{time}"), true),
+        x => (format!("r.{x}"), x == "warning_ts"),
     };
     let order = if q.descending.unwrap_or(true) {
         "DESC"
     } else {
         "ASC"
     };
-    let null_order = if column == "warning_ts" {
+    let null_order = if is_time {
         String::new()
     } else {
-        format!("r.{column} IS NULL,")
+        format!("{column_expr} IS NULL,")
     };
-    (format!("SELECT r.summary_json FROM review_current r WHERE {} ORDER BY {null_order}r.{column} {order},r.event_id DESC",conditions.join(" AND ")),values)
+    (format!("SELECT r.summary_json FROM review_current r WHERE {} ORDER BY {null_order}{column_expr} {order},r.event_id DESC",conditions.join(" AND ")),values)
 }
 
 impl ReviewEngine {

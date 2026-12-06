@@ -37,7 +37,7 @@ const PROFILE: Profile = Profile {
     v3_two_factor_weights: [0., 0.5, 0.5, 0.],
 };
 
-pub(crate) fn score(quality: &SignalQualityDto) -> V3ScoreDto {
+pub fn score(quality: &SignalQualityDto) -> V3ScoreDto {
     let valid_score = |value: Option<f64>| {
         value
             .filter(|x| (-1e-9..=100. + 1e-9).contains(x))

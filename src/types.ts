@@ -727,7 +727,7 @@ export interface RecentOutcomeFilters {
   pageSize?: number
 }
 
-export type ReviewScoreMetric = 'old' | 'quality_v1' | 'morphology_v1' | 'quality_v2' | 'morphology_v2'
+export type ReviewScoreMetric = 'old' | 'quality_v1' | 'morphology_v1' | 'quality_v2' | 'morphology_v2' | 'a_score' | 'b_score' | 'v3_clean'
 export interface ReviewScoreDto {
   candidate_version: string
   status: string
