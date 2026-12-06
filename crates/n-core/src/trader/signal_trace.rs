@@ -472,26 +472,41 @@ fn summarize(
     aggregate
 }
 
-fn trade_pnl_amount(trade: &TradeLite, condition: Option<&ConditionLite>, symbol: &str) -> f64 {
-    // 旧记录可能只写了点数；有乘数时补算金额，但真实 0 点仍保留 0。
-    if trade.pnl_amount.abs() < 1e-9 && trade.pnl_points.abs() > 1e-9 {
-        let multiplier = condition
-            .and_then(|c| c.evidence.get("multiplier"))
-            .and_then(Value::as_f64)
-            .filter(|v| v.is_finite() && *v > 0.0)
-            .or_else(|| {
-                let prefix = crate::session::SessionCalendar::contract_prefix(symbol);
-                crate::precision::DEFAULT_MULTIPLIERS
-                    .iter()
-                    .find(|(k, _)| k.eq_ignore_ascii_case(&prefix))
-                    .map(|(_, v)| *v)
-            });
-        multiplier
-            .map(|m| trade.pnl_points * m * (trade.volume.max(1) as f64))
-            .unwrap_or(0.0)
-    } else {
-        trade.pnl_amount
+fn trade_pnl_amount(
+    trade: &TradeLite,
+    condition: Option<&ConditionLite>,
+    symbol: &str,
+    direction: &str,
+) -> f64 {
+    if trade.pnl_amount.abs() >= 1e-9 {
+        return trade.pnl_amount;
     }
+    let multiplier = condition
+        .and_then(|c| c.evidence.get("multiplier"))
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .or_else(|| {
+            let prefix = crate::session::SessionCalendar::contract_prefix(symbol);
+            crate::precision::DEFAULT_MULTIPLIERS
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(&prefix))
+                .map(|(_, v)| *v)
+        });
+    let Some(mult) = multiplier else {
+        return 0.0;
+    };
+    let vol = trade.volume.max(1) as f64;
+    if trade.pnl_points.abs() > 1e-9 {
+        return trade.pnl_points * mult * vol;
+    }
+    if trade.fill_price > 0.0 && trade.exit_price > 0.0 {
+        let dir = if direction == "down" { -1.0 } else { 1.0 };
+        let pts = (trade.exit_price - trade.fill_price) * dir;
+        if pts.abs() > 1e-9 {
+            return pts * mult * vol;
+        }
+    }
+    0.0
 }
 
 /// 单个实盘实例在指定信号集合下的完整总览统计、权益曲线与多维分组。
@@ -548,7 +563,12 @@ pub(crate) async fn signal_trace_overview(
                 Some(trade.exit_reason.clone())
             };
             net_r = Some(trade.r_multiple).filter(|v| v.is_finite());
-            let amount = trade_pnl_amount(trade, class.condition.as_ref(), &signal.symbol);
+            let amount = trade_pnl_amount(
+                trade,
+                class.condition.as_ref(),
+                &signal.symbol,
+                &signal.direction,
+            );
             net_amount = Some(amount).filter(|v| v.is_finite());
             bars_held = trade.bars_held;
         } else if let Some(pos) = &class.position {
@@ -1357,7 +1377,9 @@ fn trace_one(
     let pnl_points = trade
         .map(|trade| trade.pnl_points)
         .or_else(|| position.and_then(|position| position.pnl_points));
-    let pnl_amount = trade.map(|trade| trade_pnl_amount(trade, condition, &signal.symbol));
+    let pnl_amount = trade.map(|trade| {
+        trade_pnl_amount(trade, condition, &signal.symbol, &signal.direction)
+    });
     let bars_held = trade
         .map(|trade| trade.bars_held)
         .or_else(|| position.map(|position| position.bars_held));
