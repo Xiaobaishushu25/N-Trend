@@ -32,6 +32,8 @@ fn signal() -> Value {
         "tick_size": 1.,
         "multiplier": 10.,
         "entry_score": 1.5,
+        "grade": "A级",
+        "s1_atr20": 3.0,
         "v3_clean": 42.0,
         "warning_context": {
             "as_of": "2026-11-12 09:15:00",
@@ -149,7 +151,8 @@ fn registry_preset_is_paired_and_invalid_parameters_are_rejected() {
     assert_eq!(preset()["id"], ID);
     assert_eq!(d.parameters["max_lots"], 1);
     assert_eq!(d.parameters["min_v3_clean"], 38.0);
-    assert_eq!(d.parameters["min_net_rr"], 1.0);
+    assert_eq!(d.parameters["min_net_rr"], 0.6);
+    assert!(d.parameters.get("min_atr_pct").is_none());
     assert_eq!(d.parameters["max_target_atr"], 3.5);
     assert_eq!(d.parameters["no_follow_stop_r"], -0.6);
     assert_eq!(d.parameters["s1_lock_ratio"], 0.7);
@@ -285,9 +288,9 @@ fn accepts_all_varieties_without_core8_and_enforces_rr_target_atr_and_budget() {
     assert_eq!(plan.symbol, "RB0");
     assert_eq!(plan.requested_volume, 1);
 
-    // min_net_rr = 1.0 rejects borderline sub-1.0 net RR (20 gross profit / 20 risk minus fee < 1.0).
+    // V2 min_net_rr = 0.6 rejects a plan whose fee-adjusted RR is below 0.6.
     let mut low_rr = signal();
-    low_rr["target"] = json!(1020.);
+    low_rr["target"] = json!(1015.);
     let (actions, decision) = signal_decision(&strategy, low_rr);
     assert!(actions.is_empty());
     assert_eq!(decision["reason"], "filtered_net_rr_plan");
@@ -322,57 +325,36 @@ fn accepts_all_varieties_without_core8_and_enforces_rr_target_atr_and_budget() {
 }
 
 #[test]
-fn atr_pct_floor_rejects_low_volatility_signal_and_keeps_high_volatility_one() {
-    let mut p = P4Parameters::reference_snapshot();
-    p.min_atr_pct = 0.0025;
-    p.fees.products.insert(
-        "PB".into(),
-        serde_json::from_value(json!({"roundtrip_fixed_yuan_per_lot":0.})).unwrap(),
-    );
-    let strategy = P4Strategy::new(p).unwrap();
+fn grade_and_s1_atr20_pct_gates_are_frozen_in_v2() {
+    let strategy = P4Strategy::new(parameters()).unwrap();
 
-    // Same geometry, only ATR differs: entry 1000、target +2.5、stop -2、tick 0.1。
-    // atr14 0.8 => ATR% 0.08% < 0.25%，但 target_atr 只有 3.13，说明这条不是目标上限的重复。
+    let mut grade_c = signal();
+    grade_c["grade"] = json!("C级");
+    let (actions, decision) = signal_decision(&strategy, grade_c);
+    assert!(actions.is_empty());
+    assert_eq!(decision["reason"], "grade_not_allowed");
+
+    // Same geometry and warning ATR14, only the S1-point ATR20 factor differs.
     let mut low = signal();
-    low["entry"] = json!(1000.);
-    low["stop"] = json!(998.);
-    low["target"] = json!(1002.5);
-    low["risk"] = json!(2.);
-    low["tick_size"] = json!(0.1);
-    low["warning_context"]["atr14"] = json!(0.8);
-    let (actions, decision) = signal_decision(&strategy, low.clone());
-    assert!(actions.is_empty(), "low ATR% must be rejected: {decision}");
-    assert_eq!(decision["reason"], "atr_pct_below_min");
-    assert!((decision["values"]["atr_pct"].as_f64().unwrap() - 0.0008).abs() < 1e-9);
-    assert!((decision["values"]["min_atr_pct"].as_f64().unwrap() - 0.0025).abs() < 1e-12);
+    low["s1_atr20"] = json!(2.99);
+    let (actions, decision) = signal_decision(&strategy, low);
+    assert!(actions.is_empty());
+    assert_eq!(decision["reason"], "s1_atr_pct_below_min");
+    assert!((decision["values"]["s1_atr_pct"].as_f64().unwrap() - 0.00299).abs() < 1e-12);
+    assert_eq!(decision["values"]["min_s1_atr_pct"], 0.003);
 
-    // atr14 3.0 => ATR% 0.30% >= 0.25%，同一笔单应当放行。
     let mut high = signal();
-    high["entry"] = json!(1000.);
-    high["stop"] = json!(998.);
-    high["target"] = json!(1002.5);
-    high["risk"] = json!(2.);
-    high["tick_size"] = json!(0.1);
-    high["warning_context"]["atr14"] = json!(3.0);
+    high["s1_atr20"] = json!(3.0);
     let (actions, decision) = signal_decision(&strategy, high);
     match actions.as_slice() {
         [TradeIntent::Open(plan)] => {
             assert_eq!(plan.requested_volume, 1);
-            assert!((plan.evidence["p4"]["atr_pct"].as_f64().unwrap() - 0.003).abs() < 1e-9);
+            assert_eq!(plan.evidence["candidate"]["s1_atr20"], 3.0);
+            assert!(plan.evidence["p4"].get("atr_pct").is_none());
+            assert!(plan.evidence["p4"].get("min_atr_pct").is_none());
         }
         other => panic!("expected open plan, got {other:?}, decision={decision}"),
     }
-
-    // 门槛设为 0 即关闭。
-    let mut off = P4Parameters::reference_snapshot();
-    off.min_atr_pct = 0.;
-    off.fees.products.insert(
-        "PB".into(),
-        serde_json::from_value(json!({"roundtrip_fixed_yuan_per_lot":0.})).unwrap(),
-    );
-    let open = P4Strategy::new(off).unwrap();
-    let (actions, _) = signal_decision(&open, low);
-    assert!(matches!(actions.as_slice(), [TradeIntent::Open(_)]));
 }
 
 #[test]
@@ -596,29 +578,4 @@ fn contract_expiry_and_delivery_month_guards_enforce_cutoffs() {
         strategy.guard().contract_block("pb2611", before),
         Some("delivery_month")
     );
-}
-
-#[test]
-fn trend_mode_admits_near_s1_only_when_daily_trend_aligned() {
-    let strategy = P4Strategy::new(parameters()).unwrap();
-    let trend = |close: f64| json!({"daily_trend": {"as_of": "2026-11-11", "close": close, "ma20": 1050., "high20": 1095., "low20": 900.}});
-
-    // 近 S1（目标 +10、风险 20，净 RR≈0.45）且日线创新高：走趋势延续。
-    let mut aligned = signal();
-    aligned["target"] = json!(1010.);
-    aligned["source_evidence"] = trend(1090.);
-    let plan = make_plan(aligned);
-    assert_eq!(plan.evidence["p4"]["exit_mode"], "trend");
-    assert!(plan.evidence["p4"]["net_rr"].as_f64().unwrap() < 1.);
-    assert_eq!(plan.target_price, Some(1010.));
-    let p = position(false);
-    assert_eq!(P4Exit.target_on_fill(&p, &plan), Some(p.fill_price));
-
-    // 同一笔单但日线不在强势一侧：仍按净空间拒绝。
-    let mut against = signal();
-    against["target"] = json!(1010.);
-    against["source_evidence"] = trend(1000.);
-    let (actions, decision) = signal_decision(&strategy, against);
-    assert!(actions.is_empty());
-    assert_eq!(decision["reason"], "filtered_net_rr_plan");
 }

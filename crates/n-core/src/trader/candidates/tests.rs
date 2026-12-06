@@ -837,6 +837,32 @@ fn p2_v2_definitions_and_registry() {
 }
 
 #[test]
+fn p2_v3_lowers_only_score_and_net_rr_without_new_quality_filters() {
+    let p = parameters();
+    let def = definition_v3(P2, p.clone());
+    assert_eq!(def.code_version, CODE_VERSION_3);
+    assert!(validate_definition(&def).is_ok());
+    let strategy = CandidateStrategy::for_version(p, CODE_VERSION_3).unwrap();
+
+    let mut accepted = signal();
+    accepted["entry_score"] = json!(2.5);
+    accepted["grade"] = json!("C级");
+    accepted.as_object_mut().unwrap().remove("s1_atr20");
+    // Fee-adjusted RR is about 0.64: V3 admits it while V2 (RR>=1) does not.
+    accepted["target"] = json!(1017.);
+    assert_eq!(plan(&strategy, accepted.clone()).requested_volume, 1);
+    assert_eq!(
+        rejection(&CandidateStrategy::v2(parameters()).unwrap(), accepted),
+        "filtered_net_rr_plan"
+    );
+
+    let mut below = signal();
+    below["entry_score"] = json!(2.5);
+    below["target"] = json!(1015.);
+    assert_eq!(rejection(&strategy, below), "filtered_net_rr_plan");
+}
+
+#[test]
 fn daily_trend_uses_only_completed_prior_sessions() {
     let mut bars = Vec::new();
     for day in 1..=21 {

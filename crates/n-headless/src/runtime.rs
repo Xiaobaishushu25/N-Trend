@@ -634,6 +634,13 @@ pub async fn register_execution_signals(
                     signal.s1_price,
                 )
             });
+        // 冻结在 S1 拐点可得的 15m ATR20（SMA(TR), rollover-aware），避免以后重算口径漂移。
+        let s1_atr20 = n_core::analyze::model::DT::from_bar_ts(&signal.s1_ts)
+            .filter(|s1| *s1 < warning_time)
+            .and_then(|s1| bars.binary_search_by_key(&s1, |bar| bar.dt).ok())
+            .and_then(|i| {
+                n_core::analyze::indicators::atr(bars, n_core::analyze::model::ATR_PERIOD)[i]
+            });
         let quality = quality_by_event.get(&signal.id);
         let v3_clean = quality.and_then(|q| q.v3.as_ref().and_then(|v| v.v3_clean));
         for target in &targets {
@@ -647,6 +654,7 @@ pub async fn register_execution_signals(
             }
             let mut payload = serde_json::to_value(signal).unwrap_or_default();
             payload["s1_wick_ratio"] = serde_json::json!(s1_wick_ratio);
+            payload["s1_atr20"] = serde_json::json!(s1_atr20);
             if let Some(v3) = v3_clean {
                 payload["v3_clean"] = serde_json::json!(v3);
             }

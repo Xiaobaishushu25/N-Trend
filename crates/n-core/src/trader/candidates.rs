@@ -18,6 +18,7 @@ use std::{
 pub const P2: &str = "n_p2";
 pub const CODE_VERSION: &str = "1";
 pub const CODE_VERSION_2: &str = "2";
+pub const CODE_VERSION_3: &str = "3";
 pub const EXECUTION_VERSION: &str = "candidate-book-v1";
 pub const ONE_LOT: &str = "candidate_one_lot_v1";
 
@@ -493,6 +494,10 @@ struct Snapshot {
     tick: f64,
     multiplier: f64,
     score: f64,
+    #[serde(default)]
+    grade: String,
+    #[serde(default)]
+    s1_atr20: f64,
     atr14: f64,
     fees: Fees,
     fee_version: String,
@@ -603,6 +608,8 @@ pub struct CandidateStrategy {
     score_rule: ScoreRule,
     min_risk_atr: f64,
     min_net_rr: f64,
+    require_grade_ab: bool,
+    min_s1_atr_pct: f64,
     no_follow_mode: NoFollowMode,
     weekend_exit_lead_seconds: i64,
     #[cfg(test)]
@@ -615,10 +622,14 @@ impl CandidateStrategy {
     pub fn v2(parameters: Parameters) -> Result<Self> {
         Self::with_min_score(parameters, 2.5)
     }
+    pub fn v3(parameters: Parameters) -> Result<Self> {
+        Self::with_min_score(parameters, 2.5)?.with_min_net_rr(0.6)
+    }
     pub fn for_version(parameters: Parameters, version: &str) -> Result<Self> {
         match version {
             CODE_VERSION => Self::new(parameters),
             CODE_VERSION_2 => Self::v2(parameters),
+            CODE_VERSION_3 => Self::v3(parameters),
             _ => anyhow::bail!("未知的 P2 代码版本: {version}"),
         }
     }
@@ -629,6 +640,8 @@ impl CandidateStrategy {
             score_rule: ScoreRule::LegacyMin(min_score),
             min_risk_atr: 0.75,
             min_net_rr: 1.,
+            require_grade_ab: false,
+            min_s1_atr_pct: 0.,
             no_follow_mode: NoFollowMode::Close,
             weekend_exit_lead_seconds: DEFAULT_WEEKEND_LEAD_SECONDS,
             #[cfg(test)]
@@ -646,6 +659,8 @@ impl CandidateStrategy {
             score_rule: ScoreRule::V3CleanMin(min_v3_clean),
             min_risk_atr: 0.75,
             min_net_rr: 1.,
+            require_grade_ab: false,
+            min_s1_atr_pct: 0.,
             no_follow_mode: NoFollowMode::Close,
             weekend_exit_lead_seconds: DEFAULT_WEEKEND_LEAD_SECONDS,
             #[cfg(test)]
@@ -663,6 +678,18 @@ impl CandidateStrategy {
             "净盈亏比门槛必须为正有限数"
         );
         self.min_net_rr = min_net_rr;
+        Ok(self)
+    }
+    fn with_grade_ab(mut self) -> Self {
+        self.require_grade_ab = true;
+        self
+    }
+    fn with_min_s1_atr_pct(mut self, min_s1_atr_pct: f64) -> Result<Self> {
+        ensure!(
+            min_s1_atr_pct.is_finite() && min_s1_atr_pct > 0. && min_s1_atr_pct < 0.05,
+            "S1 ATR20/入场价门槛必须在 (0, 0.05) 区间"
+        );
+        self.min_s1_atr_pct = min_s1_atr_pct;
         Ok(self)
     }
     fn with_soft_no_follow(mut self, stop_r: f64) -> Result<Self> {
@@ -796,6 +823,11 @@ impl CandidateStrategy {
                 tick,
                 multiplier,
                 score,
+                grade: p["grade"].as_str().unwrap_or("").to_string(),
+                s1_atr20: p["s1_atr20"]
+                    .as_f64()
+                    .filter(|v| v.is_finite() && *v > 0.)
+                    .unwrap_or(0.),
                 atr14: atr,
                 fees,
                 fee_version: self.parameters.fees.id.clone(),
@@ -822,8 +854,20 @@ impl CandidateStrategy {
                 Some(_) => None,
             },
         };
+        let grade_allowed = matches!(s.grade.as_str(), "A级" | "B级" | "A" | "B");
+        let s1_atr_pct = if s.entry > 0. {
+            s.s1_atr20 / s.entry
+        } else {
+            0.
+        };
         let reason = if let Some(reason) = score_reason {
             Some(reason)
+        } else if self.require_grade_ab && !grade_allowed {
+            Some("grade_not_allowed")
+        } else if self.min_s1_atr_pct > 0. && s.s1_atr20 <= 0. {
+            Some("s1_atr20_unavailable")
+        } else if self.min_s1_atr_pct > 0. && s1_atr_pct + 1e-12 < self.min_s1_atr_pct {
+            Some("s1_atr_pct_below_min")
         } else if s.risk / s.tick + 1e-6 < 10. {
             Some("risk_ticks_below_min")
         } else if friction > 0.20 * s.risk * s.multiplier + 1e-7 {
@@ -846,6 +890,11 @@ impl CandidateStrategy {
             "risk_atr":s.risk/s.atr14,
             "min_risk_atr":self.min_risk_atr,"max_risk_atr":2.5,
             "min_net_rr":self.min_net_rr,"planned_net_rr":net_reward/net_loss});
+        values["grade"] = json!(s.grade);
+        values["require_grade_ab"] = json!(self.require_grade_ab);
+        values["s1_atr20"] = json!(s.s1_atr20);
+        values["s1_atr_pct"] = json!(s1_atr_pct);
+        values["min_s1_atr_pct"] = json!(self.min_s1_atr_pct);
         match self.score_rule {
             ScoreRule::LegacyMin(min_score) => {
                 values["min_score"] = json!(min_score);
@@ -1284,6 +1333,9 @@ pub fn definition(id: &str, parameters: Parameters) -> StrategyDefinition {
 pub fn definition_v2(id: &str, parameters: Parameters) -> StrategyDefinition {
     definition_for_version(id, CODE_VERSION_2, parameters)
 }
+pub fn definition_v3(id: &str, parameters: Parameters) -> StrategyDefinition {
+    definition_for_version(id, CODE_VERSION_3, parameters)
+}
 pub fn definition_for_version(
     id: &str,
     version: &str,
@@ -1301,7 +1353,7 @@ pub fn definition_for_version(
 pub fn validate_definition(d: &StrategyDefinition) -> Result<()> {
     if d.strategy_id == P2 {
         ensure!(
-            (d.code_version == CODE_VERSION || d.code_version == CODE_VERSION_2)
+            [CODE_VERSION, CODE_VERSION_2, CODE_VERSION_3].contains(&d.code_version.as_str())
                 && d.sizing_policy == ONE_LOT
                 && d.exit_policy == "p2_fixed_exit_v1",
             "P2必须使用对应固定目标退出和固定一手模块"
@@ -1310,7 +1362,7 @@ pub fn validate_definition(d: &StrategyDefinition) -> Result<()> {
     Ok(())
 }
 pub fn register(r: &mut StrategyRegistry) {
-    for version in [CODE_VERSION, CODE_VERSION_2] {
+    for version in [CODE_VERSION, CODE_VERSION_2, CODE_VERSION_3] {
         r.register_strategy(P2, version, move |p| {
             Ok(Box::new(CandidateStrategy::for_version(
                 serde_json::from_value(p.clone())?,
@@ -1332,6 +1384,11 @@ pub fn presets() -> Value {
             "id": "n_p2_v2",
             "label": "P2 V2 · 评分2.5准入 / 原S1目标",
             "definition": definition_v2(P2, Parameters::reference_snapshot())
+        },
+        {
+            "id": "n_p2_v3",
+            "label": "P2 V3 · 评分2.5 / 净RR 0.6 / 保留ATR14过滤",
+            "definition": definition_v3(P2, Parameters::reference_snapshot())
         }
     ])
 }

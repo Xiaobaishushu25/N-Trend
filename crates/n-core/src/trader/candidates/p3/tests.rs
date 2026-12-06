@@ -471,7 +471,7 @@ fn frozen_v1_definitions_keep_their_floor_and_fixed_rr_after_roundtrip() {
     altered_old.parameters["min_net_rr"] = json!(0.8);
     assert!(registry.validate(&altered_old).is_err());
     let mut unknown = current;
-    unknown.code_version = "5".into();
+    unknown.code_version = "6".into();
     assert!(registry.validate(&unknown).is_err());
     for bad in [0., -0.1, f64::NAN, f64::INFINITY] {
         let mut params = parameters();
@@ -481,12 +481,13 @@ fn frozen_v1_definitions_keep_their_floor_and_fixed_rr_after_roundtrip() {
 }
 
 #[test]
-fn v4_preset_and_registry_enforce_single_lot_fixed_exit_and_v3_admission() {
+fn v5_preset_and_registry_enforce_new_admission_and_single_lot_fixed_exit() {
     let registry = StrategyRegistry::default();
     let d: StrategyDefinition = serde_json::from_value(preset()["definition"].clone()).unwrap();
-    assert_eq!(d.code_version, V4);
+    assert_eq!(d.code_version, V5);
     assert_eq!(d.parameters["max_lots"], 1);
     assert_eq!(d.parameters["exit_mode"], "fixed_s1");
+    assert_eq!(d.parameters["min_net_rr"], 0.6);
     registry.validate(&d).unwrap();
     for (key, value) in [("max_lots", json!(2)), ("exit_mode", json!("hybrid_s1"))] {
         let mut invalid = d.clone();
@@ -495,11 +496,29 @@ fn v4_preset_and_registry_enforce_single_lot_fixed_exit_and_v3_admission() {
         assert!(registry.strategy(&invalid).is_err());
     }
     let mut payload = signal();
+    payload["grade"] = json!("A级");
+    payload["s1_atr20"] = json!(3.0);
     payload["target"] = json!(1106.);
     let strategy = registry.strategy(&d).unwrap();
     let (actions, decision) = signal_decision(strategy.as_ref(), payload);
     assert!(actions.is_empty());
     assert_eq!(decision["reason"], "target_atr_above_max");
+
+    let mut grade_c = signal();
+    grade_c["grade"] = json!("C级");
+    grade_c["s1_atr20"] = json!(3.0);
+    assert_eq!(
+        signal_decision(strategy.as_ref(), grade_c).1["reason"],
+        "grade_not_allowed"
+    );
+
+    let mut low_atr = signal();
+    low_atr["grade"] = json!("B级");
+    low_atr["s1_atr20"] = json!(2.99);
+    assert_eq!(
+        signal_decision(strategy.as_ref(), low_atr).1["reason"],
+        "s1_atr_pct_below_min"
+    );
 }
 
 #[test]

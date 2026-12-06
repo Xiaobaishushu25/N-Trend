@@ -120,6 +120,8 @@ async fn ordinary_timeout_keeps_confirmed_p4_fill() {
 
     let mut payload = signal("p4-timeout", false, 20., 40.);
     payload["v3_clean"] = json!(42.0);
+    payload["grade"] = json!("A级");
+    payload["s1_atr20"] = json!(3.0);
     send(&e, payload).await;
     quote(&e, 1000.).await;
     age(&e).await;
