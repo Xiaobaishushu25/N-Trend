@@ -135,3 +135,10 @@ export interface ReviewInstanceSummaryRequest { snapshot_id: string; event_ids?:
 export interface ReviewInstanceSummaryResponse {
   generated_at: string; available: boolean; total_signals: number; instances: ReviewInstanceAggregate[]
 }
+export interface ReviewInstanceOverviewRequest {
+  snapshot_id: string; instance_id: string; dimension?: string; refresh?: boolean
+}
+export interface ReviewInstanceOverviewResponse {
+  generated_at: string; available: boolean; instance_id: string; instance_name: string; strategy_id: string
+  total_signals: number; overview: ReviewStatistics; equity: ReviewEquityPoint[]; groups: Record<string, ReviewGroup[]>
+}

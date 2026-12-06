@@ -4,13 +4,12 @@ import { useRoute, useRouter } from 'vue-router'
 import { isTauri } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
 import { NButton, NIcon, NSelect } from 'naive-ui'
-import { AlertTriangle, Binary, ChartLine, Columns, List, Refresh } from '@vicons/tabler'
+import { AlertTriangle, Binary, ChartLine, List, Refresh } from '@vicons/tabler'
 import TitleBar from '../components/TitleBar.vue'
 import ReviewOverview from '../components/review/ReviewOverview.vue'
 import ReviewModelsPanel from '../components/review/ReviewModelsPanel.vue'
 import ReviewFilterBar from '../components/review/ReviewFilterBar.vue'
 import ReviewSignalTable from '../components/review/ReviewSignalTable.vue'
-import ReviewInstanceMatrix from '../components/review/ReviewInstanceMatrix.vue'
 import { usePublishedReviewStore } from '../stores/publishedReview'
 import { useReviewInstancesStore } from '../stores/reviewInstances'
 import { onReviewChanged } from '../services/api'
@@ -19,12 +18,11 @@ import { notify } from '../utils/notify'
 import type { RecentOutcomeFilters } from '../types'
 import { fmtNumber } from '../utils/format'
 
-type TabKey = 'overview' | 'signals' | 'instances' | 'models'
-const TABS: TabKey[] = ['overview', 'signals', 'instances', 'models']
+type TabKey = 'overview' | 'signals' | 'models'
+const TABS: TabKey[] = ['overview', 'signals', 'models']
 const TAB_ITEMS: { key: TabKey; label: string; icon: typeof ChartLine }[] = [
   { key: 'overview', label: '绩效总览', icon: ChartLine },
   { key: 'signals', label: '信号与票据', icon: List },
-  { key: 'instances', label: '实例对照', icon: Columns },
   { key: 'models', label: '模型诊断', icon: Binary },
 ]
 const LOT_OPTIONS = [1, 2, 5, 10].map((v) => ({ label: `${v} 手`, value: v }))
@@ -37,12 +35,17 @@ const tab = ref<TabKey>('overview')
 
 function readTab(): TabKey {
   const value = typeof route.query.tab === 'string' ? route.query.tab : ''
-  if (value === 'tickets') return 'signals'
+  if (value === 'tickets' || value === 'instances') return 'signals'
   return TABS.includes(value as TabKey) ? (value as TabKey) : 'overview'
 }
 
 function syncTab(value: TabKey | string) {
-  const next: TabKey = value === 'tickets' ? 'signals' : TABS.includes(value as TabKey) ? (value as TabKey) : 'overview'
+  const next: TabKey =
+    value === 'tickets' || value === 'instances'
+      ? 'signals'
+      : TABS.includes(value as TabKey)
+        ? (value as TabKey)
+        : 'overview'
   tab.value = next
   const query = { ...route.query }
   if (next === 'overview') delete query.tab
@@ -88,6 +91,8 @@ onMounted(async () => {
           published.updateBrowserFilterDraft({ states: ['closed', 'open'] })
           syncTab('signals')
           void published.loadReviewPage()
+        } else if (next === 'instances') {
+          syncTab('signals')
         } else if (next && TABS.includes(next as TabKey)) {
           syncTab(next)
         }
@@ -197,9 +202,6 @@ watch(() => route.query.tab, () => { tab.value = readTab() })
       </div>
       <div v-else-if="tab === 'signals'" class="rv-pane rv-pane-flush">
         <ReviewSignalTable />
-      </div>
-      <div v-else-if="tab === 'instances'" class="rv-pane">
-        <ReviewInstanceMatrix />
       </div>
       <div v-else class="rv-pane">
         <ReviewModelsPanel />

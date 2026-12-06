@@ -18,9 +18,13 @@ const props = withDefaults(
     loading?: boolean
     available?: boolean
     max?: number
+    focusInstance?: string
   }>(),
-  { max: 8 },
+  { max: 8, focusInstance: '' },
 )
+const emit = defineEmits<{
+  (event: 'select', instanceId: string): void
+}>()
 
 const instances = useReviewInstancesStore()
 const sorted = computed(() => sortInstanceBriefs(props.briefs ?? [], instances.instanceOrder))
@@ -84,22 +88,27 @@ function badgeDetail(brief: ReviewInstanceBrief): string {
         {{ summary.traded }}/{{ summary.total }}成
         <span v-if="summary.pending" class="badge-pending">· {{ summary.pending }}待</span>
       </span>
-      <span
+      <button
         v-for="brief in shown"
         :key="brief.instance_id"
+        type="button"
         class="badge"
-        :class="{ 'is-idle': brief.status === 'not_routed' }"
+        :class="{
+          'is-idle': brief.status === 'not_routed',
+          'is-focused': focusInstance === brief.instance_id,
+        }"
         :style="{
           color: instanceBadgeStyle(brief).color,
           background: instanceBadgeStyle(brief).background,
           borderColor: instanceBadgeStyle(brief).borderColor,
         }"
-        :title="instanceBadgeTitle(brief)"
+        :title="`${instanceBadgeTitle(brief)}（点击查看实例详情）`"
+        @click.stop="emit('select', brief.instance_id)"
       >
         <i class="badge-dot" :style="{ background: instanceBadgeStyle(brief).dotColor }" />
         <span class="badge-name">{{ badgeLabel(brief) }}</span>
         <span class="badge-detail rv-num">{{ badgeDetail(brief) }}</span>
-      </span>
+      </button>
       <span v-if="rest" class="badge badge-more" :title="moreTitle">+{{ rest }}</span>
     </template>
   </div>
@@ -155,7 +164,16 @@ function badgeDetail(brief: ReviewInstanceBrief): string {
   line-height: 1;
   font-weight: 500;
   white-space: nowrap;
-  cursor: default;
+  cursor: pointer;
+  transition: filter 0.12s ease, box-shadow 0.12s ease;
+}
+.badge:hover {
+  filter: brightness(0.96);
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08);
+}
+.badge.is-focused {
+  outline: 1.5px solid #1d4ed8;
+  outline-offset: 0;
 }
 .badge.is-idle {
   border-style: dashed;

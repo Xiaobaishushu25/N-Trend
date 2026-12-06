@@ -596,7 +596,7 @@ fn metric(out: &mut ReviewStatistics, key: &str, values: &[f64], kind: &str) {
     };
     out.metrics.insert(key.into(), ReviewMetric { value, n });
 }
-pub(crate) fn statistics(rows: &[ReviewSummary]) -> ReviewStatistics {
+pub fn statistics(rows: &[ReviewSummary]) -> ReviewStatistics {
     statistics_refs(&rows.iter().collect::<Vec<_>>())
 }
 fn statistics_refs(rows: &[&ReviewSummary]) -> ReviewStatistics {
@@ -897,7 +897,7 @@ fn dimension(
         _ => "missing".into(),
     }
 }
-fn group(
+pub fn group(
     rows: &[ReviewSummary],
     dimensions: &[String],
     metric: &str,
@@ -920,7 +920,7 @@ fn group(
         })
         .collect()
 }
-fn equity(rows: &[ReviewSummary], max: usize) -> Vec<ReviewEquityPoint> {
+pub fn equity(rows: &[ReviewSummary], max: usize) -> Vec<ReviewEquityPoint> {
     let mut sorted: Vec<_> = rows
         .iter()
         .filter(|r| r.state == "closed" && r.exit_ts.is_some())

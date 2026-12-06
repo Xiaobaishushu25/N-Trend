@@ -925,6 +925,16 @@ impl RemoteApiClient {
         )
         .await
     }
+    pub async fn review_instance_overview(
+        &self,
+        request: &ReviewInstanceOverviewRequest,
+    ) -> Result<ReviewInstanceOverviewResponse, ApiErrorResponse> {
+        self.execute(
+            self.request(Method::POST, "review/instances/overview")
+                .json(request),
+        )
+        .await
+    }
 
     // LEGACY_REVIEW_API: current review store/chart call get_review_stats,
     // get_recent_outcomes/get_review_page, get_review_signal and refresh_outcomes_now.

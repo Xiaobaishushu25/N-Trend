@@ -6,7 +6,8 @@ use crate::{
 };
 use anyhow::{ensure, Context, Result};
 use n_protocol::review::{
-    ReviewInstanceBatchResponse, ReviewInstanceSummaryResponse, ReviewSignalInstances, SignalRef,
+    ReviewInstanceBatchResponse, ReviewInstanceOverviewResponse, ReviewInstanceSummaryResponse,
+    ReviewSignalInstances, SignalRef,
 };
 use n_protocol::trader_stream::SharedTraderSnapshot;
 use serde::{Deserialize, Serialize};
@@ -445,6 +446,24 @@ impl InstanceManager {
         refresh: bool,
     ) -> Result<ReviewInstanceSummaryResponse> {
         signal_trace::signal_trace_summary(self, &self.trace_cache, signals, refresh).await
+    }
+    /// 单个实例在当前筛选集合下的总览统计、权益曲线与多维分组（只读）。
+    pub async fn signal_trace_overview(
+        &self,
+        signals: &[SignalRef],
+        instance_id: &str,
+        dimension: Option<&str>,
+        refresh: bool,
+    ) -> Result<ReviewInstanceOverviewResponse> {
+        signal_trace::signal_trace_overview(
+            self,
+            &self.trace_cache,
+            signals,
+            instance_id,
+            dimension,
+            refresh,
+        )
+        .await
     }
     /// 任一实例已开仓或持仓的信号 event_id 集合（只读、复用缓存索引）。
     pub async fn triggered_event_ids(&self, refresh: bool) -> Result<Vec<i64>> {

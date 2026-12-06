@@ -20,7 +20,8 @@ use serde_json::{json, Value};
 
 use n_protocol::review::{
     ReviewInstanceAggregate, ReviewInstanceBatchResponse, ReviewInstanceBrief, ReviewInstanceNode,
-    ReviewInstanceSummaryResponse, ReviewInstanceTrace, ReviewSignalInstances, SignalRef,
+    ReviewInstanceOverviewResponse, ReviewInstanceSummaryResponse, ReviewInstanceTrace,
+    ReviewSignalInstances, ReviewSummary, SignalRef,
 };
 
 use super::execution::{ConditionOrder, ConditionState, ManagedPosition, TradeRecord};
@@ -439,6 +440,133 @@ fn summarize(
         aggregate.win_rate = Some(wins as f64 / closed_n as f64);
     }
     aggregate
+}
+
+/// 单个实盘实例在指定信号集合下的完整总览统计、权益曲线与多维分组。
+pub(crate) async fn signal_trace_overview(
+    manager: &InstanceManager,
+    cache: &TraceCache,
+    signals: &[SignalRef],
+    instance_id: &str,
+    dimension: Option<&str>,
+    refresh: bool,
+) -> Result<ReviewInstanceOverviewResponse> {
+    let not_before = cache.not_before(manager).await;
+    let runtimes = sorted_runtimes(manager).await;
+    let Some(runtime) = runtimes.into_iter().find(|r| r.definition.id == instance_id) else {
+        return Ok(ReviewInstanceOverviewResponse {
+            generated_at: now_shanghai(),
+            available: false,
+            instance_id: instance_id.to_owned(),
+            total_signals: signals.len(),
+            ..Default::default()
+        });
+    };
+    let index = index_for(cache, &runtime, refresh).await?;
+    let meta = InstanceMeta {
+        id: &runtime.definition.id,
+        name: &runtime.definition.name,
+        created_at: runtime.definition.created_at,
+    };
+    let mut rows = Vec::with_capacity(signals.len());
+    for signal in signals {
+        let class = classify(&index, meta, signal, not_before);
+        let mut state = match class.status {
+            "opened" => "closed".to_owned(),
+            "holding" => "open".to_owned(),
+            "conditional" => "pending".to_owned(),
+            "rejected" => "filtered".to_owned(),
+            _ => "expired".to_owned(),
+        };
+        let mut entry_ts = None;
+        let mut exit_ts = None;
+        let mut exit_reason = None;
+        let mut terminal_reason = None;
+        let mut net_r = None;
+        let mut net_amount = None;
+        let mut bars_held = 0usize;
+
+        if let Some(trade) = &class.trade {
+            state = "closed".to_owned();
+            entry_ts = Some(trade.open_ts.clone());
+            exit_ts = Some(trade.exit_ts.clone());
+            exit_reason = if trade.exit_reason.is_empty() {
+                None
+            } else {
+                Some(trade.exit_reason.clone())
+            };
+            net_r = Some(trade.r_multiple).filter(|v| v.is_finite());
+            net_amount = Some(trade.pnl_amount).filter(|v| v.is_finite());
+            bars_held = trade.bars_held;
+        } else if let Some(pos) = &class.position {
+            entry_ts = Some(pos.open_ts.clone());
+            bars_held = pos.bars_held;
+            if pos.is_closed {
+                state = "closed".to_owned();
+                exit_reason = pos.exit_reason.clone();
+                net_r = pos.r_multiple.filter(|v| v.is_finite());
+            } else {
+                state = "open".to_owned();
+            }
+        } else {
+            terminal_reason = if class.reason_code.is_empty() {
+                None
+            } else {
+                Some(class.reason_code.clone())
+            };
+        }
+
+        let mut scores = BTreeMap::new();
+        if let Some(score) = signal.entry_score.filter(|v| v.is_finite()) {
+            scores.insert("old".to_owned(), Some(score));
+        }
+        rows.push(ReviewSummary {
+            event_id: signal.event_id,
+            family_id: signal.event_id,
+            symbol: signal.symbol.clone(),
+            direction: signal.direction.clone(),
+            warning_ts: signal.warning_ts.clone(),
+            entry_ts,
+            exit_ts,
+            state,
+            exit_reason,
+            terminal_reason,
+            scores,
+            gross_amount: net_amount,
+            net_amount,
+            gross_r: net_r,
+            net_r,
+            bars_held,
+            ..Default::default()
+        });
+    }
+
+    let overview = crate::review::query::statistics(&rows);
+    let equity = crate::review::query::equity(&rows, 500);
+    let mut dims: Vec<&str> = vec!["symbol", "hour", "direction", "exit_reason"];
+    if let Some(d) = dimension {
+        if !dims.contains(&d) {
+            dims.push(d);
+        }
+    }
+    let mut groups = BTreeMap::new();
+    for d in dims {
+        groups.insert(
+            d.to_owned(),
+            crate::review::query::group(&rows, &[d.to_owned()], "old", &[], &[]),
+        );
+    }
+    Ok(ReviewInstanceOverviewResponse {
+        generated_at: now_shanghai(),
+        available: true,
+        instance_id: meta.id.to_owned(),
+        instance_name: meta.name.to_owned(),
+        strategy_id: index.definition.strategy_id.clone(),
+        total_signals: signals.len(),
+        overview,
+        equity,
+        groups,
+    })
 }
 
 async fn sorted_runtimes(manager: &InstanceManager) -> Vec<Arc<InstanceRuntime>> {

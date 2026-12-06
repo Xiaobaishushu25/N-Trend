@@ -250,6 +250,7 @@ pub fn run() {
             commands::review_signal_instances,
             commands::review_instances_batch,
             commands::review_instances_summary,
+            commands::review_instance_overview,
             commands::get_signal_user_data,
             commands::add_signal_annotation,
             commands::delete_signal_annotation,

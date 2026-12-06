@@ -1,12 +1,20 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
-import type { ReviewEquityPoint } from '../../types/review'
+import type { ReviewEquityPoint, ReviewGroup } from '../../types/review'
 import { equityStats, equityView, monthlyPnl, type EquityMode, type EquityUnit } from '../../utils/reviewEquity'
 import { fmtAmount, fmtNumber, fmtR, fmtShortTime, pnlTone } from '../../utils/format'
 
-const props = defineProps<{ points: ReviewEquityPoint[]; loading?: boolean }>()
+type ChartMode = EquityMode | 'symbol_pnl' | 'monthly'
+const props = defineProps<{
+  points: ReviewEquityPoint[]
+  symbolGroups?: ReviewGroup[]
+  loading?: boolean
+}>()
 
-const metric = ref<EquityMode>('net_r')
+const mode = ref<ChartMode>('symbol_pnl')
+const metric = computed<EquityMode>(() =>
+  mode.value === 'net_amount' || mode.value === 'drawdown' ? mode.value : 'net_r',
+)
 const wrap = ref<HTMLElement | null>(null)
 const width = ref(680)
 const hover = ref<number | null>(null)
@@ -18,6 +26,26 @@ const series = computed(() => equityView(props.points, metric.value))
 const unit = computed<EquityUnit>(() => (metric.value === 'net_amount' ? 'net_amount' : 'net_r'))
 const stats = computed(() => equityStats(props.points, unit.value))
 const months = computed(() => monthlyPnl(props.points, unit.value))
+
+const symbolBars = computed(() => {
+  const list = (props.symbolGroups ?? [])
+    .map((g) => ({
+      symbol: g.key[0] ?? '',
+      totalR: g.statistics.metrics.total_net_r?.value ?? null,
+      winRate: g.statistics.metrics.win_rate_net_r?.value ?? null,
+      settled: g.statistics.counts?.settled ?? 0,
+    }))
+    .filter((item) => item.symbol && item.totalR != null && Number.isFinite(item.totalR))
+    .sort((a, b) => (b.totalR ?? 0) - (a.totalR ?? 0))
+  if (list.length <= 16) return list
+  return [...list.slice(0, 8), ...list.slice(-8)]
+})
+const symbolMaxAbs = computed(() =>
+  Math.max(1, ...symbolBars.value.map((s) => Math.abs(s.totalR ?? 0))),
+)
+const monthMaxAbs = computed(() =>
+  Math.max(1, ...months.value.map((m) => Math.abs(m.value))),
+)
 
 const innerW = computed(() => Math.max(40, width.value - PAD.left - PAD.right))
 const innerH = HEIGHT - PAD.top - PAD.bottom
@@ -83,11 +111,13 @@ const hoverPoint = computed(() => {
   return { ...point, x: xAt(hover.value), y: yAt(point.value) }
 })
 
-const subtitle = computed(() =>
-  metric.value === 'drawdown'
+const subtitle = computed(() => {
+  if (mode.value === 'symbol_pnl') return `基准回放各品种累计净R贡献（正负Top合计 ${symbolBars.value.length} 品种）`
+  if (mode.value === 'monthly') return `按平仓月份汇总 · 共 ${months.value.length} 个月`
+  return metric.value === 'drawdown'
     ? `从历史峰值回落 · ${series.value.length} 个结算点`
-    : `按平仓时间累计 · ${series.value.length} 个结算点`,
-)
+    : `基准回放按平仓时间累计 · ${series.value.length} 个结算点`
+})
 
 function onMove(event: MouseEvent) {
   if (!series.value.length) return
@@ -117,24 +147,67 @@ onBeforeUnmount(() => observer?.disconnect())
   <div ref="wrap" class="equity" :class="{ 'rv-loading': loading }">
     <div class="equity-head">
       <div class="equity-title">
-        <span class="rv-card-title">累计盈亏曲线</span>
+        <span class="rv-card-title">{{ mode === 'symbol_pnl' ? '品种盈亏贡献' : mode === 'monthly' ? '月度盈亏分布' : '基准累计盈亏曲线' }}</span>
         <span class="rv-card-sub">{{ subtitle }}</span>
       </div>
       <div class="equity-side">
-        <span v-if="last" class="equity-last rv-num" :class="lastClass">{{ fmtValue(last.value) }}</span>
+        <span v-if="last && mode !== 'symbol_pnl' && mode !== 'monthly'" class="equity-last rv-num" :class="lastClass">{{ fmtValue(last.value) }}</span>
         <div class="seg">
-          <button type="button" :class="{ active: metric === 'net_r' }" @click="metric = 'net_r'">净R</button>
-          <button type="button" :class="{ active: metric === 'net_amount' }" @click="metric = 'net_amount'">净金额</button>
+          <button type="button" :class="{ active: mode === 'symbol_pnl' }" @click="mode = 'symbol_pnl'">品种贡献</button>
+          <button type="button" :class="{ active: mode === 'monthly' }" @click="mode = 'monthly'">月度</button>
+          <button type="button" :class="{ active: mode === 'net_r' }" @click="mode = 'net_r'">净R曲线</button>
+          <button type="button" :class="{ active: mode === 'net_amount' }" @click="mode = 'net_amount'">净金额</button>
           <button
             type="button"
             title="从历史峰值回落；0 表示仍在历史新高"
-            :class="{ active: metric === 'drawdown' }"
-            @click="metric = 'drawdown'"
+            :class="{ active: mode === 'drawdown' }"
+            @click="mode = 'drawdown'"
           >回撤</button>
         </div>
       </div>
     </div>
-    <div v-if="!series.length" class="rv-empty">{{ loading ? '正在加载权益曲线…' : '暂无可结算信号，暂无权益曲线' }}</div>
+    <div v-if="mode === 'symbol_pnl'" class="bar-board">
+      <div v-if="!symbolBars.length" class="rv-empty">{{ loading ? '正在统计品种贡献…' : '暂无品种结算数据' }}</div>
+      <div v-else class="sym-bar-grid">
+        <div
+          v-for="item in symbolBars"
+          :key="item.symbol"
+          class="sym-bar-row"
+          :title="`${item.symbol} · 结算 ${item.settled} 笔 · 胜率 ${item.winRate == null ? '—' : (item.winRate * 100).toFixed(1) + '%'} · 累计 ${fmtR(item.totalR)}`"
+        >
+          <span class="sym-bar-name rv-num">{{ item.symbol }}</span>
+          <div class="sym-bar-track">
+            <div
+              class="sym-bar-fill"
+              :class="(item.totalR ?? 0) >= 0 ? 'is-up' : 'is-down'"
+              :style="{ width: `${Math.max(3, (Math.abs(item.totalR ?? 0) / symbolMaxAbs) * 100)}%` }"
+            />
+          </div>
+          <span class="sym-bar-val rv-num" :class="(item.totalR ?? 0) >= 0 ? 'rv-up' : 'rv-down'">
+            {{ fmtR(item.totalR) }}
+          </span>
+        </div>
+      </div>
+    </div>
+    <div v-else-if="mode === 'monthly'" class="bar-board">
+      <div v-if="!months.length" class="rv-empty">{{ loading ? '正在统计月度盈亏…' : '暂无月度结算数据' }}</div>
+      <div v-else class="sym-bar-grid">
+        <div v-for="m in months" :key="m.month" class="sym-bar-row">
+          <span class="sym-bar-name rv-num">{{ m.month }}</span>
+          <div class="sym-bar-track">
+            <div
+              class="sym-bar-fill"
+              :class="m.value >= 0 ? 'is-up' : 'is-down'"
+              :style="{ width: `${Math.max(3, (Math.abs(m.value) / monthMaxAbs) * 100)}%` }"
+            />
+          </div>
+          <span class="sym-bar-val rv-num" :class="m.value >= 0 ? 'rv-up' : 'rv-down'">
+            {{ fmtR(m.value) }}
+          </span>
+        </div>
+      </div>
+    </div>
+    <div v-else-if="!series.length" class="rv-empty">{{ loading ? '正在加载权益曲线…' : '暂无可结算信号，暂无权益曲线' }}</div>
     <template v-else>
       <div class="equity-canvas" @mousemove="onMove" @mouseleave="onLeave">
         <svg :viewBox="`0 0 ${width} ${HEIGHT}`" :width="width" :height="HEIGHT" role="img" aria-label="累计盈亏曲线">
@@ -298,6 +371,53 @@ onBeforeUnmount(() => observer?.disconnect())
 }
 .dot-dd {
   fill: var(--rv-warn);
+}
+.bar-board {
+  padding: 4px 16px 12px;
+  min-height: 212px;
+}
+.sym-bar-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px 18px;
+}
+@media (max-width: 780px) {
+  .sym-bar-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+.sym-bar-row {
+  display: grid;
+  grid-template-columns: 60px minmax(0, 1fr) 62px;
+  align-items: center;
+  gap: 8px;
+  font-size: 11.5px;
+}
+.sym-bar-name {
+  font-weight: 600;
+  color: var(--rv-text-2);
+}
+.sym-bar-track {
+  height: 8px;
+  border-radius: 3px;
+  background: var(--rv-bg-subtle);
+  overflow: hidden;
+}
+.sym-bar-fill {
+  height: 100%;
+  border-radius: 3px;
+}
+.sym-bar-fill.is-up {
+  background: var(--rv-up);
+  opacity: 0.82;
+}
+.sym-bar-fill.is-down {
+  background: var(--rv-down);
+  opacity: 0.82;
+}
+.sym-bar-val {
+  text-align: right;
+  font-weight: 600;
 }
 .equity-foot {
   display: flex;

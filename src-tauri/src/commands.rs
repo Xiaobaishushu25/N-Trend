@@ -128,6 +128,17 @@ pub async fn review_instances_summary(
         .await
         .map_err(|e| e.message)
 }
+#[tauri::command]
+pub async fn review_instance_overview(
+    state: State<'_, Arc<AppState>>,
+    request: ReviewInstanceOverviewRequest,
+) -> Result<ReviewInstanceOverviewResponse, String> {
+    state
+        .api
+        .review_instance_overview(&request)
+        .await
+        .map_err(|e| e.message)
+}
 
 pub(crate) fn local_trader_config() -> Value {
     LOCAL_TRADER_CONFIG

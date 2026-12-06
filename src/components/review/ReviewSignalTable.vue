@@ -11,13 +11,14 @@ import {
   NSpace,
   type DataTableColumns,
 } from 'naive-ui'
-import { AlertTriangle, ArrowDown, ArrowsSort, ArrowUp, ChartLine, Download } from '@vicons/tabler'
+import { AlertTriangle, ArrowDown, ArrowsSort, ArrowUp, ChartLine, Columns, Download } from '@vicons/tabler'
 import { api } from '../../services/api'
 import { usePublishedReviewStore } from '../../stores/publishedReview'
 import { useReviewInstancesStore } from '../../stores/reviewInstances'
 import { useSymbolsStore } from '../../stores/symbols'
 import type { ReviewSummary } from '../../types/review'
 import ReviewInstanceBadge from './ReviewInstanceBadge.vue'
+import ReviewInstanceSummaryCards from './ReviewInstanceSummaryCards.vue'
 import ReviewDetailDrawer from './ReviewDetailDrawer.vue'
 import { fmtAmount, fmtNumber, fmtR, fmtShortTime, pnlTone } from '../../utils/format'
 import { publishedScore, reviewState } from '../../utils/reviewPresentation'
@@ -30,6 +31,11 @@ const instances = useReviewInstancesStore()
 const symbolsStore = useSymbolsStore()
 const selected = ref<ReviewSummary | null>(null)
 const showDetail = ref(false)
+const detailTab = ref<'lifecycle' | 'instances'>('lifecycle')
+const focusInstance = ref('')
+const selectedInstance = ref('')
+const showInstanceSummary = ref(false)
+const instanceScope = ref<'page' | 'snapshot'>('page')
 const exporting = ref(false)
 
 type StageKey = 'all' | 'closed' | 'open' | 'pending' | 'instanceTriggered'
@@ -233,6 +239,8 @@ const columns = computed<DataTableColumns<ReviewSummary>>(() => [
         briefs: instances.briefs[row.event_id],
         loading: instances.briefsLoading,
         available: instances.briefsAvailable,
+        focusInstance: selectedInstance.value,
+        onSelect: (instanceId: string) => openInstanceDetail(row, instanceId),
       }),
   },
   {
@@ -275,8 +283,37 @@ async function openChart(row: ReviewSummary) {
 
 function openDetail(row: ReviewSummary) {
   selected.value = row
+  detailTab.value = 'lifecycle'
+  focusInstance.value = ''
   showDetail.value = true
 }
+
+function openInstanceDetail(row: ReviewSummary, instanceId: string) {
+  selected.value = row
+  detailTab.value = 'instances'
+  focusInstance.value = instanceId
+  showDetail.value = true
+}
+
+const summaryTotalSignals = computed(() =>
+  instanceScope.value === 'page'
+    ? published.browserRows.length
+    : (instances.summary?.total_signals ?? published.browserTotal),
+)
+
+function loadInstanceSummary(force = false) {
+  if (!showInstanceSummary.value || !published.currentSnapshotId) return
+  const ids = instanceScope.value === 'page' ? published.browserRows.map((r) => r.event_id) : undefined
+  if (instanceScope.value === 'page' && !ids?.length) return
+  void instances.loadSummary(published.currentSnapshotId, ids, force)
+}
+
+watch(
+  [showInstanceSummary, instanceScope, () => published.currentSnapshotId, () => published.browserRows],
+  () => {
+    if (showInstanceSummary.value) loadInstanceSummary()
+  },
+)
 
 function rowProps(row: ReviewSummary) {
   return {
@@ -412,6 +449,16 @@ watch(
         <span class="sub rv-num">{{ metricLabel }} · 已评 {{ published.browserScored }} / 待评 {{ published.browserUnscored }}</span>
       </div>
       <div class="head-right">
+        <n-button
+          size="tiny"
+          :type="showInstanceSummary ? 'primary' : 'default'"
+          secondary
+          title="展开/收起当前筛选下的各实盘实例聚合表现"
+          @click="showInstanceSummary = !showInstanceSummary"
+        >
+          <template #icon><n-icon :component="Columns" /></template>
+          实例表现
+        </n-button>
         <n-popover v-if="instances.knownInstances.length > 1" trigger="click" placement="bottom-end" :width="260">
           <template #trigger>
             <n-button size="tiny" secondary title="自定义实盘实例列的固定显示顺序">
@@ -469,6 +516,20 @@ watch(
       </div>
     </div>
 
+    <ReviewInstanceSummaryCards
+      v-if="showInstanceSummary"
+      :instances="instances.summary?.available ? instances.summary.instances : []"
+      :total-signals="summaryTotalSignals"
+      :scope="instanceScope"
+      :loading="instances.summaryLoading"
+      :available="instances.summary?.available ?? true"
+      :error="instances.summaryError"
+      :generated-at="instances.summary?.generated_at ?? ''"
+      :selected="selectedInstance"
+      @select="selectedInstance = $event"
+      @update:scope="instanceScope = $event"
+    />
+
     <div class="table-body rv-card">
       <n-data-table
         :columns="columns"
@@ -524,6 +585,8 @@ watch(
     <ReviewDetailDrawer
       v-model:show="showDetail"
       :summary="selected"
+      :initial-tab="detailTab"
+      :focus-instance="focusInstance"
       @open-chart="openChart"
     />
   </section>

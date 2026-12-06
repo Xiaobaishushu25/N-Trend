@@ -2,6 +2,7 @@ import { defineStore } from 'pinia'
 import { api } from '../services/api'
 import type {
   ReviewInstanceBrief,
+  ReviewInstanceOverviewResponse,
   ReviewInstanceSummaryResponse,
   ReviewSignalInstances,
   ReviewSummary,
@@ -66,6 +67,10 @@ export const useReviewInstancesStore = defineStore('review-instances', {
     summaryAt: 0,
     summaryLoading: false,
     summaryError: '',
+
+    overviews: {} as Record<string, ReviewInstanceOverviewResponse>,
+    overviewLoading: false,
+    overviewError: '',
   }),
   getters: {
     knownInstances(state): { instance_id: string; instance_name: string; strategy_id: string }[] {
@@ -206,6 +211,29 @@ export const useReviewInstancesStore = defineStore('review-instances', {
       })()
       return summaryInFlight
     },
+    /** 单个实盘实例在当前快照下的总览统计、权益曲线与多维分组。 */
+    async loadOverview(snapshotId: string, instanceId: string, dimension?: string, force = false) {
+      if (!snapshotId || !instanceId) return null
+      const key = `${snapshotId}:${instanceId}:${dimension || ''}`
+      if (!force && this.overviews[key]) return this.overviews[key]
+      this.overviewLoading = true
+      this.overviewError = ''
+      try {
+        const res = await api.reviewInstanceOverview({
+          snapshot_id: snapshotId,
+          instance_id: instanceId,
+          dimension,
+          refresh: force,
+        })
+        this.overviews[key] = res
+        return res
+      } catch (e) {
+        this.overviewError = batchError(e)
+        return null
+      } finally {
+        this.overviewLoading = false
+      }
+    },
     /** 复盘结果版本变化或手动刷新时整体失效。 */
     invalidate() {
       this.briefs = {}
@@ -216,6 +244,8 @@ export const useReviewInstancesStore = defineStore('review-instances', {
       this.summary = null
       this.summaryKey = ''
       this.summaryAt = 0
+      this.overviews = {}
+      this.overviewError = ''
     },
   },
 })

@@ -472,3 +472,26 @@ pub struct ReviewInstanceSummaryResponse {
     pub total_signals: usize,
     pub instances: Vec<ReviewInstanceAggregate>,
 }
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ReviewInstanceOverviewRequest {
+    pub snapshot_id: String,
+    pub instance_id: String,
+    pub dimension: Option<String>,
+    pub refresh: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ReviewInstanceOverviewResponse {
+    pub generated_at: String,
+    pub available: bool,
+    pub instance_id: String,
+    pub instance_name: String,
+    pub strategy_id: String,
+    pub total_signals: usize,
+    pub overview: ReviewStatistics,
+    pub equity: Vec<ReviewEquityPoint>,
+    pub groups: BTreeMap<String, Vec<ReviewGroup>>,
+}

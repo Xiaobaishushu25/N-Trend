@@ -208,6 +208,36 @@ pub async fn instances_summary(
         })),
     }
 }
+
+/// 单个实盘实例在当前筛选集合下的总览统计、权益曲线与多维分组。
+pub async fn instance_overview(
+    State(ctx): State<Arc<ServerContext>>,
+    device: AuthDevice,
+    Json(q): Json<ReviewInstanceOverviewRequest>,
+) -> Result<Json<ReviewInstanceOverviewResponse>, Failure> {
+    if q.instance_id.trim().is_empty() || q.instance_id.len() > 64 {
+        return Err(invalid(anyhow::anyhow!("invalid instance_id")));
+    }
+    let signals = ctx
+        .review
+        .snapshot_signals(&device.id, &q.snapshot_id, &[])
+        .await
+        .map_err(failure)?;
+    match ctx.instances.get() {
+        Some(manager) => manager
+            .signal_trace_overview(&signals, &q.instance_id, q.dimension.as_deref(), q.refresh)
+            .await
+            .map(Json)
+            .map_err(failure),
+        None => Ok(Json(ReviewInstanceOverviewResponse {
+            generated_at: now_shanghai(),
+            available: false,
+            instance_id: q.instance_id,
+            total_signals: signals.len(),
+            ..Default::default()
+        })),
+    }
+}
 pub async fn detail(
     State(ctx): State<Arc<ServerContext>>,
     _device: AuthDevice,
@@ -273,6 +303,7 @@ pub fn routes() -> axum::Router<Arc<ServerContext>> {
         .route("/review/signals/:id/instances", get(signal_instances))
         .route("/review/instances/batch", post(instances_batch))
         .route("/review/instances/summary", post(instances_summary))
+        .route("/review/instances/overview", post(instance_overview))
         .route("/review/rebuild", post(rebuild))
         .route("/review/jobs/:id", get(job))
         .layer(tower_http::compression::CompressionLayer::new())

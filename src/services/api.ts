@@ -11,6 +11,7 @@ import type {
   ReviewChanged,
   ReviewSignalInstances, ReviewInstanceBatchRequest, ReviewInstanceBatchResponse,
   ReviewInstanceSummaryRequest, ReviewInstanceSummaryResponse,
+  ReviewInstanceOverviewRequest, ReviewInstanceOverviewResponse,
 } from '../types/review'
 import type {
   V2ModelRow,
@@ -85,6 +86,7 @@ export const api = {
   reviewSignalInstances: (eventId: number, refresh = false) => invoke<ReviewSignalInstances>('review_signal_instances', { eventId, refresh }),
   reviewInstancesBatch: (request: ReviewInstanceBatchRequest) => invoke<ReviewInstanceBatchResponse>('review_instances_batch', { request }),
   reviewInstancesSummary: (request: ReviewInstanceSummaryRequest) => invoke<ReviewInstanceSummaryResponse>('review_instances_summary', { request }),
+  reviewInstanceOverview: (request: ReviewInstanceOverviewRequest) => invoke<ReviewInstanceOverviewResponse>('review_instance_overview', { request }),
   appInfo: () => invoke<AppInfo>('app_info'),
   setWindowSize: (width: number, height: number) =>
     invoke<void>('set_window_size', { width, height }),

@@ -148,6 +148,7 @@ export function sortReviewGroups(groups: ReviewGroup[]): ReviewGroup[] {
 export interface ExitReasonRow {
   key: string
   label: string
+  desc: string
   count: number
   share: number
   /** 该出场方式的平均净R；没有成交样本时为 null。 */
@@ -160,9 +161,9 @@ export interface ExitReasonRow {
 
 const EXIT_ORDER = ['stop', 'target_1r', 'no_follow', 'time_exit']
 const EXIT_LABELS: Record<string, string> = {
-  stop: '止损',
+  stop: '初始止损',
   target_1r: '1R 止盈',
-  no_follow: '未跟随',
+  no_follow: '无跟随',
   time_exit: '时间退出',
 }
 
@@ -188,7 +189,8 @@ export function exitReasonRows(
         avgR == null || Math.abs(avgR) < 1e-9 ? ('flat' as const) : avgR > 0 ? ('up' as const) : ('down' as const)
       return {
         key,
-        label: labels?.[key] ?? EXIT_LABELS[key] ?? key,
+        label: EXIT_LABELS[key] ?? labels?.[key] ?? key,
+        desc: labels?.[key] ?? '',
         count: group.statistics.count,
         share: total ? group.statistics.count / total : 0,
         avgR,

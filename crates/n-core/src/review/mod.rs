@@ -1,5 +1,5 @@
 //! Precomputed review service, separate from legacy event progression and UI.
-mod query;
+pub mod query;
 pub mod replay;
 pub mod store;
 #[cfg(test)]
