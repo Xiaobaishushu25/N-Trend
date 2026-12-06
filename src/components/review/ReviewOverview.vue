@@ -302,6 +302,7 @@ function drill(group: ReviewGroup) {
             <ReviewEquityChart
               :points="activeEquity"
               :symbol-groups="activeSymbolGroups"
+              :is-instance="!!selectedInstanceId"
               :loading="loading"
             />
           </section>

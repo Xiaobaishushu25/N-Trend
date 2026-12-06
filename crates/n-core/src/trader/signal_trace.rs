@@ -472,6 +472,28 @@ fn summarize(
     aggregate
 }
 
+fn trade_pnl_amount(trade: &TradeLite, condition: Option<&ConditionLite>, symbol: &str) -> f64 {
+    // 旧记录可能只写了点数；有乘数时补算金额，但真实 0 点仍保留 0。
+    if trade.pnl_amount.abs() < 1e-9 && trade.pnl_points.abs() > 1e-9 {
+        let multiplier = condition
+            .and_then(|c| c.evidence.get("multiplier"))
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .or_else(|| {
+                let prefix = crate::session::SessionCalendar::contract_prefix(symbol);
+                crate::precision::DEFAULT_MULTIPLIERS
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(&prefix))
+                    .map(|(_, v)| *v)
+            });
+        multiplier
+            .map(|m| trade.pnl_points * m * (trade.volume.max(1) as f64))
+            .unwrap_or(0.0)
+    } else {
+        trade.pnl_amount
+    }
+}
+
 /// 单个实盘实例在指定信号集合下的完整总览统计、权益曲线与多维分组。
 pub(crate) async fn signal_trace_overview(
     manager: &InstanceManager,
@@ -526,7 +548,8 @@ pub(crate) async fn signal_trace_overview(
                 Some(trade.exit_reason.clone())
             };
             net_r = Some(trade.r_multiple).filter(|v| v.is_finite());
-            net_amount = Some(trade.pnl_amount).filter(|v| v.is_finite());
+            let amount = trade_pnl_amount(trade, class.condition.as_ref(), &signal.symbol);
+            net_amount = Some(amount).filter(|v| v.is_finite());
             bars_held = trade.bars_held;
         } else if let Some(pos) = &class.position {
             entry_ts = Some(pos.open_ts.clone());
@@ -1334,18 +1357,7 @@ fn trace_one(
     let pnl_points = trade
         .map(|trade| trade.pnl_points)
         .or_else(|| position.and_then(|position| position.pnl_points));
-    let pnl_amount = trade.map(|trade| {
-        // 旧记录可能只写了点数；有乘数时补算金额，但真实 0 点仍保留 0。
-        if trade.pnl_amount.abs() < 1e-9 && trade.pnl_points.abs() > 1e-9 {
-            condition
-                .and_then(|condition| condition.evidence.get("multiplier"))
-                .and_then(Value::as_f64)
-                .map(|multiplier| trade.pnl_points * multiplier)
-                .unwrap_or(0.0)
-        } else {
-            trade.pnl_amount
-        }
-    });
+    let pnl_amount = trade.map(|trade| trade_pnl_amount(trade, condition, &signal.symbol));
     let bars_held = trade
         .map(|trade| trade.bars_held)
         .or_else(|| position.map(|position| position.bars_held));

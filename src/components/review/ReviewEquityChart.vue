@@ -8,6 +8,7 @@ type ChartMode = EquityMode | 'symbol_pnl' | 'monthly'
 const props = defineProps<{
   points: ReviewEquityPoint[]
   symbolGroups?: ReviewGroup[]
+  isInstance?: boolean
   loading?: boolean
 }>()
 
@@ -112,11 +113,12 @@ const hoverPoint = computed(() => {
 })
 
 const subtitle = computed(() => {
-  if (mode.value === 'symbol_pnl') return `基准回放各品种累计净R贡献（正负Top合计 ${symbolBars.value.length} 品种）`
+  const prefix = props.isInstance ? '实盘成交' : '基准回放'
+  if (mode.value === 'symbol_pnl') return `${prefix}各品种累计净R贡献（正负Top合计 ${symbolBars.value.length} 品种）`
   if (mode.value === 'monthly') return `按平仓月份汇总 · 共 ${months.value.length} 个月`
   return metric.value === 'drawdown'
     ? `从历史峰值回落 · ${series.value.length} 个结算点`
-    : `基准回放按平仓时间累计 · ${series.value.length} 个结算点`
+    : `${prefix}按平仓时间累计 · ${series.value.length} 个结算点`
 })
 
 function onMove(event: MouseEvent) {
@@ -147,7 +149,7 @@ onBeforeUnmount(() => observer?.disconnect())
   <div ref="wrap" class="equity" :class="{ 'rv-loading': loading }">
     <div class="equity-head">
       <div class="equity-title">
-        <span class="rv-card-title">{{ mode === 'symbol_pnl' ? '品种盈亏贡献' : mode === 'monthly' ? '月度盈亏分布' : '基准累计盈亏曲线' }}</span>
+        <span class="rv-card-title">{{ mode === 'symbol_pnl' ? '品种盈亏贡献' : mode === 'monthly' ? '月度盈亏分布' : props.isInstance ? '实盘累计盈亏曲线' : '基准累计盈亏曲线' }}</span>
         <span class="rv-card-sub">{{ subtitle }}</span>
       </div>
       <div class="equity-side">

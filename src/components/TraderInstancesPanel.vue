@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { useMessage } from 'naive-ui'
+import { NDropdown, NPopover, useMessage } from 'naive-ui'
 import { api } from '../services/api'
 import { useLiveTraderStore } from '../stores/liveTrader'
 import type { CtpConnectionSettings, ExecutionConfig, LiveTraderSnapshot, MarketRouteCandidate, MarketRouteSource, StrategyDefinition, TraderInstanceRow } from '../types'
@@ -79,6 +79,60 @@ const routeForced = computed(() => {
   if (!route) return false
   return (route.forced_source || '').trim() !== '' || (route.forced_ctp_port || 0) !== 0
 })
+
+const marketRouteSummaryTone = computed(() => {
+  if (routeInfo.value?.down || routeTone.value === 'bad' || selectedMarket.value.tone === 'bad' || trader.marketHealthError) {
+    return 'bad'
+  }
+  if (routeTone.value === 'warn' || selectedMarket.value.tone === 'warn' || routeForced.value) {
+    return 'warn'
+  }
+  if (selectedMarket.value.tone === 'ok' && (!routeInfo.value || routeTone.value === 'ok')) {
+    return 'ok'
+  }
+  return selectedMarket.value.tone || 'idle'
+})
+
+const hasRouteCriticalWarning = computed(() => {
+  return Boolean(routeInfo.value?.down || routeBlocked.value.length || trader.marketHealthError)
+})
+
+const manageMenuOptions = computed(() => {
+  const cur = selected.value
+  const isCtp = cur?.account.kind === 'ctp'
+  const isDefault = cur?.instance.id === trader.instanceCatalog?.default_instance_id
+  const canDelete = Boolean(cur && cur.paused && !isDefault)
+  const items: Array<Record<string, unknown>> = [
+    { label: '重命名实例', key: 'rename', disabled: busy.value || !cur },
+  ]
+  if (isCtp) {
+    items.push({
+      label: cur?.account.broker_id === '9999' ? 'SimNow 登录 / 认证' : 'CTP 登录 / 认证',
+      key: 'login',
+      disabled: busy.value,
+    })
+  }
+  items.push(
+    { label: '配置策略与风控', key: 'configure', disabled: busy.value || !cur },
+    { label: '克隆到新实例', key: 'clone', disabled: busy.value || !cur },
+    { type: 'divider', key: 'd1' },
+    {
+      label: !cur?.paused ? '删除实例（请先暂停）' : isDefault ? '删除实例（默认实例不可删）' : '删除实例',
+      key: 'delete',
+      disabled: busy.value || !canDelete,
+      props: canDelete ? { style: 'color: #dc2626;' } : undefined,
+    },
+  )
+  return items
+})
+
+function onManageSelect(key: string) {
+  if (key === 'rename') openRename()
+  else if (key === 'login') openLogin()
+  else if (key === 'configure') openConfigure()
+  else if (key === 'clone') openCreate(true)
+  else if (key === 'delete') openDelete()
+}
 const routeForcedText = computed(() => {
   const route = routeInfo.value
   if (!route || !routeForced.value) return ''
@@ -871,11 +925,8 @@ watch(
                 :title="marketByInstance.get(row.instance.id)?.tip || '尚未取得行情观测'"
               />
 
-              <!-- 实例名称与账号 -->
+              <!-- 实例名称（账号已移至下方资金卡及悬停提示，避免 Tab 拥挤） -->
               <span class="tab-name" :title="`${row.instance.name} · ${moduleLabel(row.strategy.strategy_id)} V${row.strategy.code_version}`">{{ row.instance.name }}</span>
-              <span class="tab-user font-num">
-                ({{ row.account.user_id || row.account.name || '模拟' }})
-              </span>
 
               <!-- 账户类型小徽标 -->
               <span class="tab-kind" :class="row.account.kind">
@@ -967,7 +1018,7 @@ watch(
         </div>
       </div>
 
-      <!-- 2. 当前选中实盘的操作工具条 -->
+      <!-- 2. 当前选中实盘的精简主工具条 -->
       <div class="instance-active-toolbar">
         <div class="toolbar-left">
           <!-- 账户类型徽章 -->
@@ -985,22 +1036,7 @@ watch(
             @click="togglePause"
           >
             <span class="state-dot" />
-            {{ selected?.paused ? '已暂停 (点此启用)' : '运行中 (点此暂停)' }}
-          </button>
-
-          <!-- 快捷重命名当前实例名称 -->
-          <button
-            type="button"
-            class="btn btn-sm btn-outline"
-            title="重命名当前实例"
-            :disabled="busy || !selected"
-            @click="openRename"
-          >
-            <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-              <path d="M12 20h9" />
-              <path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z" />
-            </svg>
-            重命名
+            {{ selected?.paused ? '已暂停 (点击启用)' : '运行中 (点击暂停)' }}
           </button>
 
           <!-- 核心功能：在新窗口独立打开此账户盯盘 -->
@@ -1016,210 +1052,198 @@ watch(
               <path d="M11 13l9 -9" />
               <path d="M15 4h5v5" />
             </svg>
-            在新窗口盯盘
+            新窗口盯盘
           </button>
         </div>
 
-        <!-- 右侧：前置连接状态与登录认证，以及配置、克隆 -->
+        <!-- 右侧：前置连接状态、行情/路由诊断胶囊（点击展开详情）、以及低频实例管理下拉 -->
         <div class="toolbar-right">
-          <!-- 柜台连接与登录认证组 -->
-          <div v-if="selected?.account.kind === 'ctp'" class="connection-group">
-            <!-- CTP 前置机连接状态徽章 -->
-            <span
-              class="badge-conn"
-              :class="{
-                'is-ready': trader.isReady,
-                'is-syncing': trader.health?.sync_pending,
-                'is-err': (trader.health?.login_error && !trader.health?.retry_pending) || trader.health?.sync_error,
-              }"
-              :title="connectionTooltip"
-              role="status"
-            >
-              <span class="conn-dot" />
-              {{ ctpConnectionLabel(trader.health, trader.bridgeOnline) }}
-            </span>
+          <!-- CTP 前置机连接状态徽章 -->
+          <span
+            v-if="selected?.account.kind === 'ctp'"
+            class="badge-conn"
+            :class="{
+              'is-ready': trader.isReady,
+              'is-syncing': trader.health?.sync_pending,
+              'is-err': (trader.health?.login_error && !trader.health?.retry_pending) || trader.health?.sync_error,
+            }"
+            :title="connectionTooltip"
+            role="status"
+          >
+            <span class="conn-dot" />
+            {{ ctpConnectionLabel(trader.health, trader.bridgeOnline) }}
+          </span>
 
-            <!-- 行情执行来源徽章 -->
-            <span
-              class="badge-quote-source"
-              :class="selected?.config?.quote_source === 'ctp' ? 'is-ctp' : 'is-tq'"
-              :title="selected?.config?.quote_source === 'ctp' ? '当前策略使用 CTP MdFront 官方极速行情订阅（毫秒级推送）' : '当前策略使用天勤 TQSDK 行情增量事件流'"
-            >
-              {{ selected?.config?.quote_source === 'ctp' ? 'CTP极速行情' : '天勤行情' }}
-            </span>
+          <!-- 行情与路由状态胶囊：常态紧凑单胶囊，异常时高亮，点击弹出完整链路诊断与切源面板 -->
+          <n-popover v-if="selected" trigger="click" placement="bottom-end" :width="560" style="max-width: 92vw;">
+            <template #trigger>
+              <button
+                type="button"
+                class="market-route-pill"
+                :class="`is-${marketRouteSummaryTone}`"
+                :title="selectedMarketTip"
+              >
+                <span class="market-dot" />
+                <span class="pill-main">{{ selectedMarket.label }}</span>
+                <span class="pill-sep">·</span>
+                <span class="pill-src font-num">
+                  {{ routeInfo
+                    ? routeSourceLabel(routeInfo.source_id || { kind: routeInfo.source as 'ctp' | 'tianqin', port: routeInfo.port ?? undefined })
+                    : (selected?.config?.quote_source === 'ctp' ? 'CTP行情' : '天勤行情') }}
+                </span>
+                <template v-if="routeInfo">
+                  <span class="pill-sep">·</span>
+                  <span class="pill-state">{{ routeStateText }}</span>
+                </template>
+                <template v-if="selectedMarketRow">
+                  <span class="pill-meta font-num">({{ selectedMarketRow.contracts }}合约 · {{ selectedMarketRow.quotes_last_minute }}笔/分)</span>
+                </template>
+                <span class="pill-caret">▾</span>
+              </button>
+            </template>
 
-            <!-- 行情健康徽章：真正回答"现在还有没有行情" -->
-            <span
-              class="badge-market"
-              :class="`is-${selectedMarket.tone}`"
-              :title="selectedMarketTip"
-              role="status"
-            >
-              <span class="market-dot" />
-              {{ selectedMarket.label }}
-            </span>
+            <div class="market-route-popover">
+              <!-- 实例级行情观测条 -->
+              <div
+                class="market-strip"
+                :class="`is-${selectedMarket.tone}`"
+                :title="selectedMarketTip"
+                role="status"
+              >
+                <span class="market-dot" />
+                <strong class="market-strip-label">{{ selectedMarket.label }}</strong>
+                <template v-if="selectedMarketRow">
+                  <span class="market-strip-sep">|</span>
+                  <span>最后行情 <b class="font-num">{{ formatClock(selectedMarketRow.last_quote_at) }}</b></span>
+                  <span v-if="selectedMarketRow.last_instrument" class="market-strip-dim">（{{ selectedMarketRow.last_instrument }}）</span>
+                  <span class="market-strip-sep">|</span>
+                  <span>近 1 分钟 <b class="font-num">{{ selectedMarketRow.quotes_last_minute }}</b> 笔</span>
+                  <span class="market-strip-sep">|</span>
+                  <span>订阅 <b class="font-num">{{ selectedMarketRow.contracts }}</b> 合约</span>
+                </template>
+                <template v-if="selectedMarketRow?.bridge">
+                  <span class="market-strip-sep">|</span>
+                  <span>
+                    序列 <b class="font-num">{{ selectedMarketRow.bridge.latest_seq_id }}</b>
+                    <span class="market-strip-seq" :class="selectedMarketRow.bridge.seq_advancing ? 'is-up' : 'is-flat'">
+                      {{ selectedMarketRow.bridge.seq_advancing ? '↑' : '→' }}
+                    </span>
+                    （1 分钟 +{{ selectedMarketRow.bridge.seq_delta_60s }}）
+                  </span>
+                  <span class="market-strip-sep">|</span>
+                  <span>
+                    桥接 <b class="font-num">{{ selectedMarketRow.bridge.port }}</b>
+                    <span v-if="!selectedMarketRow.bridge_is_feed" class="market-strip-dim">·仅参考</span>
+                  </span>
+                  <span class="market-strip-sep">|</span>
+                  <span>桥接 tick {{ formatAge(selectedMarketRow.bridge.secs_since_tick) }}前</span>
+                </template>
+                <template v-else-if="selectedMarketRow?.port">
+                  <span class="market-strip-sep">|</span>
+                  <span class="market-strip-dim">桥接 {{ selectedMarketRow.port }}（未采到行情健康）</span>
+                </template>
+                <span v-if="marketRouteHint" class="market-strip-warn">{{ marketRouteHint }}</span>
+                <span v-if="trader.marketHealthError" class="market-strip-warn">观测中断：{{ trader.marketHealthError }}</span>
+              </div>
 
-            <!-- CTP 快速登录/认证配置 -->
-            <button
-              type="button"
-              class="btn btn-sm btn-login"
-              :disabled="busy"
-              :title="selected.account.broker_id === '9999' ? '配置或更换 SimNow 账号与穿透式认证码' : '配置或更换 CTP 账号与穿透式认证码'"
-              @click="openLogin"
-            >
-              <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                <path d="M15 3h4a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-4" />
-                <polyline points="10 17 15 12 10 7" />
-                <line x1="15" y1="12" x2="3" y2="12" />
-              </svg>
-              {{ selected.account.broker_id === '9999' ? 'SimNow 登录 / 认证' : 'CTP 登录 / 认证' }}
-            </button>
-          </div>
+              <!-- 行情路由：全局单流由谁供数、健康判定结论、以及手动切换 -->
+              <div v-if="routeInfo" class="route-panel" :class="`is-${routeTone}`" role="status">
+                <div class="route-line">
+                  <strong class="route-title">行情路由</strong>
+                  <span class="route-badge">{{ routeStateText }}</span>
+                  <span v-if="routeModeText" class="route-dim">{{ routeModeText }}</span>
+                  <span v-if="routeInfo.epoch != null" class="route-dim">epoch {{ routeInfo.epoch }}</span>
+                  <span class="route-source">当前 {{ routeSourceLabel(routeInfo.source_id || { kind: routeInfo.source as 'ctp' | 'tianqin', port: routeInfo.port ?? undefined }) }}</span>
+                  <span v-if="routeForcedText" class="route-forced">{{ routeForcedText }}</span>
+                  <span v-if="routeInfo.down" class="route-warn">当前源断流</span>
+                  <span v-else-if="routeInfo.shadow_target" class="route-shadow">auto 会切到 {{ routeSourceLabel(routeInfo.shadow_target) }}</span>
+                  <span v-if="routeInfo.pending_target" class="route-shadow">待提交 {{ routeInfo.pending_target }}</span>
+                  <span v-if="routeInfo.failures != null && (routeInfo.fail_threshold || 0) > 0" class="route-dim">
+                    连续失败 {{ routeInfo.failures }} 次（阈值 {{ routeInfo.fail_threshold }}）
+                  </span>
+                  <span v-if="routeShadowHint" class="route-dim">{{ routeShadowHint }}</span>
+                  <button
+                    v-if="routeForced"
+                    type="button"
+                    class="route-btn"
+                    :disabled="routeBusy"
+                    title="清空 forced_source / forced_ctp_port，回到配置的 mode 规则"
+                    @click="releaseRoute"
+                  >
+                    解除手动绑定
+                  </button>
+                </div>
 
-          <div v-if="selected?.account.kind === 'ctp'" class="divider-v" />
+                <div v-if="routeInfo.coverage?.known" class="route-line route-coverage">
+                  <span>L1 <b class="font-num">{{ pct(routeInfo.coverage.l1) }}</b></span>
+                  <span>L3 <b class="font-num">{{ pct(routeInfo.coverage.l3) }}</b></span>
+                  <span v-for="[exchange, ratio] in routeExchangePairs" :key="exchange">
+                    {{ exchange }} <b class="font-num">{{ pct(ratio) }}</b>
+                  </span>
+                  <span v-if="routeInfo.coverage.stale_only" class="route-warn">全是陈旧快照</span>
+                  <span v-else-if="routeInfo.coverage.warming" class="route-dim">建立基线中</span>
+                </div>
+                <div v-else-if="routeInfo.coverage" class="route-line route-dim">当前源没有逐合约遥测（天勤 / 旧桥），不做覆盖判定</div>
 
-          <div class="actions-group">
-            <button type="button" class="btn btn-sm btn-action" :disabled="busy" @click="openConfigure">
+                <div v-if="routeUnvalid.length" class="route-line route-warn">
+                  缺有效行情：{{ routeUnvalidText }}
+                </div>
+
+                <div v-if="routeBlocked.length" class="route-line route-warn">
+                  阻断新增开仓：{{ routeBlocked.join('、') }}
+                </div>
+
+                <div class="route-line route-candidates">
+                  <span class="route-dim">候选</span>
+                  <button
+                    v-for="candidate in routeCandidates"
+                    :key="candidateKey(candidate)"
+                    type="button"
+                    class="route-chip"
+                    :class="{
+                      'is-active': isActiveSource(candidate),
+                      'is-blocked': !candidate.eligible && !isActiveSource(candidate),
+                    }"
+                    :disabled="routeBusy || isActiveSource(candidate) || !candidate.eligible"
+                    :title="candidateHint(candidate)"
+                    @click="switchRoute(candidate)"
+                  >
+                    {{ routeSourceLabel(candidate.source) }}
+                    <em v-if="isActiveSource(candidate)">当前</em>
+                    <em v-else-if="candidate.probe_coverage != null">{{ pct(candidate.probe_coverage) }}</em>
+                    <em v-else-if="!candidate.eligible">不可用</em>
+                  </button>
+                  <span v-if="routeNotice" class="route-dim">{{ routeNotice }}</span>
+                </div>
+              </div>
+            </div>
+          </n-popover>
+
+          <!-- 低频实例管理菜单（重命名 / 登录认证 / 配置 / 克隆 / 删除） -->
+          <n-dropdown
+            trigger="click"
+            placement="bottom-end"
+            :options="manageMenuOptions"
+            @select="onManageSelect"
+          >
+            <button type="button" class="btn btn-sm btn-action" :disabled="busy || !selected">
               <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
                 <circle cx="12" cy="12" r="3" />
                 <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z" />
               </svg>
-              配置
+              管理 ▾
             </button>
-
-            <button type="button" class="btn btn-sm btn-action" :disabled="busy" title="复制当前策略配置到新账户" @click="openCreate(true)">
-              <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                <rect x="9" y="9" width="13" height="13" rx="2" ry="2" />
-                <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
-              </svg>
-              克隆
-            </button>
-            <button
-              type="button"
-              class="btn btn-sm btn-danger"
-              :disabled="busy || !selected?.paused || selected?.instance.id === trader.instanceCatalog?.default_instance_id"
-              :title="selected?.instance.id === trader.instanceCatalog?.default_instance_id ? '默认兼容实例不能删除' : !selected?.paused ? '请先暂停实例，再删除' : '从活动列表移除实例，服务端历史文件保留'"
-              @click="openDelete"
-            >
-              删除实例
-            </button>
-          </div>
+          </n-dropdown>
         </div>
       </div>
 
-      <!-- 实例级行情观测条：配置的行情源只是"选择"，这里展示"数据是否真的在流动" -->
-      <div
-        v-if="selected"
-        class="market-strip"
-        :class="`is-${selectedMarket.tone}`"
-        :title="selectedMarketTip"
-        role="status"
-      >
+      <!-- 仅在行情断流 / 阻断开仓 / 观测中断时展示的紧凑告警条 -->
+      <div v-if="selected && hasRouteCriticalWarning" class="route-critical-banner" role="alert">
         <span class="market-dot" />
-        <strong class="market-strip-label">{{ selectedMarket.label }}</strong>
-        <template v-if="selectedMarketRow">
-          <span class="market-strip-sep">|</span>
-          <span>最后行情 <b class="font-num">{{ formatClock(selectedMarketRow.last_quote_at) }}</b></span>
-          <span v-if="selectedMarketRow.last_instrument" class="market-strip-dim">（{{ selectedMarketRow.last_instrument }}）</span>
-          <span class="market-strip-sep">|</span>
-          <span>近 1 分钟 <b class="font-num">{{ selectedMarketRow.quotes_last_minute }}</b> 笔</span>
-          <span class="market-strip-sep">|</span>
-          <span>订阅 <b class="font-num">{{ selectedMarketRow.contracts }}</b> 合约</span>
-        </template>
-        <template v-if="selectedMarketRow?.bridge">
-          <span class="market-strip-sep">|</span>
-          <span>
-            序列 <b class="font-num">{{ selectedMarketRow.bridge.latest_seq_id }}</b>
-            <span class="market-strip-seq" :class="selectedMarketRow.bridge.seq_advancing ? 'is-up' : 'is-flat'">
-              {{ selectedMarketRow.bridge.seq_advancing ? '↑' : '→' }}
-            </span>
-            （1 分钟 +{{ selectedMarketRow.bridge.seq_delta_60s }}）
-          </span>
-          <span class="market-strip-sep">|</span>
-          <span>
-            桥接 <b class="font-num">{{ selectedMarketRow.bridge.port }}</b>
-            <span v-if="!selectedMarketRow.bridge_is_feed" class="market-strip-dim">·仅参考</span>
-          </span>
-          <span class="market-strip-sep">|</span>
-          <span>桥接 tick {{ formatAge(selectedMarketRow.bridge.secs_since_tick) }}前</span>
-        </template>
-        <template v-else-if="selectedMarketRow?.port">
-          <span class="market-strip-sep">|</span>
-          <span class="market-strip-dim">桥接 {{ selectedMarketRow.port }}（未采到行情健康）</span>
-        </template>
-        <span v-if="marketRouteHint" class="market-strip-warn">{{ marketRouteHint }}</span>
-        <span v-if="trader.marketHealthError" class="market-strip-warn">观测中断：{{ trader.marketHealthError }}</span>
-      </div>
-
-      <!-- 行情路由：全局单流由谁供数、健康判定结论、以及手动切换（钉死到某个源） -->
-      <div v-if="selected && routeInfo" class="route-panel" :class="`is-${routeTone}`" role="status">
-        <div class="route-line">
-          <strong class="route-title">行情路由</strong>
-          <span class="route-badge">{{ routeStateText }}</span>
-          <span v-if="routeModeText" class="route-dim">{{ routeModeText }}</span>
-          <span v-if="routeInfo.epoch != null" class="route-dim">epoch {{ routeInfo.epoch }}</span>
-          <span class="route-source">当前 {{ routeSourceLabel(routeInfo.source_id || { kind: routeInfo.source as 'ctp' | 'tianqin', port: routeInfo.port ?? undefined }) }}</span>
-          <span v-if="routeForcedText" class="route-forced">{{ routeForcedText }}</span>
-          <span v-if="routeInfo.down" class="route-warn">当前源断流</span>
-          <span v-else-if="routeInfo.shadow_target" class="route-shadow">auto 会切到 {{ routeSourceLabel(routeInfo.shadow_target) }}</span>
-          <span v-if="routeInfo.pending_target" class="route-shadow">待提交 {{ routeInfo.pending_target }}</span>
-          <span v-if="routeInfo.failures != null && (routeInfo.fail_threshold || 0) > 0" class="route-dim">
-            连续失败 {{ routeInfo.failures }} 次（阈值 {{ routeInfo.fail_threshold }}）
-          </span>
-          <span v-if="routeShadowHint" class="route-dim">{{ routeShadowHint }}</span>
-          <button
-            v-if="routeForced"
-            type="button"
-            class="route-btn"
-            :disabled="routeBusy"
-            title="清空 forced_source / forced_ctp_port，回到配置的 mode 规则"
-            @click="releaseRoute"
-          >
-            解除手动绑定
-          </button>
-        </div>
-
-        <div v-if="routeInfo.coverage?.known" class="route-line route-coverage">
-          <span>L1 <b class="font-num">{{ pct(routeInfo.coverage.l1) }}</b></span>
-          <span>L3 <b class="font-num">{{ pct(routeInfo.coverage.l3) }}</b></span>
-          <span v-for="[exchange, ratio] in routeExchangePairs" :key="exchange">
-            {{ exchange }} <b class="font-num">{{ pct(ratio) }}</b>
-          </span>
-          <span v-if="routeInfo.coverage.stale_only" class="route-warn">全是陈旧快照</span>
-          <span v-else-if="routeInfo.coverage.warming" class="route-dim">建立基线中</span>
-        </div>
-        <div v-else-if="routeInfo.coverage" class="route-line route-dim">当前源没有逐合约遥测（天勤 / 旧桥），不做覆盖判定</div>
-
-        <div v-if="routeUnvalid.length" class="route-line route-warn">
-          缺有效行情：{{ routeUnvalidText }}
-        </div>
-
-        <div v-if="routeBlocked.length" class="route-line route-warn">
-          阻断新增开仓：{{ routeBlocked.join('、') }}
-        </div>
-
-        <div class="route-line route-candidates">
-          <span class="route-dim">候选</span>
-          <button
-            v-for="candidate in routeCandidates"
-            :key="candidateKey(candidate)"
-            type="button"
-            class="route-chip"
-            :class="{
-              'is-active': isActiveSource(candidate),
-              'is-blocked': !candidate.eligible && !isActiveSource(candidate),
-            }"
-            :disabled="routeBusy || isActiveSource(candidate) || !candidate.eligible"
-            :title="candidateHint(candidate)"
-            @click="switchRoute(candidate)"
-          >
-            {{ routeSourceLabel(candidate.source) }}
-            <em v-if="isActiveSource(candidate)">当前</em>
-            <em v-else-if="candidate.probe_coverage != null">{{ pct(candidate.probe_coverage) }}</em>
-            <em v-else-if="!candidate.eligible">不可用</em>
-          </button>
-          <span v-if="routeNotice" class="route-dim">{{ routeNotice }}</span>
-        </div>
+        <span v-if="routeInfo?.down">当前行情源断流</span>
+        <span v-if="routeBlocked.length">阻断新增开仓：{{ routeBlocked.join('、') }}</span>
+        <span v-if="trader.marketHealthError">观测中断：{{ trader.marketHealthError }}</span>
+        <span class="route-critical-hint">点击上方行情胶囊可查看详情或切换源</span>
       </div>
 
       <!-- 实例消息反馈横条（仅挂靠当前实例自身的操作提示） -->
@@ -1716,7 +1740,7 @@ watch(
 .instances-panel {
   background: #ffffff;
   border-bottom: 1px solid #e2e8f0;
-  padding: 6px 16px;
+  padding: 5px 16px;
   flex-shrink: 0;
   box-sizing: border-box;
 }
@@ -1750,8 +1774,8 @@ watch(
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding-bottom: 4px;
-  margin-bottom: 6px;
+  padding-bottom: 3px;
+  margin-bottom: 5px;
   border-bottom: 1px solid #e2e8f0;
 }
 
@@ -2141,6 +2165,85 @@ watch(
   color: #64748b;
   border-color: #e2e8f0;
 }
+.market-route-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 600;
+  border: 1px solid transparent;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: all 0.15s ease;
+}
+.market-route-pill:hover {
+  filter: brightness(0.97);
+}
+.market-route-pill.is-ok {
+  background: #f0fdf4;
+  color: #15803d;
+  border-color: #bbf7d0;
+}
+.market-route-pill.is-warn {
+  background: #fffbeb;
+  color: #b45309;
+  border-color: #fde68a;
+}
+.market-route-pill.is-bad {
+  background: #fef2f2;
+  color: #b91c1c;
+  border-color: #fecaca;
+}
+.market-route-pill.is-idle {
+  background: #f8fafc;
+  color: #475569;
+  border-color: #cbd5e1;
+}
+.market-route-pill .pill-sep {
+  opacity: 0.45;
+}
+.market-route-pill .pill-meta {
+  font-weight: 500;
+  opacity: 0.8;
+}
+.market-route-pill .pill-caret {
+  font-size: 10px;
+  opacity: 0.65;
+  margin-left: 1px;
+}
+
+.market-route-popover {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.market-route-popover .market-strip,
+.market-route-popover .route-panel {
+  margin-top: 0;
+}
+
+.route-critical-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 5px;
+  padding: 3px 10px;
+  border-radius: 6px;
+  background: #fef2f2;
+  border: 1px solid #fecaca;
+  color: #991b1b;
+  font-size: 11.5px;
+  font-weight: 600;
+}
+.route-critical-hint {
+  margin-left: auto;
+  font-weight: 500;
+  opacity: 0.78;
+}
+
 .market-dot {
   width: 6px;
   height: 6px;

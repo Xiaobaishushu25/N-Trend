@@ -608,7 +608,7 @@ function toggleAllHistoryCards() {
   expandedHistoryIds.value = {}
 }
 
-const positionsAllCollapsed = ref(false)
+const positionsAllCollapsed = ref(true)
 const expandedPositionKeys = ref<Record<string, boolean>>({})
 function positionCardKey(pos: { instrument_id: string; direction: string }): string {
   return `${pos.instrument_id}_${pos.direction}`
@@ -1286,20 +1286,45 @@ function getSlippageInfo(fillPrice: number, plannedPrice?: number | null, direct
 <template>
   <div class="live-trader-page">
     <TraderInstancesPanel @open-window="handleOpenInstanceWindow" />
-    <!-- 1. 顶部控制栏与柜台状态（高密度专业布局） -->
+    <!-- 1. 顶部控制栏（高密度单行布局：策略元信息 + 执行模式 + 紧急处置） -->
     <header class="trader-header" @mousedown="onHeaderMouseDown">
       <div class="header-top-row">
         <div class="header-status-box">
-          <span class="live-status-pill" :class="trader.bridgeOnline ? 'is-online' : 'is-offline'"
-            title="此处表示柜台通信状态；执行行情是否连续，请查看右侧风险提示。">
-            <span class="status-indicator-dot" />
-            {{ trader.bridgeOnline ? '柜台通信正常' : '柜台通信中断' }}
-          </span>
-          <span class="header-subtitle font-num">
-            柜台更新: {{ formatAccountUpdateTime(trader.account?.updated_at) }}
-          </span>
+          <!-- 策略配置与版本元信息（内联紧凑展示） -->
+          <div v-if="trader.currentStrategy" class="strategy-meta-inline">
+            <span class="strat-title-tag">
+              <n-icon :component="Target" :size="12" />
+              <span>策略</span>
+            </span>
+            <span class="strat-version-badge" :title="activeRevisionKey || ''">
+              {{ revisionLabels[activeRevisionKey || ''] || '默认配置' }}
+            </span>
+            <div v-if="currentStrategyOverviewItems.length" class="strat-params-group">
+              <span
+                v-for="(item, idx) in currentStrategyOverviewItems"
+                :key="idx"
+                class="strat-param-chip font-num"
+              >
+                {{ item }}
+              </span>
+            </div>
+            <span v-if="positionRevisions.oldPositions" class="strat-old-alert" title="当前存在按历史策略版本执行开仓的活跃持仓">
+              <n-icon :component="AlertTriangle" :size="12" />
+              旧版 {{ positionRevisions.oldPositions }} 笔
+            </span>
+            <button
+              type="button"
+              class="strat-history-btn"
+              title="查看该实例的策略变更历史与各版本配置快照"
+              @click="openRevisions()"
+            >
+              <n-icon :component="History" :size="12" />
+              <span>变更历史</span>
+            </button>
+          </div>
+
           <span v-if="trader.errorMsg" class="error-inline">
-            · <span class="error-msg-text">{{ trader.errorMsg }}</span>
+            <span class="error-msg-text">{{ trader.errorMsg }}</span>
             <n-button text size="tiny" type="error" class="retry-btn" :loading="trader.refreshing" @click="trader.refresh">
               重试
             </n-button>
@@ -1308,7 +1333,7 @@ function getSlippageInfo(fillPrice: number, plannedPrice?: number | null, direct
               size="tiny"
               type="warning"
               secondary
-              style="margin-left: 8px;"
+              style="margin-left: 6px;"
               @click="trader.syncBrokerPositions"
             >
               按柜台核销
@@ -1385,44 +1410,6 @@ function getSlippageInfo(fillPrice: number, plannedPrice?: number | null, direct
             刷新
           </n-button>
         </div>
-      </div>
-
-      <!-- 策略配置与版本元信息横条 -->
-      <div v-if="trader.currentStrategy" class="strategy-meta-bar">
-        <div class="strat-meta-main">
-          <div class="strat-title-tag">
-            <n-icon :component="Target" :size="13" />
-            <span>当前策略</span>
-          </div>
-          <span class="strat-version-badge" :title="activeRevisionKey || ''">
-            {{ revisionLabels[activeRevisionKey || ''] || '默认配置' }}
-          </span>
-
-          <div v-if="currentStrategyOverviewItems.length" class="strat-params-group">
-            <span
-              v-for="(item, idx) in currentStrategyOverviewItems"
-              :key="idx"
-              class="strat-param-chip font-num"
-            >
-              {{ item }}
-            </span>
-          </div>
-
-          <span v-if="positionRevisions.oldPositions" class="strat-old-alert" title="当前存在按历史策略版本执行开仓的活跃持仓">
-            <n-icon :component="AlertTriangle" :size="12" />
-            旧版持仓 {{ positionRevisions.oldPositions }} 笔
-          </span>
-        </div>
-
-        <button
-          type="button"
-          class="strat-history-btn"
-          title="查看该实例的策略变更历史与各版本配置快照"
-          @click="openRevisions()"
-        >
-          <n-icon :component="History" :size="13" />
-          <span>策略变更历史</span>
-        </button>
       </div>
 
       <!-- 平仓执行进度监控卡片 -->
@@ -1584,11 +1571,6 @@ function getSlippageInfo(fillPrice: number, plannedPrice?: number | null, direct
           <span class="acc-val font-num">
             {{ trader.account?.risk_ratio != null ? (trader.account.risk_ratio * 100).toFixed(2) + '%' : (trader.account?.balance ? (((trader.account.margin || 0) / trader.account.balance) * 100).toFixed(2) + '%' : '—') }}
           </span>
-        </div>
-        <div class="acc-divider" />
-        <div class="acc-col">
-          <span class="acc-label">交易日</span>
-          <span class="acc-val font-num">{{ trader.health?.trading_day || '—' }}</span>
         </div>
       </div>
 
@@ -1951,6 +1933,13 @@ function getSlippageInfo(fillPrice: number, plannedPrice?: number | null, direct
 
                 <div class="head-right">
                   <span
+                    v-if="pos.managed && !isPositionExpanded(positionCardKey(pos))"
+                    class="pos-compact-risk font-num"
+                    title="当前动态止损价与单笔 1.0R 风险"
+                  >
+                    止损 {{ fmtPrice(pos.managed.current_stop_price) }} · 1R {{ pos.managed.risk.toFixed(1) }}点
+                  </span>
+                  <span
                     class="pos-profit-pill font-num"
                     :class="(pos.position_profit ?? 0) >= 0 ? 'is-up' : 'is-down'"
                   >
@@ -1960,6 +1949,9 @@ function getSlippageInfo(fillPrice: number, plannedPrice?: number | null, direct
                     <n-icon :component="Check" size="14" /> 第一手已在 +1.0R 平仓锁定保本
                   </span>
                   <span v-if="pos.managed" class="held-bars">已持仓 {{ pos.managed.bars_held }} 根K线</span>
+                  <span class="pos-expand-caret" :title="isPositionExpanded(positionCardKey(pos)) ? '收起明细' : '展开时间轴与止损明细'">
+                    {{ isPositionExpanded(positionCardKey(pos)) ? '▾' : '▸' }}
+                  </span>
                 </div>
               </div>
 
@@ -2700,6 +2692,33 @@ function getSlippageInfo(fillPrice: number, plannedPrice?: number | null, direct
         </div>
       </section>
     </main>
+
+    <!-- 底部全局状态栏（系统遥测与柜台心跳下沉，释放顶部可视空间） -->
+    <footer class="global-status-bar" aria-label="系统运行状态">
+      <div class="status-bar-left">
+        <span class="live-status-pill" :class="trader.bridgeOnline ? 'is-online' : 'is-offline'"
+          title="此处表示柜台通信状态；行情链路详情请点击顶部行情胶囊查看。">
+          <span class="status-indicator-dot" />
+          {{ trader.bridgeOnline ? '柜台通信正常' : '柜台通信中断' }}
+        </span>
+        <span class="status-bar-item font-num">
+          柜台更新: {{ formatAccountUpdateTime(trader.account?.updated_at) }}
+        </span>
+        <span class="status-bar-sep">|</span>
+        <span class="status-bar-item font-num">
+          交易日: {{ trader.account?.trading_day || trader.health?.trading_day || '—' }}
+        </span>
+      </div>
+      <div class="status-bar-right">
+        <span v-if="trader.marketHealth?.route" class="status-bar-item font-num">
+          行情路由: {{ trader.marketHealth.route.down ? '断流' : (trader.marketHealth.route.state || '—') }}
+          ({{ trader.marketHealth.route.source?.toUpperCase() }}{{ trader.marketHealth.route.port ? ` ${trader.marketHealth.route.port}` : '' }})
+        </span>
+        <span v-if="trader.currentStrategy" class="status-bar-item font-num">
+          · {{ trader.currentStrategy.strategy_id }} V{{ trader.currentStrategy.code_version }}
+        </span>
+      </div>
+    </footer>
 
     <n-modal v-model:show="showRevisionHistory" preset="card" title="策略变更历史"
       style="width: 720px; max-width: 94vw;">
@@ -3505,7 +3524,7 @@ function getSlippageInfo(fillPrice: number, plannedPrice?: number | null, direct
 
 /* 顶部 Header */
 .trader-header {
-  padding: 10px 18px 8px 18px;
+  padding: 6px 16px;
   background: #ffffff;
   border-bottom: 1px solid #e2e8f0;
   flex-shrink: 0;
@@ -3514,10 +3533,17 @@ function getSlippageInfo(fillPrice: number, plannedPrice?: number | null, direct
 .header-top-row {
   display: flex;
   flex-wrap: wrap;
-  gap: 8px 16px;
+  gap: 6px 12px;
   justify-content: space-between;
   align-items: center;
-  margin-bottom: 8px;
+  margin-bottom: 6px;
+}
+
+.strategy-meta-inline {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
 }
 
 .header-status-box {
@@ -3657,22 +3683,22 @@ function getSlippageInfo(fillPrice: number, plannedPrice?: number | null, direct
   font-weight: 600;
 }
 
-/* 资金横条（高对比度，数字醒目放大） */
+/* 资金横条（高对比度，紧缩高度） */
 .account-strip {
   display: flex;
   align-items: center;
   background: #ffffff;
-  padding: 8px 16px;
-  border-radius: 8px;
+  padding: 5px 14px;
+  border-radius: 7px;
   border: 1px solid #e2e8f0;
-  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.04);
-  margin-bottom: 8px;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.03);
+  margin-bottom: 5px;
 }
 
 .acc-col {
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  gap: 1px;
   flex: 1;
 }
 
@@ -3683,11 +3709,11 @@ function getSlippageInfo(fillPrice: number, plannedPrice?: number | null, direct
 }
 
 .acc-val {
-  font-size: 18px;
+  font-size: 15px;
   font-weight: 800;
   line-height: 1.2;
   color: #0f172a;
-  letter-spacing: -0.3px;
+  letter-spacing: -0.2px;
 }
 
 .is-available {
@@ -3712,9 +3738,9 @@ function getSlippageInfo(fillPrice: number, plannedPrice?: number | null, direct
 
 .acc-divider {
   width: 1px;
-  height: 28px;
+  height: 22px;
   background: #e2e8f0;
-  margin: 0 12px;
+  margin: 0 10px;
 }
 
 /* 实盘 KPI 看板 */
@@ -3722,13 +3748,13 @@ function getSlippageInfo(fillPrice: number, plannedPrice?: number | null, direct
   min-width: 0;
   display: grid;
   grid-template-columns: repeat(5, minmax(0, 1fr));
-  gap: 12px;
+  gap: 10px;
   align-items: center;
   background: #ffffff;
   border: 1px solid #e2e8f0;
-  border-radius: 8px;
-  padding: 8px 16px;
-  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.04);
+  border-radius: 7px;
+  padding: 5px 14px;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.03);
 }
 
 .strategy-kpi-bar {
@@ -3916,7 +3942,7 @@ function getSlippageInfo(fillPrice: number, plannedPrice?: number | null, direct
 }
 
 .kpi-num {
-  font-size: 19px;
+  font-size: 16px;
   font-weight: 800;
   line-height: 1.2;
   color: #0f172a;
@@ -3945,7 +3971,7 @@ function getSlippageInfo(fillPrice: number, plannedPrice?: number | null, direct
   gap: 8px;
   justify-content: space-between;
   align-items: center;
-  padding: 8px 18px;
+  padding: 6px 16px;
   background: #ffffff;
   border-bottom: 1px solid #e2e8f0;
   flex-shrink: 0;
@@ -3963,8 +3989,53 @@ function getSlippageInfo(fillPrice: number, plannedPrice?: number | null, direct
   min-width: 0;
   min-height: 0;
   overflow-y: auto;
-  padding: 14px 20px 60px 20px;
+  padding: 10px 16px 20px 16px;
   box-sizing: border-box;
+}
+
+/* 持仓卡片紧凑模式 */
+.pos-compact-risk {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: #475569;
+  background: #f1f5f9;
+  border: 1px solid #e2e8f0;
+  border-radius: 4px;
+  padding: 1px 7px;
+}
+
+.pos-expand-caret {
+  font-size: 11px;
+  color: #94a3b8;
+  margin-left: 2px;
+  cursor: pointer;
+}
+
+/* 底部全局状态栏 */
+.global-status-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 3px 16px;
+  min-height: 26px;
+  background: #f1f5f9;
+  border-top: 1px solid #e2e8f0;
+  font-size: 11.5px;
+  color: #64748b;
+  flex-shrink: 0;
+}
+
+.status-bar-left,
+.status-bar-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.status-bar-sep {
+  color: #cbd5e1;
 }
 
 
