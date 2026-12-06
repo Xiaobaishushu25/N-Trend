@@ -722,6 +722,10 @@ export interface RecentOutcomeFilters {
   sampleScope?: 'deduplicated' | 'all'
   /** 只看至少有一个策略实例已开仓或持仓的信号（服务端按实例轨迹解析）。 */
   instanceTriggered?: boolean
+  /** 多选触发来源组合过滤：可包含 'benchmark' 及任意实例 ID。 */
+  triggeredSources?: string[]
+  /** 多选触发来源组合模式：false=并集，true=交集。 */
+  triggeredMatchAll?: boolean
   /** Navigation context only; never a signal admission condition. */
   pageOffset?: number
   pageSize?: number

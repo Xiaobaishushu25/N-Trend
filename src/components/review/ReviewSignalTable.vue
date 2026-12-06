@@ -38,17 +38,15 @@ const showInstanceSummary = ref(false)
 const instanceScope = ref<'page' | 'snapshot'>('page')
 const exporting = ref(false)
 
-type StageKey = 'all' | 'closed' | 'open' | 'pending' | 'instanceTriggered'
+type StageKey = 'all' | 'closed' | 'open' | 'pending'
 const STAGE_OPTIONS: { key: StageKey; label: string }[] = [
   { key: 'all', label: '全部信号' },
   { key: 'closed', label: '已平仓' },
   { key: 'open', label: '持仓中' },
   { key: 'pending', label: '待触发' },
-  { key: 'instanceTriggered', label: '实例触发' },
 ]
 
 const stage = computed<StageKey>(() => {
-  if (published.browserFilters.instanceTriggered) return 'instanceTriggered'
   const states = published.browserFilters.states ?? []
   if (states.length === 1 && states[0] === 'closed') return 'closed'
   if (states.length === 1 && states[0] === 'open') return 'open'
@@ -72,7 +70,41 @@ async function setStage(next: StageKey) {
     outcome: null,
     exitReasons: [],
     terminalReasons: [],
-    instanceTriggered: next === 'instanceTriggered',
+  })
+  await published.loadReviewPage()
+}
+
+const triggeredSources = computed(() => published.browserFilters.triggeredSources ?? [])
+const triggeredMatchAll = computed(() => !!published.browserFilters.triggeredMatchAll)
+const triggerSourceOptions = computed(() => {
+  const opts = [{ label: '基准回放触发', value: 'benchmark' }]
+  const list = instances.knownInstances.length
+    ? instances.knownInstances
+    : (instances.summary?.instances ?? []).map((i) => ({
+        instance_id: i.instance_id,
+        instance_name: i.instance_name,
+        strategy_id: i.strategy_id,
+      }))
+  for (const item of list) {
+    opts.push({
+      label: `${item.instance_name || item.instance_id} (${item.strategy_id})`,
+      value: item.instance_id,
+    })
+  }
+  return opts
+})
+
+async function setTriggeredSources(values: string[]) {
+  published.updateBrowserFilterDraft({
+    triggeredSources: values,
+    instanceTriggered: false,
+  })
+  await published.loadReviewPage()
+}
+
+async function toggleTriggeredMatchAll() {
+  published.updateBrowserFilterDraft({
+    triggeredMatchAll: !triggeredMatchAll.value,
   })
   await published.loadReviewPage()
 }
@@ -442,9 +474,31 @@ watch(
           :value="exitReason"
           size="tiny"
           :options="exitReasonOptions"
-          style="width: 120px"
+          style="width: 116px"
           @update:value="setExitReason"
         />
+        <n-select
+          :value="triggeredSources"
+          multiple
+          clearable
+          size="tiny"
+          placeholder="触发来源(多选)"
+          :options="triggerSourceOptions"
+          :max-tag-count="1"
+          :consistent-menu-width="false"
+          style="width: 184px"
+          @update:value="setTriggeredSources"
+        />
+        <button
+          v-if="triggeredSources.length >= 2"
+          type="button"
+          class="match-mode-btn"
+          :class="{ 'is-and': triggeredMatchAll }"
+          :title="triggeredMatchAll ? '当前：交集（所有已选来源均需触发）— 点击切换为并集' : '当前：并集（任一已选来源触发即可）— 点击切换为交集'"
+          @click="toggleTriggeredMatchAll"
+        >
+          {{ triggeredMatchAll ? '交集' : '并集' }}
+        </button>
         <span class="count rv-num">{{ published.browserLoading ? '…' : published.browserTotal.toLocaleString() }} 条</span>
         <span class="sub rv-num">{{ metricLabel }} · 已评 {{ published.browserScored }} / 待评 {{ published.browserUnscored }}</span>
       </div>
@@ -642,6 +696,22 @@ watch(
   color: var(--rv-primary);
   font-weight: 600;
   box-shadow: 0 1px 2px rgba(15, 23, 42, 0.06);
+}
+.match-mode-btn {
+  border: 1px solid var(--rv-border);
+  background: #ffffff;
+  color: var(--rv-text-2);
+  font-size: 11px;
+  font-weight: 600;
+  height: 22px;
+  padding: 0 7px;
+  border-radius: 4px;
+  cursor: pointer;
+}
+.match-mode-btn.is-and {
+  border-color: var(--rv-primary-border);
+  background: var(--rv-primary-weak);
+  color: var(--rv-primary);
 }
 .count {
   color: var(--rv-text);

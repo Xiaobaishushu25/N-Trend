@@ -469,6 +469,22 @@ impl InstanceManager {
     pub async fn triggered_event_ids(&self, refresh: bool) -> Result<Vec<i64>> {
         signal_trace::triggered_event_ids(self, &self.trace_cache, refresh).await
     }
+    /// 按指定实例集合查询已开仓或持仓的信号 event_id 集合。
+    pub async fn triggered_event_ids_for(
+        &self,
+        instance_ids: &[String],
+        match_all: bool,
+        refresh: bool,
+    ) -> Result<Vec<i64>> {
+        signal_trace::triggered_event_ids_for(
+            self,
+            &self.trace_cache,
+            instance_ids,
+            match_all,
+            refresh,
+        )
+        .await
+    }
     /// 实盘信号接入时间；早于它的预警不属于该实例的“漏开仓”。
     pub(crate) async fn execution_not_before(&self) -> i64 {
         repo::get_setting(&self.db, "execution_signal_not_before")

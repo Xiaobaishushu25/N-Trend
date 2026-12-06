@@ -28,6 +28,10 @@ pub struct ReviewFilters {
     /// 只保留至少有一个策略实例已开仓或持仓的信号。
     /// 前端只需传布尔值；服务端按实例轨迹解析为 `resolved_triggered_ids`。
     pub instance_triggered: bool,
+    /// 多选触发来源组合过滤：可包含 `"benchmark"`（基准回放触发）及任意实盘实例 ID。
+    pub triggered_sources: Vec<String>,
+    /// 多选触发来源组合模式：false=任一命中（并集），true=全部命中（交集）。
+    pub triggered_match_all: bool,
     /// 服务端展开后的白名单。`None` 表示未启用；`Some(ids)` 表示按 ids 过滤，空集合即零结果。
     /// 由服务端覆盖写入，前端传入的值会被忽略。
     #[serde(skip_serializing_if = "Option::is_none")]

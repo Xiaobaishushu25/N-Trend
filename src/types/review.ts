@@ -11,6 +11,8 @@ export interface ReviewFiltersV2 {
   time_start?: string | null; time_end?: string | null; sessions?: ReviewSession[]
   sample_scope?: 'deduplicated' | 'all'
   instance_triggered?: boolean
+  triggered_sources?: string[]
+  triggered_match_all?: boolean
 }
 export interface ReviewQuery {
   filters?: ReviewFiltersV2

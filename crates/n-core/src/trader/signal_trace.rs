@@ -316,19 +316,49 @@ pub(crate) async fn triggered_event_ids(
     cache: &TraceCache,
     refresh: bool,
 ) -> Result<Vec<i64>> {
+    triggered_event_ids_for(manager, cache, &[], false, refresh).await
+}
+
+/// 按指定实例集合过滤已开仓或持仓的信号集合（`instance_ids` 为空表示全部实例；`match_all` 为 true 时取交集）。
+pub(crate) async fn triggered_event_ids_for(
+    manager: &InstanceManager,
+    cache: &TraceCache,
+    instance_ids: &[String],
+    match_all: bool,
+    refresh: bool,
+) -> Result<Vec<i64>> {
     let not_before = cache.not_before(manager).await;
     let runtimes = sorted_runtimes(manager).await;
-    let mut ids = std::collections::BTreeSet::new();
-    for runtime in &runtimes {
+    let selected: Vec<_> = if instance_ids.is_empty() {
+        runtimes
+    } else {
+        runtimes
+            .into_iter()
+            .filter(|r| instance_ids.iter().any(|id| id == &r.definition.id))
+            .collect()
+    };
+    if !instance_ids.is_empty() && match_all && selected.len() < instance_ids.len() {
+        return Ok(Vec::new());
+    }
+    let mut result: Option<std::collections::BTreeSet<i64>> = None;
+    for runtime in &selected {
         let index = index_for(cache, runtime, refresh).await?;
         let meta = InstanceMeta {
             id: &runtime.definition.id,
             name: &runtime.definition.name,
             created_at: runtime.definition.created_at,
         };
-        ids.extend(triggered_ids_in_index(&index, meta, not_before));
+        let current = triggered_ids_in_index(&index, meta, not_before);
+        result = Some(match result {
+            None => current,
+            Some(prev) if match_all => prev.intersection(&current).copied().collect(),
+            Some(mut prev) => {
+                prev.extend(current);
+                prev
+            }
+        });
     }
-    Ok(ids.into_iter().collect())
+    Ok(result.unwrap_or_default().into_iter().collect())
 }
 
 /// 单个实例内已开仓或持仓的信号集合。

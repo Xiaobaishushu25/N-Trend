@@ -138,6 +138,8 @@ export function publishedQuery(f: RecentOutcomeFilters, size: number): ReviewQue
       time_field: f.timeField === 'trigger' ? 'entry' : 'warning', time_start: f.timeStart || null, time_end: f.timeEnd || null,
       sessions: f.hourStart || f.hourEnd ? [{ start: f.hourStart || '00:00', end: f.hourEnd || '23:59' }] : [], sample_scope: f.sampleScope || 'deduplicated',
       instance_triggered: !!f.instanceTriggered,
+      triggered_sources: f.triggeredSources ?? [],
+      triggered_match_all: !!f.triggeredMatchAll,
     },
     sort_by: f.sortBy?.startsWith('score') ? 'score'
       : f.sortBy?.startsWith('net_r') ? 'net_r'

@@ -51,11 +51,18 @@ pub async fn query(
     device: AuthDevice,
     Json(mut q): Json<ReviewQuery>,
 ) -> Result<Json<ReviewQueryResponse>, Failure> {
-    if q.filters.instance_triggered {
+    let instance_ids: Vec<String> = q
+        .filters
+        .triggered_sources
+        .iter()
+        .filter(|s| s.as_str() != "benchmark")
+        .cloned()
+        .collect();
+    if q.filters.instance_triggered || !instance_ids.is_empty() {
         // 白名单必须由服务端从实例轨迹解析；忽略前端可能携带的同名字段。
         let ids = match ctx.instances.get() {
             Some(manager) => manager
-                .triggered_event_ids(false)
+                .triggered_event_ids_for(&instance_ids, q.filters.triggered_match_all, false)
                 .await
                 .map_err(failure)?,
             None => Vec::new(),

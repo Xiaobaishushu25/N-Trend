@@ -148,12 +148,21 @@ pub(crate) fn validate(q: &ReviewQuery) -> Result<()> {
             .is_some_and(|(a, b)| a >= b),
         "empty or reversed time interval"
     );
-    if f.instance_triggered {
+    let has_instance_sources =
+        f.instance_triggered || f.triggered_sources.iter().any(|s| s != "benchmark");
+    if has_instance_sources {
         anyhow::ensure!(
             f.resolved_triggered_ids.is_some(),
             "instance-triggered filter requires server-resolved event ids"
         );
     }
+    anyhow::ensure!(
+        f.triggered_sources.len() <= 50
+            && f.triggered_sources
+                .iter()
+                .all(|s| !s.is_empty() && s.len() <= 64),
+        "invalid triggered_sources"
+    );
     if let Some(ids) = &f.resolved_triggered_ids {
         anyhow::ensure!(ids.len() <= 20_000, "too many triggered event ids");
     }
@@ -204,7 +213,21 @@ pub(crate) fn selection(q: &ReviewQuery) -> (String, Vec<sea_orm::Value>) {
     };
     let mut conditions = vec!["1=1".into()];
     let mut values = vec![];
-    if let Some(ids) = &f.resolved_triggered_ids {
+    let has_benchmark = f.triggered_sources.iter().any(|s| s == "benchmark");
+    let has_instances =
+        f.instance_triggered || f.triggered_sources.iter().any(|s| s != "benchmark");
+    if has_benchmark && has_instances {
+        if let Some(ids) = &f.resolved_triggered_ids {
+            let json = serde_json::to_string(ids).unwrap_or_else(|_| "[]".into());
+            let op = if f.triggered_match_all { "AND" } else { "OR" };
+            conditions.push(format!(
+                "(r.state IN ('open','closed') {op} r.event_id IN (SELECT value FROM json_each(?)))"
+            ));
+            values.push(json.into());
+        }
+    } else if has_benchmark {
+        conditions.push("r.state IN ('open','closed')".into());
+    } else if let Some(ids) = &f.resolved_triggered_ids {
         // 用 JSON 数组 + json_each 绑定，避免大批量 IN 占位符触发 SQLite 参数上限。
         let json = serde_json::to_string(ids).unwrap_or_else(|_| "[]".into());
         conditions.push("r.event_id IN (SELECT value FROM json_each(?))".into());
