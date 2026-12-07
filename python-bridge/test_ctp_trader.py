@@ -326,10 +326,19 @@ class QueryTests(unittest.TestCase):
         self.m.request_sync()
         self.m._start_periodic_query()
         self.assertTrue(self.m.api.wait_for(1))
-        with self.m._condition:
-            self.m._inflight["started"] -= 10
-            self.m._condition.notify_all()
-            self.m._condition.wait_for(lambda: bool(self.m.sync_error), timeout=1)
+        with self.assertLogs("CtpTrader", level="WARNING") as captured:
+            with self.m._condition:
+                kind = self.m._inflight["kind"]
+                request_id = self.m._inflight["id"]
+                self.m._inflight["started"] -= 10
+                self.m._condition.notify_all()
+                self.m._condition.wait_for(lambda: bool(self.m.sync_error), timeout=1)
+        timeout_log = "\n".join(captured.output)
+        self.assertIn("[柜台查询超时]", timeout_log)
+        self.assertIn(f"kind={kind}", timeout_log)
+        self.assertIn(f"request_id={request_id}", timeout_log)
+        self.assertIn("elapsed_seconds=", timeout_log)
+        self.assertIn("timeout_seconds=0.020", timeout_log)
         self.assertIsNotNone(self.m._inflight)
         self.assertEqual(len(self.m.api.calls), 1)
         self.assertFalse(self.m.is_ready)

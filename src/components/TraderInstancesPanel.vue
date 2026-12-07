@@ -53,10 +53,10 @@ const marketRouteHint = computed(() => {
 const ROUTE_STATE_TEXT: Record<string, string> = {
   idle: '空闲',
   active: '正常',
-  degraded: '已降级',
+  degraded: '行情停滞',
   switching: '切换中',
-  fallback_tianqin: '天勤兜底',
-  alert_only: '仅告警',
+  fallback_tianqin: '切换中',
+  alert_only: '无可用行情',
 }
 const ROUTE_MODE_TEXT: Record<string, string> = {
   disabled: '不自动切换',
@@ -64,7 +64,10 @@ const ROUTE_MODE_TEXT: Record<string, string> = {
   auto: '自动切换',
 }
 const routeInfo = computed(() => trader.marketHealth?.route ?? null)
-const routeStateText = computed(() => ROUTE_STATE_TEXT[routeInfo.value?.state || ''] || (routeInfo.value?.state || '—'))
+const routeStateText = computed(() => {
+  if (routeInfo.value?.state === 'active' && routeInfo.value?.using_backup) return '备用供数'
+  return ROUTE_STATE_TEXT[routeInfo.value?.state || ''] || (routeInfo.value?.state || '—')
+})
 const routeModeText = computed(() => ROUTE_MODE_TEXT[routeInfo.value?.mode || ''] || '')
 const routeTone = computed(() => {
   const state = routeInfo.value?.state
@@ -168,6 +171,7 @@ const routeUnvalidText = computed(() => {
 const routeShadowHint = computed(() => (routeInfo.value?.mode === 'auto' ? '' : '仅观测，不改源、不阻断开仓'))
 const routeBusy = ref(false)
 const routeNotice = ref('')
+const routeNoticeTarget = ref<MarketRouteSource | null>(null)
 
 function routeSourceLabel(source?: MarketRouteSource | null): string {
   if (!source) return '—'
@@ -190,6 +194,7 @@ function candidateHint(candidate: MarketRouteCandidate): string {
       disconnected: '未连接',
       not_logged_in: '未登录',
       blacklisted: '预检失败被临时封禁',
+      disabled_by_config: '行情已由配置排除，交易柜台不受影响',
       unreachable: '不可达',
     }
     return text[reason] || reason
@@ -201,6 +206,18 @@ function candidateHint(candidate: MarketRouteCandidate): string {
 function pct(value?: number | null): string {
   return value == null || !Number.isFinite(value) ? '—' : `${Math.round(value * 100)}%`
 }
+function routeMatchesTarget(route: typeof routeInfo.value, target: MarketRouteSource): boolean {
+  if (!route || !route.stream_id || route.source !== target.kind) return false
+  return target.kind === 'tianqin' || route.port === target.port
+}
+
+// 天勤只在首条有效 tick 后提交 source + stream_id；CTP 则在目标事件流
+// 建立后提交。轮询观察到服务端提交事实时，清除已经过期的等待提示。
+watch([routeInfo, routeNoticeTarget], ([route, target]) => {
+  if (!target || !routeMatchesTarget(route, target)) return
+  routeNotice.value = ''
+  routeNoticeTarget.value = null
+})
 async function switchRoute(candidate: MarketRouteCandidate) {
   if (routeBusy.value || isActiveSource(candidate)) return
   const label = routeSourceLabel(candidate.source)
@@ -215,9 +232,11 @@ async function switchRoute(candidate: MarketRouteCandidate) {
   routeNotice.value = ''
   try {
     await trader.switchQuoteRoute(candidate.source.kind, candidate.source.port)
+    routeNoticeTarget.value = { ...candidate.source }
     routeNotice.value = `已提交切换到 ${label}，等待首条新行情`
     message?.success(`已提交切换到 ${label}`)
   } catch (e) {
+    routeNoticeTarget.value = null
     error.value = formatErrorMessage(e)
   } finally {
     routeBusy.value = false
@@ -234,6 +253,7 @@ async function releaseRoute() {
   if (!confirmed) return
   routeBusy.value = true
   routeNotice.value = ''
+  routeNoticeTarget.value = null
   try {
     await trader.releaseQuoteRoute()
     routeNotice.value = '已解除手动绑定'
@@ -1154,6 +1174,7 @@ watch(
                   <span v-if="routeModeText" class="route-dim">{{ routeModeText }}</span>
                   <span v-if="routeInfo.epoch != null" class="route-dim">epoch {{ routeInfo.epoch }}</span>
                   <span class="route-source">当前 {{ routeSourceLabel(routeInfo.source_id || { kind: routeInfo.source as 'ctp' | 'tianqin', port: routeInfo.port ?? undefined }) }}</span>
+                  <span v-if="routeInfo.next_candidate" class="route-dim">下一候选 {{ routeSourceLabel(routeInfo.next_candidate) }}</span>
                   <span v-if="routeForcedText" class="route-forced">{{ routeForcedText }}</span>
                   <span v-if="routeInfo.down" class="route-warn">当前源断流</span>
                   <span v-else-if="routeInfo.shadow_target" class="route-shadow">auto 会切到 {{ routeSourceLabel(routeInfo.shadow_target) }}</span>
@@ -1211,6 +1232,7 @@ watch(
                     {{ routeSourceLabel(candidate.source) }}
                     <em v-if="isActiveSource(candidate)">当前</em>
                     <em v-else-if="candidate.probe_coverage != null">{{ pct(candidate.probe_coverage) }}</em>
+                    <em v-else-if="candidate.reason === 'disabled_by_config'">已排除</em>
                     <em v-else-if="!candidate.eligible">不可用</em>
                   </button>
                   <span v-if="routeNotice" class="route-dim">{{ routeNotice }}</span>

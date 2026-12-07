@@ -123,6 +123,11 @@ pub async fn switch_quote_route(
                         .port
                         .filter(|port| *port > 0)
                         .ok_or_else(|| anyhow::anyhow!("切换到 CTP 必须指定 port"))?;
+                    let config = ctx.services.config().await;
+                    anyhow::ensure!(
+                        !config.quote_route.market_port_disabled(port),
+                        "行情桥 {port} 已被 disabled_ctp_market_ports 禁用，仅保留交易柜台能力"
+                    );
                     let health = tokio::time::timeout(
                         std::time::Duration::from_millis(800),
                         n_core::trader::CtpTraderClient::for_port(port).market_health(),

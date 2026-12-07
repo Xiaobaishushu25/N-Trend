@@ -1244,12 +1244,16 @@ export interface MarketRouteState {
   shadow_target?: MarketRouteSource | null
   switch_target?: MarketRouteSource | null
   pending_target?: string | null
+  next_candidate?: MarketRouteSource | null
+  primary_source?: MarketRouteSource | null
+  using_backup?: boolean
   failures?: number
   fail_threshold?: number
   down?: boolean
   forced_source?: string
   forced_ctp_port?: number
   preferred_ports?: number[]
+  disabled_ctp_market_ports?: number[]
   coverage?: MarketRouteCoverage | null
   blocked_contracts?: string[]
   candidates?: MarketRouteCandidate[]

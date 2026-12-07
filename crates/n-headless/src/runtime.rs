@@ -1343,9 +1343,6 @@ fn spawn_execution(ctx: Arc<ServerContext>) {
                 stream_id.clear();
                 cursor = 0;
                 ctp_disconnected = false;
-                if record_quote_route(&quote_ctx, &quote_source, None, "").await {
-                    tick_gate.on_source_commit();
-                }
             }
             // TTL 到期的预检租约按差集退订，绝不退订正在供数的合约。
             let desired: std::collections::BTreeSet<String> =
@@ -1408,23 +1405,9 @@ fn spawn_execution(ctx: Arc<ServerContext>) {
                             }
                             stream_id = id.into();
                             cursor = next;
-                            quote_ctx.quote_route.note_current_down(false);
-                            if routed_stream != stream_id {
-                                routed_stream = stream_id.clone();
-                                if record_quote_route(
-                                    &quote_ctx,
-                                    &n_core::trader::QuoteSource::Tianqin,
-                                    None,
-                                    &stream_id,
-                                )
-                                .await
-                                {
-                                    tick_gate.on_source_commit();
-                                }
-                            }
-                            handle_market_recovered(&quote_ctx).await;
 
                             let mut quotes = Vec::new();
+                            let mut has_valid_tick = false;
                             for event in events {
                                 let code = event["code"].as_str().unwrap_or("");
                                 let quote =
@@ -1432,6 +1415,7 @@ fn spawn_execution(ctx: Arc<ServerContext>) {
                                         code,
                                         &event["quote"],
                                     );
+                                has_valid_tick |= quote.valid_at(received_at);
                                 // 天勤事件流不提供成交量：指纹退化为 (交易所时间, 价格)。
                                 match tick_gate.accept(
                                     crate::quote_route::SourceId::Tianqin,
@@ -1452,6 +1436,31 @@ fn spawn_execution(ctx: Arc<ServerContext>) {
                                         gate_out_of_order += 1;
                                     }
                                 }
+                            }
+                            // 连到 HTTP 事件流不等于已经拿到可执行行情。只有首条
+                            // 时间、价格、最小变动与涨跌停均有效的 tick 到达后才提交
+                            // 天勤源，避免空流阶段提前显示为绿色“正常”。
+                            if has_valid_tick {
+                                quote_ctx.quote_route.note_current_down(false);
+                                if routed_stream != stream_id {
+                                    routed_stream = stream_id.clone();
+                                    if record_quote_route(
+                                        &quote_ctx,
+                                        &n_core::trader::QuoteSource::Tianqin,
+                                        None,
+                                        &stream_id,
+                                    )
+                                    .await
+                                    {
+                                        tick_gate.on_source_commit();
+                                    }
+                                }
+                                handle_market_recovered(&quote_ctx).await;
+                            }
+                            if !quotes.is_empty() {
+                                quote_ctx
+                                    .quote_route
+                                    .note_progress(crate::quote_route::SourceId::Tianqin);
                             }
                             let checkpoint = market_checkpoint(&mut last_checkpoint, poll_started);
                             dispatch_quote_events(&quote_ctx, quotes, received_at, checkpoint)
@@ -1809,6 +1818,9 @@ fn spawn_execution(ctx: Arc<ServerContext>) {
                                             break;
                                         }
                                         if !events.is_empty() {
+                                            quote_ctx.quote_route.note_progress(
+                                                crate::quote_route::SourceId::Ctp(port),
+                                            );
                                             if ctp_disconnected {
                                                 ctp_disconnected = false;
                                                 handle_market_recovered(&quote_ctx).await;
@@ -2714,7 +2726,7 @@ fn spawn_live_chart_publisher(ctx: Arc<ServerContext>) {
                     let tq = ctx.services.data_source.tq_client().await;
                     let requested_at = Instant::now();
                     match tokio::time::timeout(
-                        Duration::from_millis(1000),
+                        Duration::from_millis(3000),
                         tq.fetch_minute_raw(&symbol, "5m", 300),
                     )
                     .await

@@ -637,6 +637,20 @@ class TqDataWorker:
             )
             return klines.copy()
 
+        elif cmd == "get_cached_kline":
+            tq_symbol = args["tq_symbol"]
+            duration = args["duration_seconds"]
+            data_length = args["data_length"]
+            key = (tq_symbol, duration)
+            klines = self.klines.get(key)
+            if (
+                klines is not None
+                and len(klines) >= data_length
+                and not pd.isna(klines.iloc[-1]["close"])
+            ):
+                return klines.copy()
+            return None
+
         elif cmd == "subscribe_klines":
             subscriptions = args["subscriptions"]
             data_length = args.get("data_length", 1000)
@@ -1019,23 +1033,41 @@ class TqHistoryWorker:
             )
             self.klines[key] = serial
         deadline = time.time() + 12.0
+        pumped = False
         while time.time() < deadline:
             if len(serial) > 0 and not pd.isna(serial.iloc[-1]["close"]):
                 break
             self.api.wait_update(deadline=min(deadline, time.time() + 0.2))
+            pumped = True
+        if not pumped:
+            # Cached serials already have a non-NaN last close; drain pending updates
+            # so TqSdk applies any new ticks/bars before returning a snapshot.
+            drain_deadline = time.time() + 0.05
+            while time.time() < drain_deadline:
+                if not self.api.wait_update(deadline=min(drain_deadline, time.time() + 0.02)):
+                    break
         self.last_used_at = time.monotonic()
         return serial.copy()
 
     def _run(self):
         while self.running:
+            wait_timeout = 0.05 if self.api is not None else 1.0
             try:
-                request = self.queue.get(timeout=1.0)
+                request = self.queue.get(timeout=wait_timeout)
             except queue.Empty:
-                if self.api is not None and self.last_used_at and (
-                    time.monotonic() - self.last_used_at >= self.IDLE_CLOSE_SECS
-                ):
-                    self.rotations += 1
-                    self._close()
+                if self.api is not None:
+                    if self.last_used_at and (
+                        time.monotonic() - self.last_used_at >= self.IDLE_CLOSE_SECS
+                    ):
+                        self.rotations += 1
+                        self._close()
+                    else:
+                        try:
+                            self.api.wait_update(deadline=time.time() + 0.05)
+                        except Exception as error:
+                            self.last_error = f"{type(error).__name__}: {str(error)[:500]}"
+                            logger.warning("Historical TqApi idle pump failed: %s", self.last_error)
+                            self._close()
                 continue
             if request is None:
                 break
@@ -1460,18 +1492,31 @@ async def handle_kline(request: web.Request) -> web.Response:
 
     _, _, tq_symbol = SymbolMapper.parse_code(symbol)
 
-    try:
-        if not history_worker:
-            raise RuntimeError("historical TqApi worker is unavailable")
-        klines_df = await asyncio.to_thread(
-            history_worker.fetch,
-            {"tq_symbol": tq_symbol, "duration_seconds": duration_secs, "data_length": count},
-            15.0,
-        )
-    except Exception as e:
-        logger.warning("Error fetching K-lines for %s (%s): %s", symbol, tq_symbol, e)
-        status = 504 if isinstance(e, BridgeCommandTimeout) else 503
-        return web.json_response({"error": f"{type(e).__name__}: {e}"}, status=status)
+    klines_df = None
+    if worker.connected and (tq_symbol, duration_secs) in worker.klines:
+        try:
+            klines_df = await asyncio.to_thread(
+                worker.exec_cmd,
+                "get_cached_kline",
+                {"tq_symbol": tq_symbol, "duration_seconds": duration_secs, "data_length": count},
+                2.0,
+            )
+        except Exception:
+            klines_df = None
+
+    if klines_df is None:
+        try:
+            if not history_worker:
+                raise RuntimeError("historical TqApi worker is unavailable")
+            klines_df = await asyncio.to_thread(
+                history_worker.fetch,
+                {"tq_symbol": tq_symbol, "duration_seconds": duration_secs, "data_length": count},
+                15.0,
+            )
+        except Exception as e:
+            logger.warning("Error fetching K-lines for %s (%s): %s", symbol, tq_symbol, e)
+            status = 504 if isinstance(e, BridgeCommandTimeout) else 503
+            return web.json_response({"error": f"{type(e).__name__}: {e}"}, status=status)
     if klines_df is None or len(klines_df) == 0:
         return web.json_response({"symbol": symbol, "period": period, "klines": []})
 

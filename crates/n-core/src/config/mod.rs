@@ -456,6 +456,8 @@ pub struct QuoteRouteConfig {
     pub mode: QuoteRouteMode,
     /// 人工指定的 CTP 端口尝试顺序；空 = 沿用当前已生效的源。
     pub preferred_ports: Vec<u16>,
+    /// 仅禁止这些 CTP 端口参与行情路由，不影响相同端口的交易柜台。
+    pub disabled_ctp_market_ports: Vec<u16>,
     /// 是否允许 SimNow（broker_id=9999）作为候选。
     pub allow_simnow: bool,
     /// 是否允许天勤作为候选/兜底。
@@ -503,6 +505,7 @@ impl Default for QuoteRouteConfig {
         Self {
             mode: QuoteRouteMode::Observe,
             preferred_ports: Vec::new(),
+            disabled_ctp_market_ports: Vec::new(),
             allow_simnow: true,
             allow_tianqin: true,
             forced_source: String::new(),
@@ -540,6 +543,11 @@ impl QuoteRouteConfig {
             return None;
         }
         Some(self.forced_ctp_port)
+    }
+
+    /// 端口是否被明确禁止参与行情路由。
+    pub fn market_port_disabled(&self, port: u16) -> bool {
+        self.disabled_ctp_market_ports.contains(&port)
     }
 
     /// 实际生效的模式：`auto` 缺少显式候选顺序时降级为 `observe`（文档 §9.2）。
@@ -599,6 +607,19 @@ impl QuoteRouteConfig {
                 "quote_route.forced_ctp_port={} 不在 preferred_ports 中；强制端口拥有最高优先级",
                 self.forced_ctp_port
             ));
+        }
+        if self.forced_ctp_port != 0 && self.market_port_disabled(self.forced_ctp_port) {
+            warnings.push(format!(
+                "quote_route.forced_ctp_port={} 同时位于 disabled_ctp_market_ports，强制绑定不会生效",
+                self.forced_ctp_port
+            ));
+        }
+        for port in &self.disabled_ctp_market_ports {
+            if self.preferred_ports.contains(port) {
+                warnings.push(format!(
+                    "quote_route 端口 {port} 同时出现在 preferred_ports 与 disabled_ctp_market_ports，已按禁用处理"
+                ));
+            }
         }
         warnings
     }

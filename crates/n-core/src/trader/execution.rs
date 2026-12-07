@@ -3447,6 +3447,33 @@ impl ExecutionEngine {
             .collect()
     }
 
+    /// 行情路由的风险关键合约：已有持仓与仍可能成交/需要撤单的活动委托。
+    ///
+    /// 普通待触发条件仍会订阅行情，但不能因为它短时静默就把整个全局行情源
+    /// 判死；只有真实风险敞口需要跨源逐合约确认。
+    pub async fn route_key_contracts(&self) -> Vec<String> {
+        let s = self.state.lock().await;
+        s.positions
+            .values()
+            .filter(|position| !position.is_closed && position.volume > 0)
+            .map(|position| position.instrument_id.clone())
+            .chain(
+                s.orders
+                    .values()
+                    .filter(|order| {
+                        matches!(
+                            order.phase,
+                            OrderPhase::Unknown | OrderPhase::Working | OrderPhase::CancelPending
+                        )
+                    })
+                    .map(|order| order.request.instrument_id.clone()),
+            )
+            .filter(|contract| !contract.trim().is_empty())
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect()
+    }
+
     pub async fn contract_symbol_map(&self) -> HashMap<String, String> {
         let s = self.state.lock().await;
         let mut map = HashMap::new();

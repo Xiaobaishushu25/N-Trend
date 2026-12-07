@@ -538,10 +538,19 @@ class CtpTraderManager(tdapi.CThostFtdcTraderSpi):
                         self.request_sync()
                     next_reconcile = now + self._reconcile_interval
                 if self._inflight:
-                    if now - self._inflight["started"] >= self._query_timeout and not self._inflight.get("timed_out"):
+                    elapsed = now - self._inflight["started"]
+                    if elapsed >= self._query_timeout and not self._inflight.get("timed_out"):
                         # A timeout does not prove the CTP query has finished. Keep
                         # the slot occupied until its final response or reconnect.
                         self._inflight["timed_out"] = True
+                        logger.warning(
+                            "[柜台查询超时] kind=%s request_id=%s elapsed_seconds=%.3f "
+                            "timeout_seconds=%.3f; 等待结束回报或重连",
+                            self._inflight["kind"],
+                            self._inflight["id"],
+                            elapsed,
+                            self._query_timeout,
+                        )
                         self.sync_error = "柜台查询响应超时，等待结束回报或重连"
                         self.is_ready = False
                         self.emit_event("sync_error", self.sync_error)

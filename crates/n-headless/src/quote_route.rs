@@ -119,12 +119,15 @@ pub fn ctp_port_order(
     current: Option<u16>,
 ) -> Vec<u16> {
     if let Some(forced) = cfg.forced_port() {
-        return vec![forced];
+        return (!cfg.market_port_disabled(forced))
+            .then_some(vec![forced])
+            .unwrap_or_default();
     }
 
     let mut usable: Vec<u16> = ports
         .iter()
         .filter(|candidate| candidate.enabled)
+        .filter(|candidate| !cfg.market_port_disabled(candidate.port))
         .filter(|candidate| cfg.allow_simnow || !is_simnow(&candidate.broker_id))
         .map(|candidate| candidate.port)
         .collect();
@@ -167,6 +170,19 @@ pub fn select_source(
     if cfg.forced_kind() == Some("tianqin") {
         return if tianqin_ok {
             SourceSelection::Forced(SourceId::Tianqin)
+        } else {
+            SourceSelection::Unavailable
+        };
+    }
+    if let Some(forced) = cfg.forced_port() {
+        let available = ports.iter().any(|candidate| {
+            candidate.port == forced
+                && candidate.enabled
+                && !cfg.market_port_disabled(forced)
+                && (cfg.allow_simnow || !is_simnow(&candidate.broker_id))
+        });
+        return if available {
+            SourceSelection::Forced(SourceId::Ctp(forced))
         } else {
             SourceSelection::Unavailable
         };
@@ -292,6 +308,8 @@ pub struct Coverage {
     pub valid: usize,
     pub key_expected: usize,
     pub key_valid: usize,
+    /// 只有跨源对照确认后的故障才允许触发自动切换；普通覆盖率仅用于诊断。
+    pub confirmed_fault: Option<String>,
 }
 
 impl Coverage {
@@ -368,6 +386,7 @@ impl Coverage {
             "valid": self.valid,
             "key_expected": self.key_expected,
             "key_valid": self.key_valid,
+            "confirmed_fault": self.confirmed_fault,
             "stale_only": self.stale_only,
             "warming": self.warming,
             "staleness": self.staleness,
@@ -387,10 +406,6 @@ pub struct SourceTelemetry {
 }
 
 impl SourceTelemetry {
-    pub fn reset(&mut self) {
-        self.baseline.clear();
-    }
-
     /// 用一份最新 health 求逐合约判定，并推进基线。
     pub fn observe(&mut self, health: &CtpMarketHealth) -> BTreeMap<String, TickVerdict> {
         let mut verdicts = BTreeMap::new();
@@ -433,7 +448,7 @@ impl SourceTelemetry {
 
 /// 三层覆盖判定（§4.1）。分母只含当前确实处于交易时段的合约（§4.2）。
 pub fn evaluate_coverage(
-    cfg: &QuoteRouteConfig,
+    _cfg: &QuoteRouteConfig,
     expected: &[ContractExpectation],
     verdicts: &BTreeMap<String, TickVerdict>,
     health: Option<&CtpMarketHealth>,
@@ -510,20 +525,14 @@ pub fn evaluate_coverage(
     // 如果连一条 tick 都没有（全是 Missing），那是真故障，不能借 warming 拖延。
     coverage.warming = baseline_seen && !valid_seen && !stale_seen && !silent_seen;
 
-    // 受影响合约 = L1 缺失 ∪ 失效交易所的全部合约。
-    let failing_exchanges: BTreeSet<&str> = coverage
-        .by_exchange
-        .iter()
-        .filter(|(_, row)| row.ratio + 1e-9 < cfg.exchange_coverage_min())
-        .map(|(exchange, _)| exchange.as_str())
-        .collect();
+    // 只有真实风险敞口缺行情才进入开仓阻断；普通/低流动性合约和逐所覆盖
+    // 继续展示诊断，但不能单独判死整个行情源。
     for row in expected {
         let Some(verdict) = coverage.per_contract.get(&row.contract) else {
             continue;
         };
         let l1_missing = row.key && *verdict != TickVerdict::Valid;
-        let exchange_failing = failing_exchanges.contains(row.exchange.as_str());
-        if l1_missing || exchange_failing {
+        if l1_missing {
             coverage.blocked.insert(row.contract.clone());
         }
     }
@@ -554,7 +563,7 @@ pub fn evaluate_coverage(
 /// 预检单个样本的结论。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProbeVerdict {
-    /// 强合格：已有基线且前进，或无基线时窗口内拿到了第 2 条前进的 tick。
+    /// 强合格：预检窗口内至少拿到两条交易所时间前进的新 tick。
     Strong,
     /// 弱合格：无基线、窗口内只有 1 条且在绝对时间窗内。
     /// 允许切换提交，但**不解除该合约的入场阻断**。
@@ -673,11 +682,17 @@ impl ProbeTracker {
                 continue;
             }
             let verdict = match (&sample.baseline, &sample.first) {
-                // 已有基线：R1 ∧ R2，一次前进即强合格。
+                // 已有基线：至少两条新 tick 且交易所时间前进才算通过。
                 (Some(baseline), _) => {
-                    if current.advanced_since(baseline) {
-                        sample.detail = "advanced_since_baseline".into();
+                    if current.count.saturating_sub(baseline.count) >= 2
+                        && current.last_exchange_ts > baseline.last_exchange_ts
+                        && current.seq >= baseline.seq
+                    {
+                        sample.detail = "two_ticks_advanced_since_baseline".into();
                         ProbeVerdict::Strong
+                    } else if current.advanced_since(baseline) {
+                        sample.detail = "waiting_second_tick".into();
+                        ProbeVerdict::Fail
                     } else if current.last_recv_at > baseline.last_recv_at {
                         sample.detail = "stale_snapshot".into();
                         ProbeVerdict::Fail
@@ -686,34 +701,21 @@ impl ProbeTracker {
                         ProbeVerdict::Fail
                     }
                 }
-                // 无基线：第 1 条只记基线；第 2 条前进才算强合格；
-                // 窗口内只有 1 条时按绝对时间窗给弱合格（哨兵不允许）。
+                // 无基线：第 1 条只记基线；其后至少再来两条新 tick。
                 (None, None) => {
                     sample.first = Some(current.clone());
                     sample.detail = "baseline_recorded".into();
-                    if current.last_exchange_ts > 0.0
-                        && now - current.last_exchange_ts <= self.stale_limit_secs
-                        && !sample.sentinel
-                    {
-                        // 先给弱合格：若窗口内等不到第 2 条，这就是最终结论。
-                        sample.detail = "weak_single_tick".into();
-                        ProbeVerdict::Weak
-                    } else {
-                        ProbeVerdict::Fail
-                    }
+                    ProbeVerdict::Fail
                 }
                 (None, Some(first)) => {
-                    if current.count > first.count
+                    if current.count.saturating_sub(first.count) >= 2
                         && current.last_exchange_ts > first.last_exchange_ts
                     {
-                        sample.detail = "second_tick_advanced".into();
+                        sample.detail = "two_ticks_advanced".into();
                         ProbeVerdict::Strong
-                    } else if current.last_exchange_ts > 0.0
-                        && now - current.last_exchange_ts <= self.stale_limit_secs
-                        && !sample.sentinel
-                    {
-                        sample.detail = "weak_single_tick".into();
-                        ProbeVerdict::Weak
+                    } else if current.advanced_since(first) {
+                        sample.detail = "waiting_second_tick".into();
+                        ProbeVerdict::Fail
                     } else {
                         sample.detail = "stale_snapshot".into();
                         ProbeVerdict::Fail
@@ -739,14 +741,13 @@ impl ProbeTracker {
         }
     }
 
-    /// 哨兵必须强合格；关键合约与普通合约允许弱合格。
+    /// 风险关键合约和逐交易所哨兵全部必须强合格。
     pub fn passed(&self) -> bool {
         !self.samples.is_empty()
-            && self.samples.iter().all(|sample| match sample.verdict {
-                ProbeVerdict::Strong => true,
-                ProbeVerdict::Weak => !sample.sentinel,
-                ProbeVerdict::Fail => false,
-            })
+            && self
+                .samples
+                .iter()
+                .all(|sample| sample.verdict == ProbeVerdict::Strong)
     }
 
     pub fn coverage(&self) -> f64 {
@@ -959,6 +960,7 @@ impl Candidate {
         source: SourceId,
         health: Option<&CtpMarketHealth>,
         blacklisted: bool,
+        disabled: bool,
     ) -> Self {
         let Some(health) = health else {
             return Self {
@@ -967,12 +969,18 @@ impl Candidate {
                 connected: false,
                 logged_in: false,
                 eligible: false,
-                reason: "unreachable".into(),
+                reason: if disabled {
+                    "disabled_by_config".into()
+                } else {
+                    "unreachable".into()
+                },
                 probe_coverage: None,
                 probe: None,
             };
         };
-        let (eligible, reason) = if health.capability == Capability::Legacy {
+        let (eligible, reason) = if disabled {
+            (false, "disabled_by_config")
+        } else if health.capability == Capability::Legacy {
             (false, "capability_legacy")
         } else if !health.connected {
             (false, "disconnected")
@@ -1117,6 +1125,7 @@ pub struct RouteEvaluator {
     epoch: u64,
     active: Option<SourceId>,
     failures: u32,
+    down_failures: u32,
     last_switch_at: Option<Instant>,
     last_from: Option<SourceId>,
     blacklist: HashMap<SourceId, Instant>,
@@ -1135,6 +1144,7 @@ impl RouteEvaluator {
             epoch: 0,
             active: None,
             failures: 0,
+            down_failures: 0,
             last_switch_at: None,
             last_from: None,
             blacklist: HashMap::new(),
@@ -1188,6 +1198,7 @@ impl RouteEvaluator {
     pub fn bind(&mut self, source: Option<SourceId>) {
         self.active = source;
         self.failures = 0;
+        self.down_failures = 0;
         self.state = if source.is_some() {
             RouteState::Active
         } else {
@@ -1255,6 +1266,7 @@ impl RouteEvaluator {
         self.last_switch_at = Some(Instant::now());
         self.last_from = from;
         self.failures = 0;
+        self.down_failures = 0;
         self.state = RouteState::Active;
     }
 
@@ -1313,15 +1325,15 @@ impl RouteEvaluator {
             return decision;
         }
 
-        let healthy = coverage.ok(&self.cfg);
-        // 基线尚未建立（启动/换源首轮）不累计失败，避免自己把自己判死。
-        if coverage.known && !coverage.warming && !healthy {
-            self.failures = self.failures.saturating_add(1);
-        } else if healthy {
-            self.failures = 0;
+        // 连接/事件流故障必须连续两次 2 秒采样确认；覆盖率下降本身只做
+        // 诊断，只有跨源对照写入 confirmed_fault 后才能触发自动切换。
+        if current_down {
+            self.down_failures = self.down_failures.saturating_add(1);
+        } else {
+            self.down_failures = 0;
         }
-        let threshold = self.cfg.fail_threshold();
-        let degraded = self.failures >= threshold;
+        self.failures = self.down_failures;
+        let degraded = self.down_failures >= 2 || coverage.confirmed_fault.is_some();
 
         if !degraded {
             // 恢复健康即回到 Active：未提交的 Switching/Degraded 一律作废，
@@ -1334,12 +1346,14 @@ impl RouteEvaluator {
         self.state = RouteState::Degraded;
         decision.state = self.state;
         decision.blocked = coverage.blocked.clone();
-        decision.reason = coverage
-            .reasons(&self.cfg)
-            .first()
-            .cloned()
-            .unwrap_or_else(|| "coverage_below_threshold".into());
-        let emergency = current_down || self.failures >= threshold;
+        decision.reason = coverage.confirmed_fault.clone().unwrap_or_else(|| {
+            if current_down {
+                "current_source_down".into()
+            } else {
+                "confirmed_market_stall".into()
+            }
+        });
+        let emergency = true;
 
         let Some(candidate) = self.eligible_ctp_candidate(candidates, now) else {
             // 全部 CTP 候选不合格：天勤兜底只在天勤可用且允许时。
@@ -1394,6 +1408,20 @@ impl RouteEvaluator {
             Some(SourceId::Tianqin) => ("tianqin", None),
             None => ("", None),
         };
+        let next_candidate = candidates
+            .iter()
+            .find(|candidate| candidate.eligible && Some(candidate.source) != self.active)
+            .map(|candidate| candidate.source.to_json());
+        let primary_source = self
+            .cfg
+            .preferred_ports
+            .iter()
+            .copied()
+            .find(|port| !self.cfg.market_port_disabled(*port))
+            .map(SourceId::Ctp);
+        let using_backup = self.active.is_some()
+            && primary_source.is_some()
+            && self.active != primary_source;
         serde_json::json!({
             // 兼容字段：前端按字符串 source + 数字 port 判断"由谁供数"。
             "source": source_kind,
@@ -1405,13 +1433,17 @@ impl RouteEvaluator {
             "forced_source": self.cfg.forced_source,
             "forced_ctp_port": self.cfg.forced_ctp_port,
             "preferred_ports": self.cfg.preferred_ports,
+            "disabled_ctp_market_ports": self.cfg.disabled_ctp_market_ports,
+            "next_candidate": next_candidate,
+            "primary_source": primary_source.map(SourceId::to_json),
+            "using_backup": using_backup,
             "state": decision.state.as_str(),
             "reason": decision.reason,
             "emergency": decision.emergency,
             "shadow_target": decision.shadow_target.map(SourceId::to_json),
             "switch_target": decision.switch_to.map(SourceId::to_json),
             "failures": self.failures,
-            "fail_threshold": self.cfg.fail_threshold(),
+            "fail_threshold": 2,
             "coverage": coverage.to_json(),
             "blocked_contracts": coverage.blocked.iter().cloned().collect::<Vec<_>>(),
             "candidates": candidates.iter().map(Candidate::to_json).collect::<Vec<_>>(),
@@ -1468,7 +1500,6 @@ impl Default for RouteRuntime {
 struct RuntimeInner {
     cfg: QuoteRouteConfig,
     evaluator: RouteEvaluator,
-    telemetry: SourceTelemetry,
     coverage: Coverage,
     candidates: Vec<Candidate>,
     decision: RouteDecision,
@@ -1490,6 +1521,8 @@ struct RuntimeInner {
     was_blocked: BTreeSet<String>,
     probe: Option<serde_json::Value>,
     committed_at: Option<Instant>,
+    /// 当前执行源最后一次真正放行有效 tick 的单调时刻。
+    last_progress_at: Option<Instant>,
 }
 
 impl RuntimeInner {
@@ -1499,7 +1532,6 @@ impl RuntimeInner {
         Self {
             cfg,
             evaluator,
-            telemetry: SourceTelemetry::default(),
             coverage: Coverage::unknown(),
             candidates: Vec::new(),
             decision: RouteDecision::idle(),
@@ -1515,6 +1547,7 @@ impl RuntimeInner {
             was_blocked: BTreeSet::new(),
             probe: None,
             committed_at: None,
+            last_progress_at: active.map(|_| Instant::now()),
         }
     }
 }
@@ -1598,11 +1631,11 @@ impl RouteRuntime {
         inner.pending = None;
         inner.pending_emergency = false;
         inner.active = Some(source);
-        inner.telemetry.reset();
         inner
             .evaluator
             .commit(source, &reason, emergency, chrono::Utc::now().timestamp());
         inner.committed_at = Some(Instant::now());
+        inner.last_progress_at = inner.committed_at;
         inner.coverage = Coverage::unknown();
         save_snapshot(
             self.snapshot_path.as_deref(),
@@ -1616,6 +1649,21 @@ impl RouteRuntime {
     /// 事件流/连接状态变化。
     pub fn note_current_down(&self, down: bool) {
         self.lock().down = down;
+    }
+
+    /// 行情热路径在至少一条有效、去重后的 tick 放行后调用。
+    pub fn note_progress(&self, source: SourceId) {
+        let mut inner = self.lock();
+        if inner.active == Some(source) {
+            inner.last_progress_at = Some(Instant::now());
+            inner.down = false;
+        }
+    }
+
+    pub fn active_progress_age(&self, now: Instant) -> Option<Duration> {
+        self.lock()
+            .last_progress_at
+            .map(|at| now.saturating_duration_since(at))
     }
 
     pub fn active(&self) -> Option<SourceId> {
@@ -1644,11 +1692,6 @@ impl RouteRuntime {
             }
         }
         inner.evaluator.abandon(target, now);
-    }
-
-    /// 用最新一份桥接 health 推进逐合约基线，返回本轮判定。
-    pub fn observe_telemetry(&self, health: &CtpMarketHealth) -> BTreeMap<String, TickVerdict> {
-        self.lock().telemetry.observe(health)
     }
 
     /// 当前应阻断新增开仓的合约集合（由 watch 计算）。
@@ -1796,16 +1839,6 @@ fn compute_blocks(
         inner
             .warm
             .retain(|contract, _| inner.coverage.per_contract.contains_key(contract));
-        for (exchange, row) in inner.coverage.by_exchange.iter() {
-            if row.ratio + 1e-9 < cfg.exchange_coverage_min() {
-                for contract in inner.coverage.per_contract.keys() {
-                    if exchange_of_contract(contract) == exchange.as_str() {
-                        blocks.insert(contract.clone());
-                        inner.was_blocked.insert(contract.clone());
-                    }
-                }
-            }
-        }
     } else {
         blocks = inner.coverage.blocked.clone();
         for contract in blocks.iter() {
@@ -1888,6 +1921,7 @@ fn route_sample_interval() -> Duration {
 pub fn spawn_route_watch(ctx: std::sync::Arc<crate::state::ServerContext>) {
     tokio::spawn(async move {
         let mut clients: HashMap<u16, n_core::trader::CtpTraderClient> = HashMap::new();
+        let mut watch = RouteWatchState::default();
         loop {
             tokio::time::sleep(route_sample_interval()).await;
             if ctx
@@ -1896,11 +1930,128 @@ pub fn spawn_route_watch(ctx: std::sync::Arc<crate::state::ServerContext>) {
             {
                 break;
             }
-            if let Err(error) = route_tick(&ctx, &mut clients).await {
+            if let Err(error) = route_tick(&ctx, &mut clients, &mut watch).await {
                 tracing::warn!("行情路由采样失败: {error:#}");
             }
         }
     });
+}
+
+#[derive(Default)]
+struct RouteWatchState {
+    telemetry: HashMap<SourceId, SourceTelemetry>,
+    active: Option<SourceId>,
+    last_active_progress: Option<Instant>,
+    backup_sentinel_streak: u32,
+    backup_key_streak: HashMap<String, u32>,
+}
+
+impl RouteWatchState {
+    fn reset_for_active(&mut self, active: Option<SourceId>, now: Instant) {
+        if self.active == active {
+            return;
+        }
+        self.active = active;
+        self.last_active_progress = active.map(|_| now);
+        self.backup_sentinel_streak = 0;
+        self.backup_key_streak.clear();
+    }
+
+    fn confirmed_fault(
+        &mut self,
+        active: Option<SourceId>,
+        active_verdicts: &BTreeMap<String, TickVerdict>,
+        candidate_verdicts: &BTreeMap<SourceId, BTreeMap<String, TickVerdict>>,
+        expected: &[ContractExpectation],
+        local: &DateTime<Local>,
+        active_progress_age: Option<Duration>,
+        now: Instant,
+    ) -> Option<String> {
+        self.reset_for_active(active, now);
+        let Some(active) = active else {
+            return None;
+        };
+        let trading: Vec<&ContractExpectation> = expected
+            .iter()
+            .filter(|row| n_core::scheduler::is_symbol_trading_time(&row.contract, local))
+            .collect();
+        if trading.is_empty() {
+            self.last_active_progress = Some(now);
+            self.backup_sentinel_streak = 0;
+            self.backup_key_streak.clear();
+            return None;
+        }
+
+        let active_progress = if active == SourceId::Tianqin {
+            active_progress_age.is_some_and(|age| age < Duration::from_secs(5))
+        } else {
+            trading.iter().any(|row| {
+                active_verdicts.get(&row.contract) == Some(&TickVerdict::Valid)
+            })
+        };
+        if active_progress {
+            self.last_active_progress = Some(now);
+        }
+
+        let sentinels: Vec<&str> = trading
+            .iter()
+            .filter(|row| row.sentinel)
+            .map(|row| row.contract.as_str())
+            .collect();
+        let backup_sentinels_advanced = !sentinels.is_empty()
+            && candidate_verdicts.iter().any(|(source, verdicts)| {
+                *source != active
+                    && sentinels
+                        .iter()
+                        .all(|contract| verdicts.get(*contract) == Some(&TickVerdict::Valid))
+            });
+        self.backup_sentinel_streak = if backup_sentinels_advanced {
+            self.backup_sentinel_streak.saturating_add(1)
+        } else {
+            0
+        };
+
+        let mut confirmed_key = None;
+        let live_keys: BTreeSet<String> = trading
+            .iter()
+            .filter(|row| row.key)
+            .map(|row| row.contract.clone())
+            .collect();
+        self.backup_key_streak
+            .retain(|contract, _| live_keys.contains(contract));
+        for contract in live_keys {
+            if active == SourceId::Tianqin {
+                break;
+            }
+            let active_missing = active_verdicts.get(&contract) != Some(&TickVerdict::Valid);
+            let backup_advanced = candidate_verdicts.iter().any(|(source, verdicts)| {
+                *source != active
+                    && verdicts.get(&contract) == Some(&TickVerdict::Valid)
+            });
+            let streak = self.backup_key_streak.entry(contract.clone()).or_default();
+            *streak = if active_missing && backup_advanced {
+                streak.saturating_add(1)
+            } else {
+                0
+            };
+            if *streak >= 2 {
+                confirmed_key = Some(contract);
+                break;
+            }
+        }
+        if let Some(contract) = confirmed_key {
+            return Some(format!("key_contract_stalled:{contract}"));
+        }
+
+        let stalled_for = self
+            .last_active_progress
+            .map(|at| now.saturating_duration_since(at))
+            .unwrap_or_default();
+        if stalled_for >= Duration::from_secs(15) && self.backup_sentinel_streak >= 2 {
+            return Some("global_sequence_stalled_confirmed".into());
+        }
+        None
+    }
 }
 
 async fn collect_ports(ctx: &crate::state::ServerContext) -> Vec<PortCandidate> {
@@ -1958,7 +2109,7 @@ async fn collect_expected(
     let mut keys = BTreeSet::new();
     let mut subscribed = BTreeSet::new();
     for engine in engines {
-        for contract in engine.requested_contracts().await {
+        for contract in engine.route_key_contracts().await {
             let contract = contract.trim().to_ascii_uppercase();
             if !contract.is_empty() && n_core::trader::model::is_actual_futures_contract(&contract)
             {
@@ -2011,16 +2162,25 @@ async fn collect_expected(
 async fn route_tick(
     ctx: &std::sync::Arc<crate::state::ServerContext>,
     clients: &mut HashMap<u16, n_core::trader::CtpTraderClient>,
+    watch: &mut RouteWatchState,
 ) -> anyhow::Result<()> {
     use futures_util::future::join_all;
 
     let cfg = ctx.services.config().await.quote_route;
     let ports = collect_ports(ctx).await;
     let order = ctp_port_order(&cfg, &ports, ctx.quote_route.current_port());
-    clients.retain(|port, _| order.contains(port) && ports.iter().any(|row| row.port == *port));
+    let mut sampled_ports = order.clone();
+    for port in &cfg.disabled_ctp_market_ports {
+        if ports.iter().any(|row| row.port == *port) && !sampled_ports.contains(port) {
+            sampled_ports.push(*port);
+        }
+    }
+    clients.retain(|port, _| {
+        sampled_ports.contains(port) && ports.iter().any(|row| row.port == *port)
+    });
 
     let sampled_at = now_secs();
-    let samples = join_all(order.iter().take(8).map(|port| {
+    let samples = join_all(sampled_ports.iter().take(8).map(|port| {
         let client = clients
             .entry(*port)
             .or_insert_with(|| n_core::trader::CtpTraderClient::for_port(*port))
@@ -2039,11 +2199,20 @@ async fn route_tick(
     let active = ctx.quote_route.active();
     let mut candidates = Vec::new();
     let mut health_by_port = BTreeMap::new();
+    let mut verdicts_by_source = BTreeMap::new();
     for (port, health) in samples {
         let source = SourceId::Ctp(port);
         let blacklisted = ctx.quote_route.is_blacklisted(source);
-        candidates.push(Candidate::from_health(source, health.as_ref(), blacklisted));
+        let disabled = cfg.market_port_disabled(port);
+        candidates.push(Candidate::from_health(
+            source,
+            health.as_ref(),
+            blacklisted,
+            disabled,
+        ));
         if let Some(health) = health {
+            let verdicts = watch.telemetry.entry(source).or_default().observe(&health);
+            verdicts_by_source.insert(source, verdicts);
             health_by_port.insert(port, health);
         }
     }
@@ -2065,10 +2234,50 @@ async fn route_tick(
         .and_then(SourceId::ctp_port)
         .and_then(|port| health_by_port.get(&port));
     let expected = collect_expected(ctx, active_health).await;
+    if cfg.hot_standby {
+        let standby_contracts: Vec<String> = expected
+            .iter()
+            .filter(|row| row.key || row.sentinel)
+            .map(|row| row.contract.clone())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let standby_ports: Vec<u16> = candidates
+            .iter()
+            .filter(|candidate| candidate.eligible && Some(candidate.source) != active)
+            .filter_map(|candidate| candidate.source.ctp_port())
+            .collect();
+        for port in standby_ports {
+            let already: BTreeSet<String> = health_by_port
+                .get(&port)
+                .map(|health| {
+                    health
+                        .subscribed
+                        .iter()
+                        .map(|contract| contract.to_ascii_uppercase())
+                        .collect()
+                })
+                .unwrap_or_default();
+            let missing: Vec<String> = standby_contracts
+                .iter()
+                .filter(|contract| !already.contains(&contract.to_ascii_uppercase()))
+                .cloned()
+                .collect();
+            if !missing.is_empty() {
+                let client = clients
+                    .entry(port)
+                    .or_insert_with(|| n_core::trader::CtpTraderClient::for_port(port))
+                    .clone();
+                if let Err(error) = client.subscribe_market(&missing).await {
+                    tracing::warn!(port, contracts = missing.len(), "热备行情订阅失败: {error}");
+                }
+            }
+        }
+    }
     let local = Local::now();
-    let coverage = match (active, active_health) {
+    let mut coverage = match (active, active_health) {
         (Some(SourceId::Ctp(_)), Some(health)) => {
-            let verdicts = ctx.quote_route.observe_telemetry(health);
+            let verdicts = verdicts_by_source.get(&active.unwrap()).cloned().unwrap_or_default();
             evaluate_coverage(&cfg, &expected, &verdicts, Some(health), sampled_at, &local)
         }
         // 新源刚接上、还没有采样：warming，不判故障。
@@ -2081,6 +2290,35 @@ async fn route_tick(
         },
         _ => Coverage::unknown(),
     };
+    let active_verdicts = active
+        .and_then(|source| verdicts_by_source.get(&source))
+        .cloned()
+        .unwrap_or_default();
+    let eligible_verdicts: BTreeMap<SourceId, BTreeMap<String, TickVerdict>> = candidates
+        .iter()
+        .filter(|candidate| candidate.eligible)
+        .filter_map(|candidate| {
+            verdicts_by_source
+                .get(&candidate.source)
+                .cloned()
+                .map(|verdicts| (candidate.source, verdicts))
+        })
+        .collect();
+    coverage.confirmed_fault = watch.confirmed_fault(
+        active,
+        &active_verdicts,
+        &eligible_verdicts,
+        &expected,
+        &local,
+        ctx.quote_route.active_progress_age(Instant::now()),
+        Instant::now(),
+    );
+    if active
+        .and_then(SourceId::ctp_port)
+        .is_some_and(|port| cfg.market_port_disabled(port))
+    {
+        coverage.confirmed_fault = Some("active_source_disabled_by_config".into());
+    }
 
     let decision =
         ctx.quote_route
@@ -2155,16 +2393,15 @@ async fn probe_and_schedule(
         .or_insert_with(|| n_core::trader::CtpTraderClient::for_port(port))
         .clone();
 
-    // 样本 = 哨兵 ∪ L1 关键合约。关键合约全量纳入（L1 不能抽样），
-    // `probe_contracts_max` 只限制额外的哨兵样本数量（§5.1）。
+    // 样本 = 逐交易所哨兵 ∪ 风险关键合约。两类都全量纳入：交易所数量
+    // 很小，不能为了省几个订阅而留下未验证的行情覆盖缺口。
     let mut samples: Vec<ContractExpectation> =
         expected.iter().filter(|row| row.key).cloned().collect();
-    let mut sentinels: Vec<ContractExpectation> = expected
+    let sentinels: Vec<ContractExpectation> = expected
         .iter()
         .filter(|row| row.sentinel && !row.key)
         .cloned()
         .collect();
-    sentinels.truncate(cfg.probe_contracts_max.max(1));
     samples.extend(sentinels);
     if samples.is_empty() {
         // 没有持仓也没有关键合约：用候选源自己的高流动性合约做哨兵。
@@ -2552,7 +2789,8 @@ mod tests {
         // CZCE 整体断供必须逐所暴露，不能被 SHFE 拉平。
         assert_eq!(coverage.by_exchange["CZCE"].ratio, 0.0);
         assert_eq!(coverage.by_exchange["SHFE"].ratio, 1.0);
-        assert!(coverage.blocked.contains("MA701"));
+        // 普通合约只保留诊断，不再因为低流动性静默阻断开仓或触发切换。
+        assert!(!coverage.blocked.contains("MA701"));
     }
 
     #[test]
@@ -2724,31 +2962,30 @@ mod tests {
     }
 
     #[test]
-    fn second_tick_advancing_is_a_strong_pass_without_baseline() {
+    fn two_new_ticks_are_required_without_baseline() {
         let expected = vec![expectation("MA701", true, false)];
         let mut tracker = ProbeTracker::new(&expected, None, 180.0);
         let first = health(vec![instrument("MA701", 1, 5, 1_999.0, 1_900.0, 10.0)]);
         tracker.observe(&first, 2_000.0);
-        assert_eq!(tracker.rows()[0].verdict, ProbeVerdict::Weak);
+        assert_eq!(tracker.rows()[0].verdict, ProbeVerdict::Fail);
         let second = health(vec![instrument("MA701", 2, 6, 2_001.0, 1_998.0, 24.0)]);
         tracker.observe(&second, 2_002.0);
+        assert_eq!(tracker.rows()[0].verdict, ProbeVerdict::Fail);
+        let third = health(vec![instrument("MA701", 3, 7, 2_002.0, 1_999.0, 30.0)]);
+        tracker.observe(&third, 2_003.0);
         assert_eq!(tracker.rows()[0].verdict, ProbeVerdict::Strong);
         assert!(tracker.passed());
         assert!(tracker.weak_contracts().is_empty());
     }
 
     #[test]
-    fn single_recent_tick_is_weak_and_never_unblocks_entries() {
+    fn single_recent_tick_never_passes_probe() {
         let expected = vec![expectation("MA701", true, false)];
         let mut tracker = ProbeTracker::new(&expected, None, 180.0);
         let single = health(vec![instrument("MA701", 1, 5, 1_999.0, 1_950.0, 10.0)]);
-        // 时间差 50s，仍在 180s 弱合格窗内。
         tracker.observe(&single, 2_000.0);
-        assert!(tracker.passed());
-        assert_eq!(tracker.weak_contracts(), ["MA701".to_string()].into());
-        // 超过窗口：不合格。
-        tracker.observe(&single, 2_200.0);
         assert!(!tracker.passed());
+        assert!(tracker.weak_contracts().is_empty());
     }
 
     #[test]
@@ -2758,9 +2995,12 @@ mod tests {
         let single = health(vec![instrument("RB2701", 1, 5, 1_999.0, 1_950.0, 10.0)]);
         tracker.observe(&single, 2_000.0);
         assert!(!tracker.passed());
-        // 第 2 条前进后强合格。
+        // 后续至少再来两条前进 tick 才强合格。
         let second = health(vec![instrument("RB2701", 2, 6, 2_001.0, 1_999.0, 20.0)]);
         tracker.observe(&second, 2_002.0);
+        assert!(!tracker.passed());
+        let third = health(vec![instrument("RB2701", 3, 7, 2_002.0, 2_000.0, 30.0)]);
+        tracker.observe(&third, 2_003.0);
         assert!(tracker.passed());
     }
 
@@ -2769,7 +3009,7 @@ mod tests {
     #[test]
     fn stale_baseline_progress_is_strong_for_keys_but_rejected_for_sentinels() {
         let before = health(vec![instrument("RB2701", 10, 5, 1_000.0, 900.0, 100.0)]);
-        let stale = health(vec![instrument("RB2701", 11, 6, 2_000.0, 901.0, 100.0)]);
+        let stale = health(vec![instrument("RB2701", 12, 7, 2_000.0, 902.0, 100.0)]);
 
         let key_expected = vec![expectation("RB2701", true, false)];
         let mut key_tracker = ProbeTracker::new(&key_expected, Some(&before), 180.0);
@@ -2923,6 +3163,12 @@ mod tests {
         evaluate_coverage(&cfg, &expected, &verdicts, None, 1_000.0, &local)
     }
 
+    fn confirmed_failed_coverage() -> Coverage {
+        let mut coverage = failed_coverage();
+        coverage.confirmed_fault = Some("global_sequence_stalled_confirmed".into());
+        coverage
+    }
+
     fn eligible_candidates() -> Vec<Candidate> {
         vec![
             Candidate {
@@ -2949,20 +3195,16 @@ mod tests {
     }
 
     #[test]
-    fn degradation_needs_consecutive_failures() {
+    fn disconnect_needs_two_consecutive_samples() {
         let mut evaluator = RouteEvaluator::new(auto_cfg());
         evaluator.bind(Some(SourceId::Ctp(8769)));
         let candidates = eligible_candidates();
         let now = Instant::now();
-        // 前两次只是计数，状态仍是 Active。
-        for expected_failures in 1..=2 {
-            let decision = evaluator.observe(&failed_coverage(), &candidates, false, now);
-            assert_eq!(decision.state, RouteState::Active);
-            assert_eq!(decision.switch_to, None);
-            assert_eq!(evaluator.failures(), expected_failures);
-        }
-        // 达到 fail_threshold 才降级并切换；持续失效的切换属于紧急逃生。
-        let decision = evaluator.observe(&failed_coverage(), &candidates, false, now);
+        let decision = evaluator.observe(&failed_coverage(), &candidates, true, now);
+        assert_eq!(decision.state, RouteState::Active);
+        assert_eq!(decision.switch_to, None);
+        assert_eq!(evaluator.failures(), 1);
+        let decision = evaluator.observe(&failed_coverage(), &candidates, true, now);
         assert_eq!(decision.state, RouteState::Switching);
         assert_eq!(decision.switch_to, Some(SourceId::Ctp(8770)));
         assert!(decision.emergency);
@@ -2974,10 +3216,7 @@ mod tests {
         evaluator.bind(Some(SourceId::Ctp(8769)));
         let candidates = eligible_candidates();
         let now = Instant::now();
-        let mut decision = RouteDecision::idle();
-        for _ in 0..3 {
-            decision = evaluator.observe(&failed_coverage(), &candidates, false, now);
-        }
+        let decision = evaluator.observe(&confirmed_failed_coverage(), &candidates, false, now);
         assert_eq!(decision.shadow_target, Some(SourceId::Ctp(8770)));
         assert_eq!(decision.switch_to, None);
         assert_eq!(evaluator.active(), Some(SourceId::Ctp(8769)));
@@ -3012,7 +3251,7 @@ mod tests {
         let candidates = eligible_candidates();
         let now = Instant::now();
         // 当前源断流：冷却期内也立即放行，并标记 emergency。
-        evaluator.failures = 3;
+        evaluator.observe(&failed_coverage(), &candidates, true, now);
         let decision = evaluator.observe(&failed_coverage(), &candidates, true, now);
         assert_eq!(decision.switch_to, Some(SourceId::Ctp(8770)));
         assert!(decision.emergency);
@@ -3028,7 +3267,7 @@ mod tests {
             capability: Capability::Legacy,
             ..health(vec![])
         };
-        let candidate = Candidate::from_health(SourceId::Ctp(8770), Some(&legacy), false);
+        let candidate = Candidate::from_health(SourceId::Ctp(8770), Some(&legacy), false, false);
         assert!(!candidate.eligible);
         assert_eq!(candidate.reason, "capability_legacy");
 
@@ -3036,10 +3275,7 @@ mod tests {
         evaluator.bind(Some(SourceId::Ctp(8769)));
         let candidates = vec![candidate];
         let now = Instant::now();
-        let mut decision = RouteDecision::idle();
-        for _ in 0..3 {
-            decision = evaluator.observe(&failed_coverage(), &candidates, false, now);
-        }
+        let decision = evaluator.observe(&confirmed_failed_coverage(), &candidates, false, now);
         // 全部候选 legacy：保持现状 + 告警，不踢。
         assert_eq!(decision.switch_to, None);
         assert_eq!(evaluator.active(), Some(SourceId::Ctp(8769)));
@@ -3052,9 +3288,7 @@ mod tests {
         evaluator.bind(Some(SourceId::Ctp(8769)));
         let candidates = eligible_candidates();
         let now = Instant::now();
-        for _ in 0..3 {
-            evaluator.observe(&failed_coverage(), &candidates, false, now);
-        }
+        evaluator.observe(&confirmed_failed_coverage(), &candidates, false, now);
         let decision = evaluator.observe(&healthy_coverage(), &candidates, false, now);
         assert_eq!(decision.state, RouteState::Active);
         assert_eq!(evaluator.failures(), 0);
@@ -3072,7 +3306,7 @@ mod tests {
         assert!(evaluator.is_blacklisted(SourceId::Ctp(8770), now));
 
         evaluator.bind(Some(SourceId::Ctp(8769)));
-        evaluator.failures = 3;
+        evaluator.observe(&failed_coverage(), &candidates, true, now);
         let decision = evaluator.observe(&failed_coverage(), &candidates, true, now);
         // 8770 被封禁 → 退到天勤兜底，并标记 emergency。
         assert_eq!(decision.state, RouteState::FallbackTianqin);
@@ -3125,10 +3359,7 @@ mod tests {
                 probe: None,
             },
         ];
-        let mut decision = RouteDecision::idle();
-        for _ in 0..3 {
-            decision = evaluator.observe(&failed_coverage(), &candidates, false, now);
-        }
+        let decision = evaluator.observe(&confirmed_failed_coverage(), &candidates, false, now);
         assert_eq!(decision.shadow_target, Some(SourceId::Ctp(8770)));
         assert_eq!(decision.switch_to, Some(SourceId::Ctp(8770)));
 
@@ -3136,10 +3367,106 @@ mod tests {
         let only_self = vec![candidates[0].clone()];
         let mut evaluator = RouteEvaluator::new(auto_cfg());
         evaluator.bind(Some(SourceId::Ctp(8769)));
-        evaluator.failures = 3;
-        let decision = evaluator.observe(&failed_coverage(), &only_self, false, now);
+        let decision = evaluator.observe(&confirmed_failed_coverage(), &only_self, false, now);
         assert_ne!(decision.shadow_target, Some(SourceId::Ctp(8769)));
         assert_eq!(decision.state, RouteState::AlertOnly);
+    }
+
+    #[test]
+    fn disabled_market_port_is_never_selected_or_forced() {
+        let ports = vec![
+            port(8766, "9999"),
+            port(8769, "2071"),
+            port(8770, "7090"),
+        ];
+        let mut cfg = auto_cfg();
+        cfg.preferred_ports = vec![8766, 8769, 8770];
+        cfg.disabled_ctp_market_ports = vec![8769];
+        assert_eq!(ctp_port_order(&cfg, &ports, None), vec![8766, 8770]);
+
+        cfg.forced_source = "ctp".into();
+        cfg.forced_ctp_port = 8769;
+        assert_eq!(select_source(&cfg, &ports, true, None), SourceSelection::Unavailable);
+    }
+
+    #[test]
+    fn global_stall_requires_backup_sentinels_to_advance_twice() {
+        let active = SourceId::Ctp(8766);
+        let backup = SourceId::Ctp(8770);
+        let now = Instant::now();
+        let mut watch = RouteWatchState::default();
+        watch.reset_for_active(Some(active), now);
+        watch.last_active_progress = Some(now - Duration::from_secs(16));
+        let expected = vec![expectation("RB2701", false, true)];
+        let candidates = BTreeMap::from([(
+            backup,
+            BTreeMap::from([("RB2701".into(), TickVerdict::Valid)]),
+        )]);
+        let local = local_dt(2026, 12, 3, 10, 0);
+
+        assert_eq!(
+            watch.confirmed_fault(
+                Some(active),
+                &BTreeMap::new(),
+                &candidates,
+                &expected,
+                &local,
+                Some(Duration::from_secs(16)),
+                now,
+            ),
+            None
+        );
+        assert_eq!(
+            watch.confirmed_fault(
+                Some(active),
+                &BTreeMap::new(),
+                &candidates,
+                &expected,
+                &local,
+                Some(Duration::from_secs(18)),
+                now + Duration::from_secs(2),
+            ),
+            Some("global_sequence_stalled_confirmed".into())
+        );
+    }
+
+    #[test]
+    fn key_contract_stall_requires_same_contract_backup_confirmation() {
+        let active = SourceId::Ctp(8766);
+        let backup = SourceId::Ctp(8770);
+        let now = Instant::now();
+        let mut watch = RouteWatchState::default();
+        let expected = vec![expectation("AO2701", true, false)];
+        let candidates = BTreeMap::from([(
+            backup,
+            BTreeMap::from([("AO2701".into(), TickVerdict::Valid)]),
+        )]);
+        let local = local_dt(2026, 12, 3, 10, 0);
+
+        assert_eq!(
+            watch.confirmed_fault(
+                Some(active),
+                &BTreeMap::from([("AO2701".into(), TickVerdict::Silent)]),
+                &candidates,
+                &expected,
+                &local,
+                Some(Duration::from_secs(2)),
+                now,
+            ),
+            None
+        );
+        assert_eq!(
+            watch.confirmed_fault(
+                Some(active),
+                &BTreeMap::from([("AO2701".into(), TickVerdict::Silent)]),
+                &candidates,
+                &expected,
+                &local,
+                Some(Duration::from_secs(4)),
+                now + Duration::from_secs(2),
+            ),
+            Some("key_contract_stalled:AO2701".into())
+        );
     }
 
     /// 手动切换：绕过冷却/封禁排队目标，提交后 route history 记为 manual。
