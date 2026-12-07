@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import type { ReviewInstanceNode } from '../../types/review'
+import { instanceReasonLabel, isKnownReasonCode } from '../../utils/instanceTrace'
 
 defineProps<{ nodes: ReviewInstanceNode[] }>()
 
@@ -12,6 +13,16 @@ const STAGE_LABELS: Record<string, string> = {
   manage: '持仓管理',
   exit: '平仓',
   terminal: '终态',
+}
+
+const CODE_DETAIL = /^([a-z][a-z0-9_]*)\s*·\s*([\s\S]*)$/
+
+/** 节点明细常常拼成 `原因码 · 原文`，把机器码换成中文，原文保留。 */
+function nodeDetail(detail: string) {
+  const raw = detail ?? ''
+  const matched = CODE_DETAIL.exec(raw)
+  if (!matched || !isKnownReasonCode(matched[1])) return raw
+  return instanceReasonLabel(matched[1], matched[2])
 }
 
 function stageLabel(stage: string) {
@@ -46,7 +57,7 @@ function toneColor(tone: string) {
           <span class="title">{{ node.title }}</span>
           <span class="at rv-num">{{ node.at || '—' }}</span>
         </div>
-        <div v-if="node.detail" class="detail">{{ node.detail }}</div>
+        <div v-if="node.detail" class="detail">{{ nodeDetail(node.detail) }}</div>
       </div>
     </div>
   </div>

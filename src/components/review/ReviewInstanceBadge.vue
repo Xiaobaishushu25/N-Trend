@@ -6,6 +6,7 @@ import {
   instanceBadgeStyle,
   instanceBadgeTitle,
   instanceReasonLabel,
+  instanceReasonShort,
   instanceShortLabel,
   instanceStatus,
   instanceSummary,
@@ -60,7 +61,7 @@ function badgeDetail(brief: ReviewInstanceBrief): string {
   } else if (brief.status === 'holding' || brief.status === 'opened') {
     parts.push(instanceStatus(brief.status).label)
   } else if (brief.reason_code) {
-    parts.push(instanceReasonLabel(brief.reason_code))
+    parts.push(instanceReasonShort(brief.reason_code, brief.reason_text))
   } else {
     parts.push(instanceStatus(brief.status).label)
   }

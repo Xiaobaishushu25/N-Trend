@@ -5,6 +5,7 @@ import { Refresh } from '@vicons/tabler'
 import type { ReviewInstanceTrace, ReviewSignalInstances } from '../../types/review'
 import {
   instanceReasonLabel,
+  instanceReasonShort,
   instanceShortLabel,
   instanceStatus,
 } from '../../utils/instanceTrace'
@@ -67,7 +68,7 @@ const inferred = computed(() => selected.value?.reason_source === 'inferred')
 
 const EVIDENCE_LABELS: Record<string, string> = {
   condition_state: '条件状态',
-  condition_note: '条件备注',
+  condition_note: '条件单备注',
   condition_created_at: '条件创建',
   bars_waited: '等待K线',
   decision_reason: '决策原因',
@@ -228,7 +229,7 @@ function rowClass(item: ReviewInstanceTrace) {
                 {{ instanceStatus(item.status).label }}
                 <span v-if="item.reason_source === 'inferred'" class="inferred-mini">推断</span>
               </td>
-              <td :title="instanceReasonLabel(item.reason_code)">{{ item.reason_code ? instanceReasonLabel(item.reason_code) : '—' }}</td>
+              <td :title="item.reason_code ? instanceReasonLabel(item.reason_code, item.reason_text) : '—'">{{ item.reason_code ? instanceReasonShort(item.reason_code, item.reason_text) : '—' }}</td>
               <td class="right rv-num" :class="item.r_multiple == null ? '' : item.r_multiple >= 0 ? 'rv-up' : 'rv-down'">{{ fmtR(item.r_multiple) }}</td>
               <td class="rv-num time">{{ item.opened_at || '—' }}</td>
             </tr>

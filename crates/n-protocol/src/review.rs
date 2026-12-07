@@ -406,6 +406,8 @@ pub struct ReviewInstanceBrief {
     pub strategy_id: String,
     pub status: String,
     pub reason_code: String,
+    /// 条件备注或计划原因原文，可能为空；列表徽标据此把原因码说成人话。
+    pub reason_text: String,
     pub r_multiple: Option<f64>,
     pub opened_at: Option<String>,
 }

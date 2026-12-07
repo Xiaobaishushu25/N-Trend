@@ -104,16 +104,67 @@ const REASON_LABELS: Record<string, string> = {
   untriggered: '未触发',
   canceled: '已撤销',
   plan_reason: '计划原因',
-  condition_note: '条件备注',
+  condition_note: '条件单备注',
   awaiting_trigger: '等待触发',
   awaiting_fill: '等待成交',
   condition_unknown: '条件状态未知',
   unknown: '未知',
 }
 
+/**
+ * 条件单 note 形如 `entry_timeout: 停止开仓并撤销未成交剩余量`：
+ * 冒号前是机器码，冒号后是原文。这里把机器码翻成"发生了什么"，
+ * 而不是把原文直接摆在原因栏里。
+ */
+const NOTE_CODE_LABELS: Record<string, { label: string; hint: string }> = {
+  entry_timeout: {
+    label: '入场挂单超时',
+    hint: '入场单挂出后到等待时限仍未成交，已撤销剩余挂单并停止继续开仓',
+  },
+}
+
+/** 没有机器码前缀的备注（直接写入的中文句子），按包含的关键片段匹配。 */
+const NOTE_TEXT_LABELS: Array<{ match: string; label: string }> = [
+  { match: '报单前行情已越过止损', label: '入场前已破止损' },
+  { match: '超入场滑点限制', label: '入场价超出追价上限' },
+  { match: '入场筛选', label: '止损距离不足' },
+  { match: '撤单未确认', label: '撤单未确认' },
+  { match: '提交结果未知', label: '报单结果未知' },
+]
+
+const NOTE_PREFIX = /^([a-z][a-z0-9_]*)\s*[:：]\s*([\s\S]*)$/
+
+/** 拆解条件单备注；认得就翻成"发生了什么"，认不得就用备忘记述本身当原因。 */
+function noteReason(note?: string): { label: string; detail: string } {
+  const raw = (note ?? '').trim()
+  if (!raw) return { label: '条件单备注', detail: '条件单备注' }
+  const matched = NOTE_PREFIX.exec(raw)
+  const body = (matched ? matched[2].trim() : raw) || raw
+  const byCode = matched ? NOTE_CODE_LABELS[matched[1]] : undefined
+  if (byCode) return { label: byCode.label, detail: `${byCode.label}：${byCode.hint}` }
+  const byText = NOTE_TEXT_LABELS.find((item) => body.includes(item.match))
+  if (byText) return { label: byText.label, detail: `${byText.label}：${body}` }
+  // 自由文本：取第一个短句当原因名，整句留作展开说明，避免把字段名当原因。
+  const clause = (body.split(/[，,；;。！？!?、]/)[0].trim() || body).slice(0, 18)
+  return { label: clause, detail: body }
+}
+
+/** 原因短名：表格列用，避免长句撑破列宽。 */
+export function instanceReasonShort(code: string, text?: string): string {
+  if (!code) return text || '—'
+  if (code === 'condition_note') return noteReason(text).label
+  return REASON_LABELS[code] ?? code
+}
+
+/** 该原因码是否有中文短语可映射；没有就保留服务端原码，避免瞎猜。 */
+export function isKnownReasonCode(code: string): boolean {
+  return code === 'condition_note' || Object.prototype.hasOwnProperty.call(REASON_LABELS, code)
+}
+
 /** 机器原因码 → 中文；未知码原样返回，避免吞掉服务端新增原因。 */
 export function instanceReasonLabel(code: string, text?: string): string {
   if (!code) return text || '—'
+  if (code === 'condition_note') return noteReason(text).detail
   const label = REASON_LABELS[code] ?? code
   return text && text !== code ? `${label}（${text}）` : label
 }
@@ -135,7 +186,7 @@ export function instanceShortLabel(brief: Pick<ReviewInstanceBrief, 'instance_id
 export function instanceBadgeTitle(brief: ReviewInstanceBrief): string {
   const status = instanceStatus(brief.status)
   const parts = [brief.instance_name || brief.instance_id, status.label]
-  if (brief.reason_code) parts.push(instanceReasonLabel(brief.reason_code))
+  if (brief.reason_code) parts.push(instanceReasonLabel(brief.reason_code, brief.reason_text))
   if (brief.r_multiple != null) parts.push(fmtR(brief.r_multiple))
   if (brief.opened_at) parts.push(brief.opened_at)
   return parts.join(' · ')

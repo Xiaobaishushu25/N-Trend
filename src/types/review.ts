@@ -116,7 +116,7 @@ export interface ReviewInstanceTrace {
 }
 export interface ReviewInstanceBrief {
   instance_id: string; instance_name: string; strategy_id: string; status: ReviewInstanceStatus | string
-  reason_code: string; r_multiple: number | null; opened_at: string | null
+  reason_code: string; reason_text: string; r_multiple: number | null; opened_at: string | null
 }
 export interface ReviewSignalInstances {
   event_id: number; warning_ts: string; symbol: string; direction: string; generated_at: string

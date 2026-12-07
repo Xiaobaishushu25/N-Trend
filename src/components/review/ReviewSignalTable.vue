@@ -156,6 +156,20 @@ const emptyMessage = computed(() => {
 
 const columns = computed<DataTableColumns<ReviewSummary>>(() => [
   {
+    title: '信号ID',
+    key: 'event_id',
+    width: 72,
+    render: (row) =>
+      h(
+        'span',
+        {
+          class: 'rv-num rv-weak id-cell',
+          title: row.family_id && row.family_id !== row.event_id ? `event_id: ${row.event_id} · family_id: ${row.family_id}` : `event_id: ${row.event_id}`,
+        },
+        `#${row.event_id}`,
+      ),
+  },
+  {
     title: '预警时间',
     key: 'warning_ts',
     width: 102,
@@ -593,7 +607,7 @@ watch(
         :loading="published.browserLoading"
         :bordered="false"
         :single-line="false"
-        :scroll-x="1060"
+        :scroll-x="1130"
         flex-height
         size="small"
         class="table"
@@ -754,6 +768,10 @@ watch(
 :deep(.n-data-table-td) {
   min-height: 38px;
   padding: 6px 9px;
+}
+:deep(.id-cell) {
+  font-size: 12px;
+  white-space: nowrap;
 }
 :deep(.time) {
   color: var(--rv-text-2);

@@ -1448,6 +1448,7 @@ fn brief_one(
         strategy_id: index.definition.strategy_id.clone(),
         status: class.status.to_owned(),
         reason_code: class.reason_code,
+        reason_text: class.reason_text,
         r_multiple,
         opened_at: class
             .trade
