@@ -1133,10 +1133,19 @@ pub struct RouteEvaluator {
     max_history: usize,
 }
 
+/// 启动/热更新时报告"auto 被静默降级"。以前只返回一个字符串、无人打印，
+/// 结果配了 auto 却按 observe 跑，用户以为开了自动切换。
+fn report_mode_downgrade(reason: Option<&'static str>) {
+    if let Some(reason) = reason {
+        tracing::error!(reason, "quote_route 配置降级：不会自动切换行情源");
+    }
+}
+
 impl RouteEvaluator {
     /// 模式由配置决定；`auto` 缺少显式候选顺序时降级为 `observe`（§9.2）。
     pub fn new(cfg: QuoteRouteConfig) -> Self {
-        let mode = cfg.effective_mode().0;
+        let (mode, downgrade) = cfg.effective_mode();
+        report_mode_downgrade(downgrade);
         Self {
             cfg,
             mode,
@@ -1155,7 +1164,9 @@ impl RouteEvaluator {
 
     /// 配置热更新：阈值/冷却即时生效，模式重新按 §9.2 归一化。
     pub fn set_config(&mut self, cfg: QuoteRouteConfig) {
-        self.mode = cfg.effective_mode().0;
+        let (mode, downgrade) = cfg.effective_mode();
+        report_mode_downgrade(downgrade);
+        self.mode = mode;
         self.cfg = cfg;
     }
 
@@ -1333,7 +1344,10 @@ impl RouteEvaluator {
             self.down_failures = 0;
         }
         self.failures = self.down_failures;
-        let degraded = self.down_failures >= 2 || coverage.confirmed_fault.is_some();
+        // 阈值来自配置（`fail_threshold`，2s/次采样）。以前写死 2，配置项形同虚设，
+        // 界面又单独渲染一个 2，三处口径不一致。
+        let degraded =
+            self.down_failures >= self.cfg.fail_threshold() || coverage.confirmed_fault.is_some();
 
         if !degraded {
             // 恢复健康即回到 Active：未提交的 Switching/Degraded 一律作废，
@@ -1419,9 +1433,8 @@ impl RouteEvaluator {
             .copied()
             .find(|port| !self.cfg.market_port_disabled(*port))
             .map(SourceId::Ctp);
-        let using_backup = self.active.is_some()
-            && primary_source.is_some()
-            && self.active != primary_source;
+        let using_backup =
+            self.active.is_some() && primary_source.is_some() && self.active != primary_source;
         serde_json::json!({
             // 兼容字段：前端按字符串 source + 数字 port 判断"由谁供数"。
             "source": source_kind,
@@ -1443,7 +1456,8 @@ impl RouteEvaluator {
             "shadow_target": decision.shadow_target.map(SourceId::to_json),
             "switch_target": decision.switch_to.map(SourceId::to_json),
             "failures": self.failures,
-            "fail_threshold": 2,
+            "fail_threshold": self.cfg.fail_threshold(),
+
             "coverage": coverage.to_json(),
             "blocked_contracts": coverage.blocked.iter().cloned().collect::<Vec<_>>(),
             "candidates": candidates.iter().map(Candidate::to_json).collect::<Vec<_>>(),
@@ -1523,6 +1537,11 @@ struct RuntimeInner {
     committed_at: Option<Instant>,
     /// 当前执行源最后一次真正放行有效 tick 的单调时刻。
     last_progress_at: Option<Instant>,
+    /// 开盘就绪检查的去重键（交易日-节次）。同一节只检查一次，
+    /// 避免 2 秒采样把同一条告警刷成满屏。
+    open_check_key: Option<String>,
+    /// 最近一次开盘就绪结论，供界面/接口读取。
+    open_check: Option<serde_json::Value>,
 }
 
 impl RuntimeInner {
@@ -1548,6 +1567,8 @@ impl RuntimeInner {
             probe: None,
             committed_at: None,
             last_progress_at: active.map(|_| Instant::now()),
+            open_check_key: None,
+            open_check: None,
         }
     }
 }
@@ -1757,6 +1778,18 @@ impl RouteRuntime {
         }
     }
 
+    /// 记录一次开盘就绪检查。`key` 相同即视为同一节次，只有首次返回 `true`，
+    /// 调用方据此决定是否发告警（邮件），避免 2 秒采样重复推送。
+    pub fn note_open_check(&self, key: &str, value: serde_json::Value) -> bool {
+        let mut inner = self.lock();
+        if inner.open_check_key.as_deref() == Some(key) {
+            return false;
+        }
+        inner.open_check_key = Some(key.to_string());
+        inner.open_check = Some(value);
+        true
+    }
+
     /// 提交后清理预检租约：只退订差集，绝不退订正在供数的合约。
     pub fn take_expired_leases(
         &self,
@@ -1799,6 +1832,9 @@ impl RouteRuntime {
         }
         view["committed_at"] =
             serde_json::json!(inner.committed_at.map(|at| at.elapsed().as_secs()));
+        if let Some(check) = &inner.open_check {
+            view["open_check"] = check.clone();
+        }
         view
     }
 }
@@ -1985,9 +2021,9 @@ impl RouteWatchState {
         let active_progress = if active == SourceId::Tianqin {
             active_progress_age.is_some_and(|age| age < Duration::from_secs(5))
         } else {
-            trading.iter().any(|row| {
-                active_verdicts.get(&row.contract) == Some(&TickVerdict::Valid)
-            })
+            trading
+                .iter()
+                .any(|row| active_verdicts.get(&row.contract) == Some(&TickVerdict::Valid))
         };
         if active_progress {
             self.last_active_progress = Some(now);
@@ -2025,8 +2061,7 @@ impl RouteWatchState {
             }
             let active_missing = active_verdicts.get(&contract) != Some(&TickVerdict::Valid);
             let backup_advanced = candidate_verdicts.iter().any(|(source, verdicts)| {
-                *source != active
-                    && verdicts.get(&contract) == Some(&TickVerdict::Valid)
+                *source != active && verdicts.get(&contract) == Some(&TickVerdict::Valid)
             });
             let streak = self.backup_key_streak.entry(contract.clone()).or_default();
             *streak = if active_missing && backup_advanced {
@@ -2159,6 +2194,132 @@ async fn collect_expected(
     expectations
 }
 
+/// 开盘就绪检查窗口：连续竞价开盘后 5 秒起的 55 秒。
+///
+/// 20:59:00–20:59:59 是集合竞价撮合期，本来就不推 tick，在那里检查只会
+/// 满屏误报；而 21:00:05 之后仍无新 tick，才是真的"开盘了但没行情"。
+/// 不查交易日历——这两个分钟点在没有夜盘/非交易日时 `is_trading_time` 已过滤。
+fn open_check_window(local: &DateTime<Local>) -> Option<(&'static str, f64)> {
+    use chrono::{Datelike, TimeZone, Timelike};
+    let (hour, session) = (
+        local.hour(),
+        match local.hour() {
+            21 => "night",
+            9 => "day",
+            _ => return None,
+        },
+    );
+    if local.minute() != 0 || !(5..60).contains(&local.second()) {
+        return None;
+    }
+    // 开盘时刻的本机 epoch：判断"这笔 tick 是否开盘后的新行情"。
+    let open = Local
+        .with_ymd_and_hms(local.year(), local.month(), local.day(), hour, 0, 0)
+        .single()?;
+    Some((session, open.timestamp() as f64))
+}
+
+/// 复用本轮采样的开盘就绪检查（方案 §3.2.1）。
+///
+/// 判据全部基于"交易所时间前进"（`TickVerdict::Valid`），不使用裸 `recv_at`：
+/// CTP 重连会重放几小时前的收盘快照，本地接收时间新、交易所时间旧。
+async fn check_open_readiness(
+    ctx: &std::sync::Arc<crate::state::ServerContext>,
+    email: &n_core::notify::email::EmailSettings,
+    active: Option<SourceId>,
+    expected: &[ContractExpectation],
+    active_verdicts: &BTreeMap<String, TickVerdict>,
+    active_health: Option<&CtpMarketHealth>,
+    local: &DateTime<Local>,
+) {
+    // 竞价前静默只做诊断：20:55–20:59 本就没有新 tick，告警全是噪音。
+    if chrono::Timelike::hour(local) == 20 && (55..59).contains(&chrono::Timelike::minute(local)) {
+        let silent = expected
+            .iter()
+            .filter(|row| row.key)
+            .filter(|row| active_verdicts.get(&row.contract) != Some(&TickVerdict::Valid))
+            .count();
+        if silent > 0 {
+            tracing::debug!(silent, "md_silent_preopen");
+        }
+    }
+    let Some((session, open_ts)) = open_check_window(local) else {
+        return;
+    };
+    // 只有 CTP 有逐合约遥测。天勤（兜底源）没有 `verdicts`，按这套判据会把
+    // 每个关键合约都判成"未就绪"，开盘第 5 秒必发一封假告警。
+    if !matches!(active, Some(SourceId::Ctp(_))) {
+        return;
+    }
+    let key = format!("{}-{session}", local.format("%Y%m%d"));
+    let mut not_ready: Vec<String> = Vec::new();
+    for row in expected.iter().filter(|row| row.key) {
+        if !n_core::scheduler::is_symbol_trading_time(&row.contract, local) {
+            continue;
+        }
+        let ready = match active_verdicts.get(&row.contract) {
+            Some(TickVerdict::Valid) => true,
+            // 无基线（进程在开盘后重启、首见该合约）：退回"交易所时间是否已过开盘"。
+            Some(TickVerdict::BaselineOnly) => active_health
+                .and_then(|health| health.instrument(&row.contract))
+                .is_some_and(|row| row.last_exchange_ts >= open_ts),
+            _ => false,
+        };
+        if !ready {
+            not_ready.push(row.contract.clone());
+        }
+    }
+    let report = serde_json::json!({
+        "at": now_secs(),
+        "session": session,
+        "source": active.map(SourceId::label),
+        "ready": not_ready.is_empty(),
+        "not_ready": not_ready,
+        "mode": ctx.quote_route.view()["mode"].clone(),
+    });
+    if !ctx.quote_route.note_open_check(&key, report.clone()) {
+        return;
+    }
+    let Some(contracts) = report["not_ready"]
+        .as_array()
+        .filter(|rows| !rows.is_empty())
+    else {
+        tracing::info!(session, "开盘行情就绪检查通过");
+        return;
+    };
+    let list = contracts
+        .iter()
+        .filter_map(|row| row.as_str())
+        .collect::<Vec<_>>()
+        .join("、");
+    tracing::error!(
+        session,
+        source = active.map(SourceId::label).unwrap_or_else(|| "-".into()),
+        not_ready = %list,
+        contracts = contracts.len(),
+        "开盘行情未就绪：关键合约在开盘后仍无有效新 tick"
+    );
+    // 告警同时走邮件：这条故障的代价是"止损静默失效"，不能只躺在日志里。
+    let email = email.clone();
+    let body = format!(
+        "会话：{}\n生效源：{}\n路由模式：{}\n未就绪合约（{}）：{}\n\n\
+         处置建议：确认该源是否开盘后未推 tick；若已开启 auto + hot_standby，\
+         路由会在下一轮采样自动重估并切换到备源。",
+        if session == "night" {
+            "夜盘"
+        } else {
+            "日盘"
+        },
+        active.map(SourceId::label).unwrap_or_else(|| "-".into()),
+        report["mode"].as_str().unwrap_or("-"),
+        contracts.len(),
+        list,
+    );
+    tokio::task::spawn_blocking(move || {
+        let _ = n_core::notify::email::send_summary("【N-Trend】开盘行情未就绪", &body, &email);
+    });
+}
+
 async fn route_tick(
     ctx: &std::sync::Arc<crate::state::ServerContext>,
     clients: &mut HashMap<u16, n_core::trader::CtpTraderClient>,
@@ -2166,7 +2327,8 @@ async fn route_tick(
 ) -> anyhow::Result<()> {
     use futures_util::future::join_all;
 
-    let cfg = ctx.services.config().await.quote_route;
+    let app_cfg = ctx.services.config().await;
+    let cfg = app_cfg.quote_route.clone();
     let ports = collect_ports(ctx).await;
     let order = ctp_port_order(&cfg, &ports, ctx.quote_route.current_port());
     let mut sampled_ports = order.clone();
@@ -2277,7 +2439,10 @@ async fn route_tick(
     let local = Local::now();
     let mut coverage = match (active, active_health) {
         (Some(SourceId::Ctp(_)), Some(health)) => {
-            let verdicts = verdicts_by_source.get(&active.unwrap()).cloned().unwrap_or_default();
+            let verdicts = verdicts_by_source
+                .get(&active.unwrap())
+                .cloned()
+                .unwrap_or_default();
             evaluate_coverage(&cfg, &expected, &verdicts, Some(health), sampled_at, &local)
         }
         // 新源刚接上、还没有采样：warming，不判故障。
@@ -2294,6 +2459,18 @@ async fn route_tick(
         .and_then(|source| verdicts_by_source.get(&source))
         .cloned()
         .unwrap_or_default();
+    // 开盘就绪检查：复用本轮采样，零新增 HTTP。2026-12-08 夜盘整整 2 分 21 秒
+    // 没有 fu2701 的新 tick，但没人被告知——这个检查就是为了几秒内叫出来。
+    check_open_readiness(
+        ctx,
+        &app_cfg.email,
+        active,
+        &expected,
+        &active_verdicts,
+        active_health,
+        &local,
+    )
+    .await;
     let eligible_verdicts: BTreeMap<SourceId, BTreeMap<String, TickVerdict>> = candidates
         .iter()
         .filter(|candidate| candidate.eligible)
@@ -2599,6 +2776,8 @@ mod tests {
         QuoteRouteConfig {
             mode: QuoteRouteMode::Auto,
             preferred_ports: vec![8766, 8770],
+            // 测试把阈值钉在 2：下面的用例按"连续两次采样"叙述。
+            fail_threshold: 2,
             ..base_cfg()
         }
     }
@@ -3210,6 +3389,30 @@ mod tests {
         assert!(decision.emergency);
     }
 
+    /// `fail_threshold` 是真生效的：配置写 4 就必须连续 4 次采样才降级，
+    /// 而不是像以前那样无论配置什么都写死 2。
+    #[test]
+    fn fail_threshold_from_config_is_honoured() {
+        let mut cfg = auto_cfg();
+        cfg.fail_threshold = 4;
+        let mut evaluator = RouteEvaluator::new(cfg);
+        evaluator.bind(Some(SourceId::Ctp(8769)));
+        let candidates = eligible_candidates();
+        let now = Instant::now();
+        for expected in 1..=3 {
+            let decision = evaluator.observe(&failed_coverage(), &candidates, true, now);
+            assert_eq!(
+                decision.state,
+                RouteState::Active,
+                "第 {expected} 次不应降级"
+            );
+            assert_eq!(evaluator.failures(), expected);
+        }
+        let decision = evaluator.observe(&failed_coverage(), &candidates, true, now);
+        assert_eq!(decision.state, RouteState::Switching);
+        assert_eq!(decision.switch_to, Some(SourceId::Ctp(8770)));
+    }
+
     #[test]
     fn observe_mode_only_shadows_the_decision() {
         let mut evaluator = RouteEvaluator::new(base_cfg());
@@ -3374,11 +3577,7 @@ mod tests {
 
     #[test]
     fn disabled_market_port_is_never_selected_or_forced() {
-        let ports = vec![
-            port(8766, "9999"),
-            port(8769, "2071"),
-            port(8770, "7090"),
-        ];
+        let ports = vec![port(8766, "9999"), port(8769, "2071"), port(8770, "7090")];
         let mut cfg = auto_cfg();
         cfg.preferred_ports = vec![8766, 8769, 8770];
         cfg.disabled_ctp_market_ports = vec![8769];
@@ -3386,7 +3585,10 @@ mod tests {
 
         cfg.forced_source = "ctp".into();
         cfg.forced_ctp_port = 8769;
-        assert_eq!(select_source(&cfg, &ports, true, None), SourceSelection::Unavailable);
+        assert_eq!(
+            select_source(&cfg, &ports, true, None),
+            SourceSelection::Unavailable
+        );
     }
 
     #[test]
@@ -3490,5 +3692,43 @@ mod tests {
         // 已经是当前源：不再排队。
         assert!(!runtime.request_manual_switch(SourceId::Ctp(8770), "manual"));
         assert_eq!(runtime.pending_target(), None);
+    }
+
+    /// 开盘就绪检查只在"连续竞价开盘后 5–59 秒"触发：
+    /// 20:59 撮合期不检查（本来就没 tick），21:00:05 之后才算真异常。
+    #[test]
+    fn open_check_window_covers_the_first_minute_after_the_open_only() {
+        let at = |h, m, sec| Local.with_ymd_and_hms(2026, 12, 8, h, m, sec).unwrap();
+        // 集合竞价撮合期：不检查
+        assert!(open_check_window(&at(20, 59, 5)).is_none());
+        assert!(open_check_window(&at(20, 59, 58)).is_none());
+        // 开盘前最后一秒与开盘瞬间：还没到检查点
+        assert!(open_check_window(&at(21, 0, 0)).is_none());
+        assert!(open_check_window(&at(21, 0, 4)).is_none());
+        // 开盘 5 秒后：检查，并给出以开盘时刻为基准的 epoch
+        let (session, open_ts) = open_check_window(&at(21, 0, 5)).unwrap();
+        assert_eq!(session, "night");
+        assert_eq!(open_ts, at(21, 0, 0).timestamp() as f64);
+        assert!(open_check_window(&at(21, 0, 59)).is_some());
+        // 过了第一分钟：不再重复检查
+        assert!(open_check_window(&at(21, 1, 5)).is_none());
+        // 日盘同一规则
+        assert_eq!(
+            open_check_window(&at(9, 0, 6)).map(|row| row.0),
+            Some("day")
+        );
+        assert!(open_check_window(&at(9, 30, 0)).is_none());
+    }
+
+    /// 同一节次只记录一次：2 秒采样不会把告警刷成满屏。
+    #[test]
+    fn open_check_is_recorded_once_per_session() {
+        let runtime = RouteRuntime::new(None);
+        assert!(runtime.note_open_check("20261208-night", serde_json::json!({"ready": false})));
+        assert!(!runtime.note_open_check("20261208-night", serde_json::json!({"ready": true})));
+        assert_eq!(runtime.view()["open_check"]["ready"], false);
+        // 新节次重新记录
+        assert!(runtime.note_open_check("20261209-night", serde_json::json!({"ready": true})));
+        assert_eq!(runtime.view()["open_check"]["ready"], true);
     }
 }

@@ -1,6 +1,13 @@
 //! Shared entry lifetime, sizing and partial-exit lifecycle. No strategy signals.
 use super::*;
 
+/// 废单闸：窗口长度（秒）。
+const FLOOD_WINDOW_SECONDS: i64 = 60;
+/// 废单闸：窗口内触发退避的最少拒单数。
+const FLOOD_MIN_REJECTIONS: usize = 5;
+/// 废单闸：退避时长（秒）。只退避，不暂停。
+const FLOOD_BACKOFF_SECONDS: i64 = 30;
+
 impl ExecutionOrder {
     fn clean_rejection(&self) -> bool {
         self.phase == OrderPhase::Rejected && self.filled == 0 && self.reported_filled == 0
@@ -37,11 +44,16 @@ pub(super) enum RejectionWait {
     },
     /// 交易所状态类拒单：`26:已撤单报单被拒绝...当前状态禁止此项操作`。
     ///
-    /// 最常见成因是**非报单时段**（收盘后、开盘集合竞价的撮合分钟）。
-    /// 这里刻意不按"睡 N 秒"放行，而是要求出现比被拒时刻**更新的行情**：
-    /// 收盘后不再有新 tick，自然永不重试；开盘第一笔行情即刻恢复。
-    /// 好处是判定跟着真实行情走，不依赖品种时段表（时段表可能滞后于交易所调整）。
+    /// 最常见成因是**非报单时段**（开盘集合竞价的撮合分钟）、以及 DCE 的
+    /// `40052 该合约当前是集合竞价`。这两类都必须退避到"有新行情"再试。
     Closed {
+        submitted_at: i64,
+    },
+    /// 结算数据未同步：`23:已撤单报单被拒绝...结算组数据没有同步`。
+    ///
+    /// 日盘/夜盘切换后柜台结算组尚未就绪，通常几十秒内自愈；不分类会让它
+    /// 每个盘口重发一次（2026-12-08 15:17:47–15:18:01 连发 16 笔废单）。
+    Settlement {
         submitted_at: i64,
     },
 }
@@ -52,7 +64,8 @@ impl RejectionWait {
             Self::Seat { submitted_at }
             | Self::Price { submitted_at, .. }
             | Self::Position { submitted_at }
-            | Self::Closed { submitted_at } => *submitted_at,
+            | Self::Closed { submitted_at }
+            | Self::Settlement { submitted_at } => *submitted_at,
         }
     }
 
@@ -64,6 +77,7 @@ impl RejectionWait {
             Self::Price { .. } => "报单被拒：价格超出涨跌停板，等待行情进入可报区间后重试",
             Self::Position { .. } => "报单被拒：可平数量不足，等待柜台持仓快照刷新后重试",
             Self::Closed { .. } => "报单被拒：当前非报单时段，等待新行情恢复后重试",
+            Self::Settlement { .. } => "报单被拒：结算数据未同步，等待同步后重试",
         }
     }
 
@@ -113,6 +127,10 @@ impl RejectionWait {
             // 收盘后没有新 tick → 一直等待（这正是期望行为），
             // 开盘第一笔行情 → 立刻放行，不会把止损推迟到开盘之后。
             Self::Closed { submitted_at } => !can_check_again(*submitted_at),
+            // 结算同步给固定 30 秒冷却，同样要求柜台快照与新行情都前进。
+            Self::Settlement { submitted_at } => {
+                now < submitted_at.saturating_add(30) || !can_check_again(*submitted_at)
+            }
         }
     }
 }
@@ -127,6 +145,10 @@ pub(super) struct Rejections {
     pub(super) entries: HashSet<String>,
     pub(super) waits: HashMap<String, RejectionWaits>,
     pub(super) latest_exit_rejections: HashMap<String, String>,
+    /// 同一条件 60 秒内被拒 ≥5 次 → 退避到该时间戳。
+    ///
+    /// 只退避、不暂停：实盘止损绝不能因为"废单太多"被永久锁死。
+    pub(super) flood: HashMap<String, i64>,
 }
 
 impl ExecutionState {
@@ -140,6 +162,7 @@ impl ExecutionState {
     fn inspect_order_rejections(&self) -> Rejections {
         let mut last = HashMap::new();
         let mut rejected_entries = HashSet::new();
+        let mut rejected_at: HashMap<&str, Vec<i64>> = HashMap::new();
         for (reference, order) in self.orders.iter() {
             let is_exit = order.reason.is_some();
             if !is_exit && order.clean_rejection() {
@@ -150,6 +173,12 @@ impl ExecutionState {
             } else {
                 order.action_at
             };
+            if order.clean_rejection() {
+                rejected_at
+                    .entry(order.condition_id.as_str())
+                    .or_default()
+                    .push(submitted_at);
+            }
             let sequence = (
                 submitted_at,
                 reference.parse::<u64>().unwrap_or_default(),
@@ -183,8 +212,15 @@ impl ExecutionState {
                     rejected_trading_day: order.trading_day.clone(),
                     is_exit,
                 }
-            } else if order.note.contains("当前状态禁止此项操作") {
-                // 交易所状态位拒绝（非报单时段最常见）。不归类会让它零退避重发，
+            } else if order.note.contains("结算组数据没有同步") || order.note.contains("[23]")
+            {
+                // 结算组未就绪：给 30 秒冷却，同样要等新行情与柜台快照前进。
+                RejectionWait::Settlement { submitted_at }
+            } else if order.note.contains("集合竞价")
+                || order.note.contains("40052")
+                || order.note.contains("当前状态禁止此项操作")
+            {
+                // 交易所状态位拒绝（撮合分钟 / 集合竞价）。不归类会让它零退避重发，
                 // 2026-12-04 的 SM701/eg2701 就是这样连发了 68 笔废单。
                 RejectionWait::Closed { submitted_at }
             } else {
@@ -197,10 +233,19 @@ impl ExecutionState {
                 sides.entry = Some(wait);
             }
         }
+        // 废单闸：窗口内计数，超过阈值统一退避 30 秒。用"最新一笔拒单"作窗口锚点，
+        // 这样不依赖墙钟，快照与回放得到同一结论。
+        let mut flood = HashMap::new();
+        for (id, times) in rejected_at {
+            if let Some(until) = flood_backoff(&times) {
+                flood.insert(id.to_owned(), until);
+            }
+        }
         Rejections {
             entries: rejected_entries.into_iter().map(str::to_owned).collect(),
             waits,
             latest_exit_rejections,
+            flood,
         }
     }
 
@@ -215,6 +260,22 @@ impl ExecutionState {
             .get(id)
             .map_or(0, |progress| progress.exit_reserved)
     }
+}
+
+/// 废单闸判定：同一条件在 60 秒窗口内被拒 ≥5 次 → 返回退避截止时刻。
+///
+/// 锚点取"最新一笔拒单"而不是墙钟，因此快照与回放得到同一结论，
+/// 也不会因为系统时钟跳变误判。
+pub(super) fn flood_backoff(times: &[i64]) -> Option<i64> {
+    if times.len() < FLOOD_MIN_REJECTIONS {
+        return None;
+    }
+    let newest = times.iter().copied().max()?;
+    let in_window = times
+        .iter()
+        .filter(|at| **at >= newest.saturating_sub(FLOOD_WINDOW_SECONDS))
+        .count();
+    (in_window >= FLOOD_MIN_REJECTIONS).then_some(newest.saturating_add(FLOOD_BACKOFF_SECONDS))
 }
 
 fn priority(reason: &str) -> u8 {

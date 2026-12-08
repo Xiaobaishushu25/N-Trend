@@ -22,6 +22,7 @@ import ReviewInstanceSummaryCards from './ReviewInstanceSummaryCards.vue'
 import ReviewDetailDrawer from './ReviewDetailDrawer.vue'
 import { fmtAmount, fmtNumber, fmtR, fmtShortTime, pnlTone } from '../../utils/format'
 import { publishedScore, reviewState } from '../../utils/reviewPresentation'
+import { buildSymbolNameMap } from '../../utils/symbolName'
 import { reviewScoreOptions } from '../../utils/reviewFilters'
 import { openReviewChartWindow } from '../../utils/openReviewChartWindow'
 import { notify } from '../../utils/notify'
@@ -119,13 +120,7 @@ async function setExitReason(value: string) {
   await published.loadReviewPage()
 }
 
-const symbolNames = computed(() => {
-  const map = new Map<string, string>()
-  for (const item of symbolsStore.symbols) {
-    map.set(item.code, item.name && item.name !== item.code ? item.name : item.code)
-  }
-  return map
-})
+const symbolNames = computed(() => buildSymbolNameMap(symbolsStore.symbols))
 
 const metricLabel = computed(
   () => reviewScoreOptions.find((option) => option.value === published.browserFilters.qualityMetric)?.label || '评分',
@@ -178,9 +173,14 @@ const columns = computed<DataTableColumns<ReviewSummary>>(() => [
   {
     title: '品种',
     key: 'symbol',
-    width: 72,
-    render: (row) =>
-      h('span', { class: 'sym rv-num', title: symbolNames.value.get(row.symbol) || row.symbol }, row.symbol),
+    width: 94,
+    render: (row) => {
+      const name = symbolNames.value.get(row.symbol) || ''
+      return h('span', { class: 'sym-cell', title: name ? `${name}（${row.symbol}）` : row.symbol }, [
+        h('span', { class: 'sym rv-num' }, row.symbol),
+        name ? h('span', { class: 'sym-name' }, name) : null,
+      ])
+    },
   },
   {
     title: '方向',
@@ -778,10 +778,24 @@ watch(
   white-space: nowrap;
   font-size: 12.5px;
 }
+:deep(.sym-cell) {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 4px;
+  max-width: 100%;
+  overflow: hidden;
+}
 :deep(.sym) {
   font-weight: 700;
   color: var(--rv-text);
   font-size: 13px;
+}
+:deep(.sym-name) {
+  font-size: 11px;
+  color: var(--rv-text-2);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 :deep(.price-cell) {
   font-size: 12.5px;

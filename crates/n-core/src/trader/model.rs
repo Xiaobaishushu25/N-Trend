@@ -87,7 +87,16 @@ impl ExecutionQuote {
     pub fn valid_at(&self, now: i64) -> bool {
         now.checked_sub(self.timestamp)
             .is_some_and(|age| (0..=EXECUTION_QUOTE_MAX_AGE_SECONDS).contains(&age))
-            && self.last.is_finite()
+            && self.book_sane()
+    }
+
+    /// 盘口本身是否可定价（不含新鲜度）。
+    ///
+    /// 保护性平仓允许用"过期但结构完好"的盘口：止损不能因为单一源断流就
+    /// 完全失去报价能力（2026-12-08 夜盘就是这样整段静默的）。
+    /// 新鲜度判定仍由 `valid_at` 负责，两者刻意分开，避免放宽时效性。
+    pub fn book_sane(&self) -> bool {
+        self.last.is_finite()
             && self.last > 0.0
             && self.tick.is_finite()
             && self.tick > 0.0
@@ -126,7 +135,23 @@ impl ExecutionQuote {
         max_ticks: u32,
         now: i64,
     ) -> Option<f64> {
-        if !self.valid_at(now) {
+        self.order_price_at_allow_stale(buy, reference, ticks, max_ticks, now, false)
+    }
+
+    /// `allow_stale` 只放宽新鲜度，不放松盘口结构校验。
+    ///
+    /// 仅用于平仓路径：撤单改价曾因 `valid_at` 恒为假而永不触发，导致
+    /// 盘口失效期间连"按最后有效价重报"都做不到。
+    pub fn order_price_at_allow_stale(
+        &self,
+        buy: bool,
+        reference: f64,
+        ticks: u32,
+        max_ticks: u32,
+        now: i64,
+        allow_stale: bool,
+    ) -> Option<f64> {
+        if !self.book_sane() || (!allow_stale && !self.valid_at(now)) {
             return None;
         }
         let opposite = if buy { self.ask } else { self.bid };
@@ -151,6 +176,17 @@ impl ExecutionQuote {
             price.max(reference - max_ticks as f64 * self.tick)
         };
         Some(((price / self.tick).round() * self.tick).clamp(self.lower, self.upper))
+    }
+
+    /// 保护性平仓价：买用涨停、卖用跌停。
+    ///
+    /// 限价单会按当前最优对手价撮合，只有封板时才会真的按停板价成交，
+    /// 所以这是"保证成交"而不是"一定会吃到停板"。不校验新鲜度，只校验盘口结构。
+    pub fn protective_price(&self, buy: bool) -> Option<f64> {
+        if !self.book_sane() {
+            return None;
+        }
+        Some(if buy { self.upper } else { self.lower })
     }
 }
 

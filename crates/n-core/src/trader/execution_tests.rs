@@ -4568,3 +4568,102 @@ async fn stale_authorization_never_revives_terminal_conditions() {
         .iter()
         .any(|c| c.eq_ignore_ascii_case("PB2611")));
 }
+
+/// 构造一份"交易所时间已经很旧"的盘口：结构完好，只是过期。
+fn stale_quote(engine: &ExecutionEngine, price: f64, age: i64) -> ExecutionQuote {
+    ExecutionQuote {
+        instrument_id: "pb2611".into(),
+        exchange_id: "SHFE".into(),
+        underlying_symbol: String::new(),
+        last: price,
+        bid: price - 1.0,
+        ask: price + 1.0,
+        tick: 1.0,
+        lower: 500.0,
+        upper: 2000.0,
+        timestamp: engine.now_utc().timestamp() - age,
+    }
+}
+
+/// 盘口失效只对"确实有未完成退出任务"的条件留痕：
+/// 止损还没触发的正常持仓，安静十几秒是常态，不能被写成"报单被拒：盘口失效"。
+#[tokio::test]
+async fn stale_book_never_rewrites_a_position_without_an_exit_task() {
+    let counter = Counter::new();
+    let engine = counter.engine(ExecutionMode::FullAuto, 2);
+    ready(&engine, vec![], vec![]).await;
+    let id = register(&engine, 1000.0, 990.0).await;
+    quote(&engine, 1000.0).await;
+    let open = counter.inserts()[0].clone();
+    ready(
+        &engine,
+        vec![order(&open, "all_traded", 2)],
+        vec![trade(&open, "open", 2, 1000.0)],
+    )
+    .await;
+    {
+        let mut s = engine.state.lock().await;
+        assert!(s.closes.is_empty(), "止损未触发前不应有退出任务");
+        assert!(
+            s.drive_candidates(&Default::default()).contains(&id),
+            "该条件必须真的进入候选循环，否则这条断言是空转"
+        );
+        s.conditions.get_mut(&id).unwrap().note.clear();
+    }
+
+    let stale = stale_quote(&engine, 1000.0, 30);
+    engine
+        .on_quotes([("PB2611".into(), stale)].into_iter().collect())
+        .await
+        .unwrap();
+    engine.drive().await.unwrap();
+
+    let s = engine.state.lock().await;
+    assert!(s.closes.is_empty());
+    assert_eq!(
+        s.conditions[&id].note, "",
+        "没有退出任务的持仓不该出现盘口失效备注"
+    );
+}
+
+/// 平仓单已经在挂时，额度被占满既不阻塞也没量可发：
+/// 不该把"退出受阻"写上去，更不该每 60 秒报一次 ERROR。
+#[tokio::test]
+async fn working_exit_order_is_not_reported_as_blocked() {
+    let counter = Counter::new();
+    let engine = counter.engine(ExecutionMode::FullAuto, 2);
+    ready(&engine, vec![], vec![]).await;
+    let id = register(&engine, 1000.0, 990.0).await;
+    quote(&engine, 1000.0).await;
+    let open = counter.inserts()[0].clone();
+    ready(
+        &engine,
+        vec![order(&open, "all_traded", 2)],
+        vec![trade(&open, "open", 2, 1000.0)],
+    )
+    .await;
+    // 跌破止损：latch + 发出平仓单
+    quote(&engine, 989.0).await;
+    let close = counter.inserts()[1].clone();
+    // 平仓单挂在交易所、尚未成交
+    ready(&engine, vec![order(&close, "not_touched", 0)], vec![]).await;
+    {
+        let s = engine.state.lock().await;
+        assert!(s.closes.contains_key(&id), "应已 latch 退出任务");
+    }
+
+    let stale = stale_quote(&engine, 989.0, 30);
+    engine
+        .on_quotes([("PB2611".into(), stale)].into_iter().collect())
+        .await
+        .unwrap();
+    engine.drive().await.unwrap();
+
+    let s = engine.state.lock().await;
+    assert!(
+        !s.conditions[&id].note.starts_with(EXIT_BLOCK_PREFIX),
+        "已挂出的平仓单不该被报成退出受阻，实际备注：{}",
+        s.conditions[&id].note
+    );
+    assert_eq!(counter.inserts().len(), 2, "不应再补发第三笔平仓单");
+}

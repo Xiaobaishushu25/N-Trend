@@ -3,8 +3,10 @@ import { computed, onBeforeUnmount, ref } from 'vue'
 import { NButton, NIcon, NInput, NInputNumber, NSelect } from 'naive-ui'
 import { AdjustmentsHorizontal, RotateClockwise } from '@vicons/tabler'
 import { usePublishedReviewStore } from '../../stores/publishedReview'
+import { useSymbolsStore } from '../../stores/symbols'
 import { defaultReviewFilters, reviewScoreOptions } from '../../utils/reviewFilters'
 import { fmtShortTime } from '../../utils/format'
+import { buildSymbolNameMap } from '../../utils/symbolName'
 import type { RecentOutcomeFilters } from '../../types'
 
 const props = defineProps<{
@@ -12,6 +14,7 @@ const props = defineProps<{
   hideStageStates?: boolean
 }>()
 const published = usePublishedReviewStore()
+const symbolsStore = useSymbolsStore()
 const showAdvanced = ref(false)
 
 const STAGE_STATE_KEYS = new Set(['closed', 'open', 'pending', 'closed,open'])
@@ -58,7 +61,13 @@ const sortOptions = [
 ]
 
 const filters = computed(() => published.browserFilters)
-const symbolOptions = computed(() => (published.metadata?.symbols ?? []).map((symbol) => ({ label: symbol, value: symbol })))
+const symbolOptions = computed(() => {
+  const names = buildSymbolNameMap(symbolsStore.symbols)
+  return (published.metadata?.symbols ?? []).map((symbol) => {
+    const name = names.get(symbol)
+    return { label: name ? `${symbol} ${name}` : symbol, value: symbol }
+  })
+})
 const selectedSymbols = computed(() =>
   filters.value.symbols?.length ? filters.value.symbols : filters.value.symbol ? [filters.value.symbol] : [],
 )

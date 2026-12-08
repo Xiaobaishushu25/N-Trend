@@ -47,6 +47,9 @@ mod p3_stall;
 mod strategy_runtime;
 pub use execution_trade_time::normalize_archive as normalize_execution_archive;
 #[cfg(test)]
+#[path = "execution_guard_tests.rs"]
+mod guard_tests;
+#[cfg(test)]
 #[path = "execution_trade_time_tests.rs"]
 mod trade_time_tests;
 
@@ -56,6 +59,31 @@ const MARKET_CONNECTION_ERROR: &str = "执行行情连接中断，暂停新报�
 const REJECTION_WAIT_ALERT_SECONDS: i64 = 300;
 /// 退避备注的前缀；报单真正放出时据此清掉过期文案。
 const REJECTION_HOLD_PREFIX: &str = "报单被拒：";
+/// 退出受阻备注的前缀。与拒单前缀分开，复盘时能直接区分"没报出去"和"报了被拒"。
+const EXIT_BLOCK_PREFIX: &str = "退出受阻：";
+/// 退出受阻告警的节流间隔（秒）。文案本身保持稳定（不带秒数），避免每轮 save。
+const EXIT_BLOCK_ALERT_SECONDS: i64 = 60;
+/// 撮合冻结窗口：交易所开盘集合竞价的撮合分钟（08:59 / 20:59）。
+/// 这两个分钟内报单一律被拒（今晚 20:59:06 的 fu2701 就是这么废掉的）。
+const AUCTION_FROZEN_HOURS: [u32; 2] = [8, 20];
+const AUCTION_FROZEN_MINUTE: u32 = 59;
+/// 保护价平仓允许的盘口年龄上限（秒）。超过即视为 Stale，只告警不发单：
+/// 用几分钟前的盘口算涨跌停价，等于拿过期信息赌一次市价成交。
+const PROTECTIVE_QUOTE_MAX_AGE_SECONDS: i64 = 60;
+/// 允许走保护价（涨跌停）的退出原因：只覆盖止损/保护类。
+/// 止盈（`target*`）、人工（`manual*`）、减仓（`risk_budget`）绝不适用——
+/// 它们的限价单被卡住时用跌停价强平，会把盈利单做成亏损单。
+const PROTECTIVE_EXIT_REASONS: &[&str] = &[
+    "stop",
+    "stop_before_entry",
+    "trailing",
+    "breakeven",
+    "s1_lock",
+    "no_follow_stop",
+    "no_follow",
+    "market_gap",
+    "late_entry_fill",
+];
 
 #[derive(serde::Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -497,6 +525,19 @@ pub enum QuoteSource {
     Ctp,
 }
 
+/// 盘口失效时平仓通道的开关（方案 §3.1.3）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StaleQuoteExit {
+    /// 完全不介入：盘口失效即等待行情恢复。
+    Off,
+    /// 只写备注与告警，不改变报单行为（默认）。先观察几天告警质量再逐账户打开。
+    #[default]
+    AlertOnly,
+    /// 止损类退出改用涨跌停保护价，保证成交优先于价格。
+    ProtectiveLimit,
+}
+
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ExecutionConfig {
     pub mode: ExecutionMode,
@@ -526,6 +567,9 @@ pub struct ExecutionConfig {
     pub filter_long_s1_wick: bool,
     #[serde(default)]
     pub quote_source: QuoteSource,
+    /// 盘口失效时是否允许用保护价（涨跌停）完成止损。默认只告警。
+    #[serde(default)]
+    pub exit_on_stale_quote: StaleQuoteExit,
 }
 
 impl Default for ExecutionConfig {
@@ -545,6 +589,7 @@ impl Default for ExecutionConfig {
             min_entry_risk_ticks: default_min_entry_risk_ticks(),
             filter_long_s1_wick: false,
             quote_source: QuoteSource::default(),
+            exit_on_stale_quote: StaleQuoteExit::default(),
         }
     }
 }
@@ -931,6 +976,14 @@ struct ExecutionState {
     quote_observations_dirty: bool,
     #[serde(skip)]
     quotes: HashMap<String, ExecutionQuote>,
+    /// 最后一份"交易所时间仍然可用"的盘口。**不受任何 `quotes.clear()` 影响，也不落盘**：
+    /// 行情中断时它是唯一还能给出涨跌停边界与最后成交价的来源。
+    /// 只在 `timestamp` 前进时覆盖，重放的收盘快照（本地新、交易所旧）不会污染它。
+    #[serde(skip)]
+    last_good_quotes: HashMap<String, ExecutionQuote>,
+    /// 退出受阻告警的节流时间戳（条件 id → 上次告警的秒）。仅运行期使用。
+    #[serde(skip)]
+    exit_block_alerts: HashMap<String, i64>,
     #[serde(skip)]
     entry_symbols_ready: HashSet<String>,
     #[serde(skip)]
@@ -1888,6 +1941,89 @@ impl ExecutionEngine {
             }
         }
         false
+    }
+
+    /// 开盘集合竞价的撮合分钟（08:59 / 20:59）。这期间交易所不收单，
+    /// 报出去必被 `26 当前状态禁止此项操作` 拒，只会污染退避状态。
+    fn auction_frozen(now_local: &chrono::DateTime<chrono::FixedOffset>) -> bool {
+        use chrono::Timelike;
+        AUCTION_FROZEN_HOURS.contains(&now_local.hour())
+            && now_local.minute() == AUCTION_FROZEN_MINUTE
+    }
+
+    /// 记住"最后一份交易所时间仍然有效"的盘口。
+    ///
+    /// 两条硬约束：只接受 `valid_at(now)` 的报价；只允许交易所时间**前进**的覆盖。
+    /// 这样 CTP 重连时重放的收盘快照（本地接收新、交易所时间旧）不会污染缓存。
+    fn remember_last_good(
+        cache: &mut HashMap<String, ExecutionQuote>,
+        quote: &ExecutionQuote,
+        now: i64,
+    ) {
+        let instrument = quote.instrument_id.to_uppercase();
+        if quote.valid_at(now)
+            && cache
+                .get(&instrument)
+                .is_none_or(|previous| quote.timestamp > previous.timestamp)
+        {
+            cache.insert(instrument, quote.clone());
+        }
+    }
+
+    /// 给一个"暂时报不出去"的条件留下可见痕迹：稳定文案的 note + 节流告警。
+    ///
+    /// 文案刻意不带秒数：带秒数会让每轮 `drive()` 都判定备注变化、反复 `save()`。
+    /// 实时秒数放在日志字段里，界面看 note 就够判断"卡住了"。
+    fn mark_hold(
+        s: &mut ExecutionState,
+        id: &str,
+        instrument: &str,
+        text: &str,
+        stale_seconds: Option<i64>,
+        now: i64,
+    ) -> bool {
+        let is_exit = s.closes.contains_key(id);
+        let note = if is_exit {
+            format!("{EXIT_BLOCK_PREFIX}{text}")
+        } else {
+            format!("{REJECTION_HOLD_PREFIX}{text}")
+        };
+        let changed = Self::set_entry_note(s, id, note);
+        let throttle = if is_exit {
+            EXIT_BLOCK_ALERT_SECONDS
+        } else {
+            REJECTION_WAIT_ALERT_SECONDS
+        };
+        let due = if is_exit {
+            s.exit_block_alerts
+                .get(id)
+                .is_none_or(|at| now - *at >= throttle)
+        } else {
+            s.rejection_wait_alerts
+                .get(id)
+                .is_none_or(|at| now - *at >= throttle)
+        };
+        if due {
+            if is_exit {
+                s.exit_block_alerts.insert(id.to_string(), now);
+                tracing::error!(
+                    condition_id = %id,
+                    instrument_id = %instrument,
+                    stale_seconds = stale_seconds,
+                    reason = text,
+                    "止损退出受阻"
+                );
+            } else {
+                s.rejection_wait_alerts.insert(id.to_string(), now);
+                tracing::warn!(
+                    condition_id = %id,
+                    instrument_id = %instrument,
+                    reason = text,
+                    "开仓暂缓"
+                );
+            }
+        }
+        changed
     }
 
     /// Persist the capital wait once per rejection, including legacy saved orders.
@@ -3848,12 +3984,13 @@ impl ExecutionEngine {
         if self.consume_delayed_quotes(s, &mut quotes, received_at, self.now_utc().timestamp())? {
             return Ok(());
         }
+        let quote_now = self.now_utc().timestamp();
         for (code, q) in &quotes {
+            Self::remember_last_good(&mut s.last_good_quotes, q, quote_now);
             s.quotes.insert(q.instrument_id.to_uppercase(), q.clone());
             s.quotes.insert(code.to_uppercase(), q.clone());
         }
         let mut must_persist = false;
-        let quote_now = self.now_utc().timestamp();
         for quote in quotes.values().filter(|q| q.valid_at(quote_now)) {
             if let Err(e) = self.dispatch_observation_locked(
                 s,
@@ -4441,6 +4578,8 @@ impl ExecutionEngine {
         execution_timing::record(|timings| timings.drive_lock_wait += lock_started.elapsed());
         let cfg = self.get_config().await;
         let now = self.now_utc().timestamp();
+        // 撮合冻结只看本地墙钟；用注入时钟，回放与单测才能把时间钉在 20:59。
+        let auction_frozen = Self::auction_frozen(&self.now_local());
         // 检查点 ③ 的快照：发单/重试前最后一道闸，O(1) 集合查找。
         let route_blocks = self.route_entry_blocks.read().await.clone();
         let lock_started = Instant::now();
@@ -4448,6 +4587,9 @@ impl ExecutionEngine {
         execution_timing::record(|timings| timings.state_lock_wait += lock_started.elapsed());
         let cfg = s.active_config.as_ref().unwrap_or(&cfg).clone();
         let state = &mut *s;
+        // 保护价开关读取**当前**配置而不是建仓时的冻结快照：
+        // 这是操作员的安全开关，必须切换后立即生效，不能等下一笔新仓。
+        let stale_exit_mode = cfg.exit_on_stale_quote;
         if state.comparison.modify(|c| c.advance(&state.quotes, now)) {
             self.save(&mut s)?;
         }
@@ -4575,32 +4717,50 @@ impl ExecutionEngine {
                     && s.closes.get(&o.condition_id).is_some_and(|task| {
                         task.all && o.reason.as_deref() != Some(task.reason.as_str())
                     });
-                let reprice = o.reason.is_some()
-                    && s.quotes
-                        .get(&o.request.instrument_id.to_uppercase())
-                        .filter(|q| q.valid_at(self.now_utc().timestamp()))
-                        .and_then(|q| {
-                            q.order_price_at(
-                                o.request.direction == "buy",
-                                o.request.price,
-                                frozen_cfg.exit_offset_ticks,
-                                0,
-                                now,
-                            )
-                        })
-                        .is_some_and(|price| {
-                            if o.request.direction == "buy" {
-                                price > o.request.price
-                            } else {
-                                price < o.request.price
-                            }
-                        });
+                let reprice = o.reason.is_some() && {
+                    // 断线后 `s.quotes` 会被清空，只查它就永远撤不掉旧挂单，
+                    // 旧单一直占着仓位额度，保护通道反而发不出来。
+                    let instrument = o.request.instrument_id.to_uppercase();
+                    s.quotes
+                        .get(&instrument)
+                        .or_else(|| s.last_good_quotes.get(&instrument))
+                }
+                .and_then(|q| {
+                    let buy = o.request.direction == "buy";
+                    if q.valid_at(now) {
+                        return q.order_price_at(
+                            buy,
+                            o.request.price,
+                            frozen_cfg.exit_offset_ticks,
+                            0,
+                            now,
+                        );
+                    }
+                    // 盘口过期：只有"允许保护价强平 + 止损类退出 + 仍在 60s 窗口内"
+                    // 才撤单重报，而且直接对齐保护价。否则只会挂出一张过期价位上
+                    // 的死单，把仓位槽占住，反而挡掉真正的保护通道。
+                    let armed = stale_exit_mode == StaleQuoteExit::ProtectiveLimit
+                        && now.saturating_sub(q.timestamp) <= PROTECTIVE_QUOTE_MAX_AGE_SECONDS
+                        && o.reason
+                            .as_deref()
+                            .is_some_and(|reason| PROTECTIVE_EXIT_REASONS.contains(&reason));
+                    armed.then(|| q.protective_price(buy)).flatten()
+                })
+                .is_some_and(|price| {
+                    if o.request.direction == "buy" {
+                        price > o.request.price
+                    } else {
+                        price < o.request.price
+                    }
+                });
                 ((matches!(o.phase, OrderPhase::Working | OrderPhase::Unknown)
                     && o.cancel_attempts < 3)
                     && (abort
                         || superseded
                         || (o.phase == OrderPhase::Working
                             && now - o.action_at >= wait
+                            // 撮合期撤单同样必被拒，别把 3 次撤单额度烧在那里。
+                            && !auction_frozen
                             && reprice)))
                     || (o.phase == OrderPhase::CancelPending
                         && o.cancel_attempts < 3
@@ -4608,7 +4768,7 @@ impl ExecutionEngine {
             })
             .min_by_key(|(_, o)| (o.reason.is_none(), o.action_at))
             .map(|(r, _)| r.clone());
-        if !s.broker_ready || s.error.is_some() || s.market_error.is_some() {
+        if !s.broker_ready || s.error.is_some() {
             drop(s);
             return if let Some(reference) = cancel {
                 self.request_cancel(reference, now).await
@@ -4616,6 +4776,9 @@ impl ExecutionEngine {
                 Ok(())
             };
         }
+        // 行情中断只拦新增开仓：风险退出必须继续评估，否则一连断线连"退出受阻"
+        // 都写不出来（2026-12-08 21:02:21 那次就是这样整段静默的）。
+        let market_blocked = s.market_error.is_some();
         let mut entry_state_changed = Self::refresh_entry_funding_waits(&mut s);
         let rejections = s.rejected_submission_state();
         let drive_candidate_ids = s.drive_candidates(&rejections.entries);
@@ -4652,15 +4815,97 @@ impl ExecutionEngine {
                 entry_state_changed |= s.authorized_entries.remove(&cond.id);
                 continue;
             }
+            // 同一条件短时间内反复被拒时统一退避 30 秒：只退避、不暂停，
+            // 到期自动恢复，实盘止损绝不会因为"废单太多"被永久锁死。
+            // 放在终态拒单之后，`terminal_rejections` 的策略仍可立即终止入场。
+            if let Some(until) = rejections.flood.get(&cond.id).copied() {
+                if now < until {
+                    entry_state_changed |= Self::mark_hold(
+                        &mut s,
+                        &cond.id,
+                        &cond.instrument_id,
+                        "报单连续被拒，退避中",
+                        None,
+                        now,
+                    );
+                    continue;
+                }
+            }
             if !s.closes.contains_key(&cond.id) && s.is_order_blocked(&cond.id) {
                 continue;
             }
-            let Some(q) = s
+            // 盘口分级：Fresh 走原逻辑；Recent 且开关开启时允许保护价平仓；
+            // 其余档位必须留痕，绝不静默跳过（2026-12-08 夜盘就是这样丢的止损）。
+            let mut protective = false;
+            let q = match s
                 .quote_for(&cond.instrument_id)
                 .cloned()
-                .filter(|q| q.valid_at(self.now_utc().timestamp()))
-            else {
-                continue;
+                .filter(|q| q.valid_at(now))
+            {
+                Some(q) => q,
+                None => {
+                    let instrument = cond.instrument_id.to_uppercase();
+                    // 只有"确实存在未完成的退出任务"才值得留痕与走保护通道。
+                    // 正常持仓（止损还没触发）盘口偶尔 16 秒不动是常态，按持仓判定
+                    // 会把这句"报单被拒：盘口失效"写到每个安静合约上，既误导又白写库。
+                    let Some(task) = s.closes.get(&cond.id).cloned() else {
+                        continue;
+                    };
+                    let unreserved_qty = (task.target - task.filled)
+                        .min(s.positions.get(&cond.id).map(|p| p.volume).unwrap_or(0))
+                        .saturating_sub(ExecutionState::close_reservation(
+                            progress.as_ref(),
+                            &cond.id,
+                        ));
+                    if unreserved_qty <= 0 {
+                        // 平仓单已经在挂：仓位额度被占满，既没被阻塞也没有可发的量。
+                        continue;
+                    }
+                    let Some(quote) = s.last_good_quotes.get(&instrument).cloned() else {
+                        // Unknown 档：进程重启后从未收到该合约行情。立刻留痕，不等 15 秒。
+                        entry_state_changed |= Self::mark_hold(
+                            &mut s,
+                            &cond.id,
+                            &cond.instrument_id,
+                            "盘口缺失，等待首笔行情",
+                            None,
+                            now,
+                        );
+                        continue;
+                    };
+                    let stale_seconds = Some(now.saturating_sub(quote.timestamp).max(0));
+                    let protective_ready = stale_exit_mode == StaleQuoteExit::ProtectiveLimit
+                        && PROTECTIVE_EXIT_REASONS.contains(&task.reason.as_str())
+                        && stale_seconds.is_some_and(|age| age <= PROTECTIVE_QUOTE_MAX_AGE_SECONDS)
+                        && quote.book_sane();
+                    if protective_ready {
+                        // 撮合冻结优先于保护通道：20:59 每一轮都发必被拒的停板单
+                        // 只会污染退避状态，还白白推迟到 21:00 之后。
+                        if auction_frozen {
+                            entry_state_changed |= Self::mark_hold(
+                                &mut s,
+                                &cond.id,
+                                &cond.instrument_id,
+                                "集合竞价撮合窗口，暂停报单",
+                                None,
+                                now,
+                            );
+                            continue;
+                        }
+                        protective = true;
+                    } else {
+                        entry_state_changed |= Self::mark_hold(
+                            &mut s,
+                            &cond.id,
+                            &cond.instrument_id,
+                            "盘口失效，等待行情恢复",
+                            stale_seconds,
+                            now,
+                        );
+                        continue;
+                    }
+                    quote
+                }
             };
             let filled = progress
                 .get(&cond.id)
@@ -4681,6 +4926,7 @@ impl ExecutionEngine {
             } else {
                 if now - s.last_action_at < 2
                     || s.paused
+                    || market_blocked
                     || cond.frozen.as_ref().is_some_and(|f| {
                         self.registry.validate(&f.definition).is_err()
                             || f.plan.expires_at.is_some_and(|t| now > t)
@@ -4735,7 +4981,11 @@ impl ExecutionEngine {
             } else {
                 cond.direction != "up"
             };
-            let submitted_price = if reason.is_some() {
+            let submitted_price = if protective {
+                // 一笔到位：限价单按当前最优对手价撮合，只有封板才真吃停板价。
+                // 不做"2 秒未成交再改价"，那与现有撤单重报循环互相打架。
+                q.protective_price(buy)
+            } else if reason.is_some() {
                 let ticks = cfg.exit_offset_ticks.saturating_add(attempts).min(20);
                 q.order_price_at(buy, reference, ticks, cfg.max_exit_slippage_ticks, now)
             } else {
@@ -4792,20 +5042,26 @@ impl ExecutionEngine {
             // 是一片空白（2026-12-04 的 SM701 就是这样，只能靠翻库才查得到）。
             // 备注只写稳定文案（带秒数会让每轮都判定变化、反复 save），
             // 告警按 REJECTION_WAIT_ALERT_SECONDS 节流。
-            let held = rejections
-                .waits
-                .get(&cond.id)
-                .and_then(|sides| {
-                    if reason.is_some() {
-                        sides.exit.as_ref()
-                    } else {
-                        sides.entry.as_ref()
-                    }
+            // 保护通道显式绕过退避：普通退避是为"别刷废单"，而这里是唯一能
+            // 把实盘持仓平掉的路径。撮合冻结已在上面单独拦住，不靠这一层。
+            let held = (!protective)
+                .then(|| {
+                    rejections
+                        .waits
+                        .get(&cond.id)
+                        .and_then(|sides| {
+                            if reason.is_some() {
+                                sides.exit.as_ref()
+                            } else {
+                                sides.entry.as_ref()
+                            }
+                        })
+                        .filter(|wait| {
+                            wait.waiting(&q, price, now, s.broker_orders_synced_at, &s.trading_day)
+                        })
+                        .map(|wait| (wait.submitted_at(), wait.hold_note()))
                 })
-                .filter(|wait| {
-                    wait.waiting(&q, price, now, s.broker_orders_synced_at, &s.trading_day)
-                })
-                .map(|wait| (wait.submitted_at(), wait.hold_note()));
+                .flatten();
             if let Some((rejected_at, hold_note)) = held {
                 if let Some(stored) = s.conditions.get_mut(&cond.id) {
                     if stored.note != hold_note {
@@ -4924,7 +5180,34 @@ impl ExecutionEngine {
                     continue;
                 }
             }
+            // 撮合冻结优先于一切：普通单和保护通道都不许抢跑，
+            // 否则 20:59 的每一轮都会变成一笔必被拒的废单。
+            if auction_frozen {
+                if reason.is_some() {
+                    entry_state_changed |= Self::mark_hold(
+                        &mut s,
+                        &cond.id,
+                        &cond.instrument_id,
+                        "集合竞价撮合窗口，暂停报单",
+                        None,
+                        now,
+                    );
+                }
+                continue;
+            }
+            if protective {
+                tracing::warn!(
+                    condition_id = %cond.id,
+                    instrument_id = %cond.instrument_id,
+                    symbol = %cond.symbol,
+                    price,
+                    quote_age_seconds = now.saturating_sub(q.timestamp),
+                    volume = qty,
+                    "盘口失效，按保护价提交止损平仓"
+                );
+            }
             s.last_ref = (s.last_ref + 1).max(self.now_utc().timestamp() as u64 * 100);
+
             let r = s.last_ref.to_string();
             let req = OrderInsertRequest {
                 instrument_id: cond.instrument_id.clone(),
@@ -4946,11 +5229,12 @@ impl ExecutionEngine {
                     .find(|r| r.signals.contains_key(&cond.id))
                     .map(|r| r.definition.id.clone()),
             });
-            candidate = Some((r, req, cond.id.clone(), reason, entry_rules));
+            candidate = Some((r, req, cond.id.clone(), reason, entry_rules, protective));
+
             break;
         }
         if let Some(reference) = cancel {
-            let urgent_exit = candidate.as_ref().is_some_and(|(_, _, id, reason, _)| {
+            let urgent_exit = candidate.as_ref().is_some_and(|(_, _, id, reason, _, _)| {
                 reason.is_some() && s.closes.get(id).is_some_and(|task| task.all)
             });
             if !urgent_exit {
@@ -4961,7 +5245,7 @@ impl ExecutionEngine {
                 return self.request_cancel(reference, now).await;
             }
         }
-        let Some((r, req, id, reason, entry_rules)) = candidate else {
+        let Some((r, req, id, reason, entry_rules, protective)) = candidate else {
             if entry_state_changed {
                 self.save(&mut s)?;
             }
@@ -4975,7 +5259,9 @@ impl ExecutionEngine {
         };
         // 退避已经放行：清掉上一条"报单被拒"备注，避免订单在工作时还挂着失败文案。
         if let Some(stored) = s.conditions.get_mut(&id) {
-            if stored.note.starts_with(REJECTION_HOLD_PREFIX) {
+            if stored.note.starts_with(REJECTION_HOLD_PREFIX)
+                || stored.note.starts_with(EXIT_BLOCK_PREFIX)
+            {
                 stored.note.clear();
             }
         }
@@ -4994,7 +5280,12 @@ impl ExecutionEngine {
                 action_at: now,
                 submitted_at: now,
                 trading_day: day,
-                note: "已持久化提交意图，等待柜台回报".into(),
+                note: if protective {
+                    "盘口失效，按保护价提交平仓，等待柜台回报".into()
+                } else {
+                    "已持久化提交意图，等待柜台回报".into()
+                },
+
                 cancel_attempts: 0,
                 funds_at_submit,
                 entry_rules: entry_rules.map(Box::new),
