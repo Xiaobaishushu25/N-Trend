@@ -118,3 +118,24 @@ fn only_stop_like_exits_may_use_the_protective_channel() {
         );
     }
 }
+
+#[test]
+fn stale_quote_exit_age_defaults_to_two_minutes_and_is_configurable() {
+    // 默认 120 秒（跨节余量）：老实例配置里没有这个字段时必须补回默认值。
+    let mut value = serde_json::to_value(ExecutionConfig::default()).unwrap();
+    assert_eq!(value["exit_quote_max_age_seconds"], 120);
+    assert_eq!(value["exit_on_stale_quote"], "alert_only");
+    value
+        .as_object_mut()
+        .unwrap()
+        .remove("exit_quote_max_age_seconds");
+    let legacy: ExecutionConfig = serde_json::from_value(value.clone()).unwrap();
+    assert_eq!(legacy.exit_quote_max_age_seconds, 120);
+
+    // 显式配置可覆盖，且能同时打开保护价通道。
+    value["exit_quote_max_age_seconds"] = serde_json::json!(300);
+    value["exit_on_stale_quote"] = serde_json::json!("protective_limit");
+    let custom: ExecutionConfig = serde_json::from_value(value).unwrap();
+    assert_eq!(custom.exit_quote_max_age_seconds, 300);
+    assert_eq!(custom.exit_on_stale_quote, StaleQuoteExit::ProtectiveLimit);
+}

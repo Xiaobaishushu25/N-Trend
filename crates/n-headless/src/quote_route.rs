@@ -656,7 +656,13 @@ impl ProbeTracker {
                     .cloned(),
                 first: None,
                 latest: None,
-                verdict: ProbeVerdict::Fail,
+                // 初始态与定级规则一致：哨兵未验证 = Fail（源级），
+                // key 合约未验证 = Weak（合约级，不否决整源）。
+                verdict: if row.sentinel {
+                    ProbeVerdict::Fail
+                } else {
+                    ProbeVerdict::Weak
+                },
                 detail: "no_tick".into(),
             })
             .collect();
@@ -667,18 +673,32 @@ impl ProbeTracker {
     }
 
     /// 用窗口内的一次 health 采样推进判定。可以反复调用，结论只升不降。
+    ///
+    /// 定级分两类证据：
+    /// - **源级**（哨兵）：必须是 `Strong`，否则整源 `Fail`。哨兵是高流动性主力，
+    ///   5 秒 2 条 tick 是合理预期；它不合格才说明"这条通道坏了"。
+    /// - **合约级**（key 合约）：达不到 `Strong` 只降为 `Weak`，**不通杀整源**。
+    ///   冷门合约十几秒没有成交通常正常，用一个冷合约否掉整条健康通道，
+    ///   会让"想切的时候切不动、还把它封 10 分钟"（2026-12-08 评审）。
     pub fn observe(&mut self, health: &CtpMarketHealth, now: f64) {
         for sample in &mut self.samples {
+            let shortfall = if sample.sentinel {
+                ProbeVerdict::Fail
+            } else {
+                ProbeVerdict::Weak
+            };
             let Some(current) = health.instrument(&sample.contract).cloned() else {
                 if sample.verdict != ProbeVerdict::Fail {
                     continue;
                 }
                 sample.detail = "missing".into();
+                sample.verdict = shortfall;
                 continue;
             };
             if current.count == 0 {
                 sample.detail = "no_tick".into();
                 sample.latest = Some(current);
+                sample.verdict = shortfall;
                 continue;
             }
             let verdict = match (&sample.baseline, &sample.first) {
@@ -692,20 +712,20 @@ impl ProbeTracker {
                         ProbeVerdict::Strong
                     } else if current.advanced_since(baseline) {
                         sample.detail = "waiting_second_tick".into();
-                        ProbeVerdict::Fail
+                        shortfall
                     } else if current.last_recv_at > baseline.last_recv_at {
                         sample.detail = "stale_snapshot".into();
-                        ProbeVerdict::Fail
+                        shortfall
                     } else {
                         sample.detail = "no_new_tick".into();
-                        ProbeVerdict::Fail
+                        shortfall
                     }
                 }
                 // 无基线：第 1 条只记基线；其后至少再来两条新 tick。
                 (None, None) => {
                     sample.first = Some(current.clone());
                     sample.detail = "baseline_recorded".into();
-                    ProbeVerdict::Fail
+                    shortfall
                 }
                 (None, Some(first)) => {
                     if current.count.saturating_sub(first.count) >= 2
@@ -715,10 +735,10 @@ impl ProbeTracker {
                         ProbeVerdict::Strong
                     } else if current.advanced_since(first) {
                         sample.detail = "waiting_second_tick".into();
-                        ProbeVerdict::Fail
+                        shortfall
                     } else {
                         sample.detail = "stale_snapshot".into();
-                        ProbeVerdict::Fail
+                        shortfall
                     }
                 }
             };
@@ -741,13 +761,18 @@ impl ProbeTracker {
         }
     }
 
-    /// 风险关键合约和逐交易所哨兵全部必须强合格。
+    /// 预检通过的判据：**没有任何源级失败**，且至少有强证据。
+    ///
+    /// 以前要求"全部样本 Strong"，等于让一个冷门合约否决整条通道；
+    /// 现在哨兵（源级）才是硬门槛，key 合约只到 `Weak` 也能切过去，
+    /// 代价是那些合约继续保持入场阻断（`weak_contracts()` → `blocks`）。
     pub fn passed(&self) -> bool {
         !self.samples.is_empty()
+            && self.samples.iter().all(|sample| sample.verdict.passed())
             && self
                 .samples
                 .iter()
-                .all(|sample| sample.verdict == ProbeVerdict::Strong)
+                .any(|sample| sample.verdict == ProbeVerdict::Strong)
     }
 
     pub fn coverage(&self) -> f64 {
@@ -1224,6 +1249,14 @@ impl RouteEvaluator {
         self.blacklist.insert(source, now);
     }
 
+    /// 提前解除封禁：被封端口恢复健康后不必等满 `blacklist_secs`。
+    ///
+    /// 一次瞬时抖动不该放大成十分钟不可切；重新切回仍受
+    /// `emergency_cooldown_secs` 约束，不会来回抖。
+    pub fn clear_blacklist(&mut self, source: SourceId) {
+        self.blacklist.remove(&source);
+    }
+
     pub fn is_blacklisted(&self, source: SourceId, now: Instant) -> bool {
         self.blacklist.get(&source).is_some_and(|at| {
             now.duration_since(*at) < Duration::from_secs(self.cfg.blacklist_secs)
@@ -1697,6 +1730,12 @@ impl RouteRuntime {
         inner.evaluator.is_blacklisted(source, Instant::now())
     }
 
+    /// 提前解除封禁（哨兵已恢复有效行情）。
+    pub fn clear_blacklist(&self, source: SourceId) {
+        let mut inner = self.lock();
+        inner.evaluator.clear_blacklist(source);
+    }
+
     /// 切换目标在 `commit_timeout_ms` 内没有新行情：放弃候选、清掉待提交状态，
     /// 并让它的预检租约立即到期（下一次外层循环按差集退订）。
     pub fn abandon_target(&self, target: SourceId) {
@@ -1980,6 +2019,8 @@ struct RouteWatchState {
     last_active_progress: Option<Instant>,
     backup_sentinel_streak: u32,
     backup_key_streak: HashMap<String, u32>,
+    /// 被封禁端口"哨兵连续有效"的采样计数：用于提前解封。
+    blacklist_streak: HashMap<SourceId, u32>,
 }
 
 impl RouteWatchState {
@@ -2200,23 +2241,117 @@ async fn collect_expected(
 /// 满屏误报；而 21:00:05 之后仍无新 tick，才是真的"开盘了但没行情"。
 /// 不查交易日历——这两个分钟点在没有夜盘/非交易日时 `is_trading_time` 已过滤。
 fn open_check_window(local: &DateTime<Local>) -> Option<(&'static str, f64)> {
-    use chrono::{Datelike, TimeZone, Timelike};
-    let (hour, session) = (
-        local.hour(),
-        match local.hour() {
-            21 => "night",
-            9 => "day",
-            _ => return None,
-        },
-    );
-    if local.minute() != 0 || !(5..60).contains(&local.second()) {
+    let (session, open_ts) = open_session_bounds(local)?;
+    // 告警只发一次，窗口落在开盘后 5–59 秒。
+    if !(5..=59).contains(&(local.timestamp() - open_ts as i64)) {
         return None;
     }
-    // 开盘时刻的本机 epoch：判断"这笔 tick 是否开盘后的新行情"。
+    Some((session, open_ts))
+}
+
+/// 故障判据窗口：开盘后 5 秒到 3 分钟。
+///
+/// 比告警窗口长，是因为"主源没开盘 tick"这个事实不会在 1 分钟后自动消失：
+/// 2026-12-08 那次整整持续 2 分 21 秒。窗口内只要还看不到开盘后的快照，
+/// 判据就一直成立；一旦拿到就立刻解除，不需要等窗口结束。
+fn open_fault_window(local: &DateTime<Local>) -> Option<(&'static str, f64)> {
+    let (session, open_ts) = open_session_bounds(local)?;
+    if !(5..=180).contains(&(local.timestamp() - open_ts as i64)) {
+        return None;
+    }
+    Some((session, open_ts))
+}
+
+/// 当前是否处在某个开盘节次的前几分钟，并给出开盘时刻的本机 epoch。
+fn open_session_bounds(local: &DateTime<Local>) -> Option<(&'static str, f64)> {
+    use chrono::{Datelike, TimeZone, Timelike};
+    let (hour, session) = match local.hour() {
+        21 => (21, "night"),
+        9 => (9, "day"),
+        _ => return None,
+    };
     let open = Local
         .with_ymd_and_hms(local.year(), local.month(), local.day(), hour, 0, 0)
         .single()?;
     Some((session, open.timestamp() as f64))
+}
+
+/// 开盘首 tick 缺失（R1）。
+///
+/// 三条必须同时成立才判故障：
+/// 1. key 合约此刻处于交易时段（休市合约本来就不该有 tick）；
+/// 2. 生效源上拿不到"开盘后的快照"（`Valid`，或无基线时 `last_exchange_ts >= 开盘时刻`）；
+/// 3. **某个备选 CTP 源已经拿到该合约开盘后的快照**（反证）。
+///
+/// 第 3 条是硬约束。没有它，冷门合约开盘本身没成交会引发连环切源：
+/// 切到备源后依旧没 tick，同一条判据在新源上再次成立，再切下一个。
+/// 反证也天然排除了 20:59 的竞价快照（它的交易所时间早于开盘时刻）。
+///
+/// 第 3 条的"备选"只认 `eligible`（见 `backup_candidates`）：被禁用、
+/// 被封禁、legacy 的端口即使连着并收到新 tick，也不能给主源定罪。
+fn open_tick_missing_fault(
+    expected: &[ContractExpectation],
+    active: Option<SourceId>,
+    active_verdicts: &BTreeMap<String, TickVerdict>,
+    active_health: Option<&CtpMarketHealth>,
+    backups: &[(SourceId, Option<&CtpMarketHealth>)],
+    open_ts: f64,
+    local: &DateTime<Local>,
+) -> Option<String> {
+    // 天勤没有逐合约遥测，这套判据不适用。
+    if !matches!(active, Some(SourceId::Ctp(_))) {
+        return None;
+    }
+    for row in expected.iter().filter(|row| row.key) {
+        if !n_core::scheduler::is_symbol_trading_time(&row.contract, local) {
+            continue;
+        }
+        let active_ready = match active_verdicts.get(&row.contract) {
+            Some(TickVerdict::Valid) => true,
+            // 无基线时的首条：用交易所时间判断它是不是开盘后的快照。
+            Some(TickVerdict::BaselineOnly) => active_health
+                .and_then(|health| health.instrument(&row.contract))
+                .is_some_and(|row| row.last_exchange_ts >= open_ts),
+            _ => false,
+        };
+        if active_ready {
+            continue;
+        }
+        let backup_evidence = backups.iter().any(|(source, health)| {
+            Some(*source) != active
+                && health
+                    .and_then(|health| health.instrument(&row.contract))
+                    .is_some_and(|row| row.last_exchange_ts >= open_ts)
+        });
+        if backup_evidence {
+            return Some(format!("open_tick_missing:{}", row.contract));
+        }
+    }
+    None
+}
+
+/// 收集 R1 可用作反证的备源。
+///
+/// 只认 `Candidate::eligible`：`disabled_by_config` / `blacklisted` / `capability_legacy`
+/// 的端口会连着、登录着、甚至还在收 tick（R3 刻意让被封端口保留哨兵订阅），
+/// 但它们**本来就不允许被切过去**。拿它们当反证，等于用一条不可用的通道
+/// 给主源定罪，随后切到天勤或退回 AlertOnly——方向是反的。
+fn backup_candidates<'a>(
+    candidates: &'a [Candidate],
+    health_by_port: &'a BTreeMap<u16, CtpMarketHealth>,
+    active: Option<SourceId>,
+) -> Vec<(SourceId, Option<&'a CtpMarketHealth>)> {
+    candidates
+        .iter()
+        .filter(|candidate| candidate.eligible)
+        .filter(|candidate| Some(candidate.source) != active)
+        .filter_map(|candidate| {
+            candidate
+                .source
+                .ctp_port()
+                .map(|port| (candidate.source, health_by_port.get(&port)))
+        })
+        .collect()
 }
 
 /// 复用本轮采样的开盘就绪检查（方案 §3.2.1）。
@@ -2406,8 +2541,12 @@ async fn route_tick(
             .collect();
         let standby_ports: Vec<u16> = candidates
             .iter()
-            .filter(|candidate| candidate.eligible && Some(candidate.source) != active)
+            // 只要端口"活着且未被配置禁用"就保持预订阅——包括暂时被封禁的端口。
+            // 被封端口如果连哨兵都退订，"哨兵恢复即解封"永远等不到数据。
+            .filter(|candidate| candidate.connected && candidate.logged_in)
+            .filter(|candidate| Some(candidate.source) != active)
             .filter_map(|candidate| candidate.source.ctp_port())
+            .filter(|port| !cfg.market_port_disabled(*port))
             .collect();
         for port in standby_ports {
             let already: BTreeSet<String> = health_by_port
@@ -2495,6 +2634,66 @@ async fn route_tick(
         .is_some_and(|port| cfg.market_port_disabled(port))
     {
         coverage.confirmed_fault = Some("active_source_disabled_by_config".into());
+    }
+    // R1：开盘首 tick 缺失。只在开盘后 3 分钟内、只判 key 合约，
+    // 且必须有备源反证——否则冷门合约会引发连环切源。
+    if coverage.confirmed_fault.is_none() {
+        if let Some((_, open_ts)) = open_fault_window(&local) {
+            let backups = backup_candidates(&candidates, &health_by_port, active);
+            if let Some(fault) = open_tick_missing_fault(
+                &expected,
+                active,
+                &active_verdicts,
+                active_health,
+                &backups,
+                open_ts,
+                &local,
+            ) {
+                tracing::warn!(%fault, "开盘首 tick 缺失：主源无开盘后快照，且备源已有");
+                coverage.confirmed_fault = Some(fault);
+            }
+        }
+    }
+
+    // R3：封禁提前解封。被封端口只要哨兵连续 2 次采样有效就重新可用；
+    // 否则一次瞬时抖动会被放大成 10 分钟不可切。
+    let trading_sentinels: Vec<&str> = expected
+        .iter()
+        .filter(|row| {
+            row.sentinel && n_core::scheduler::is_symbol_trading_time(&row.contract, &local)
+        })
+        .map(|row| row.contract.as_str())
+        .collect();
+    if !trading_sentinels.is_empty() {
+        for candidate in &candidates {
+            let alive = candidate.connected
+                && candidate.logged_in
+                && candidate
+                    .source
+                    .ctp_port()
+                    .is_some_and(|port| !cfg.market_port_disabled(port));
+            if !alive {
+                continue;
+            }
+            if !ctx.quote_route.is_blacklisted(candidate.source) {
+                watch.blacklist_streak.remove(&candidate.source);
+                continue;
+            }
+            let healthy = verdicts_by_source
+                .get(&candidate.source)
+                .is_some_and(|verdicts| {
+                    trading_sentinels
+                        .iter()
+                        .all(|contract| verdicts.get(*contract) == Some(&TickVerdict::Valid))
+                });
+            let streak = watch.blacklist_streak.entry(candidate.source).or_default();
+            *streak = if healthy { streak.saturating_add(1) } else { 0 };
+            if *streak >= 2 {
+                ctx.quote_route.clear_blacklist(candidate.source);
+                watch.blacklist_streak.remove(&candidate.source);
+                tracing::info!(source = %candidate.source, "被封端口哨兵已恢复，提前解除封禁");
+            }
+        }
     }
 
     let decision =
@@ -2609,6 +2808,31 @@ async fn probe_and_schedule(
         .map(|row| row.contract.to_ascii_uppercase())
         .collect();
 
+    // 只验证"此刻真的在交易"的样本：休市合约不可能出 tick，把它算进去
+    // 会让预检必失败（夜盘里混进日盘哨兵就是典型）。
+    let local_now = Local::now();
+    samples.retain(|row| n_core::scheduler::is_symbol_trading_time(&row.contract, &local_now));
+    // 一条可验证样本都没有（全市场休市）：没有证据可验，也不该拦着切换。
+    if samples.is_empty() {
+        tracing::info!(target = %target, "预检跳过：当前没有处于交易时段的样本合约");
+        ctx.quote_route.note_probe_result(
+            target,
+            true,
+            &format!("{reason}:no_trading_samples"),
+            emergency,
+            serde_json::json!({"coverage": 1.0, "passed": true, "reason": "no_trading_samples"}),
+            None,
+            BTreeSet::new(),
+            now,
+        );
+        return true;
+    }
+    let sentinel_contracts: BTreeSet<String> = samples
+        .iter()
+        .filter(|row| row.sentinel)
+        .map(|row| row.contract.to_ascii_uppercase())
+        .collect();
+
     let baseline = tokio::time::timeout(Duration::from_millis(800), client.market_health())
         .await
         .ok()
@@ -2667,9 +2891,11 @@ async fn probe_and_schedule(
         Duration::from_secs(cfg.blacklist_secs.max(1)),
         now,
     );
-    // 预检失败立即按差集退订，好源不动、坏源不堆订阅。
+    // 预检失败按差集退订，但**保留哨兵订阅**：被封端口如果连哨兵都没有，
+    // 就永远收不到新 tick，"哨兵恢复即解封"的判据会变成空转。
     if !passed {
-        let diff = lease.release_diff(&desired);
+        let mut diff = lease.release_diff(&desired);
+        diff.retain(|contract| !sentinel_contracts.contains(&contract.to_ascii_uppercase()));
         if !diff.is_empty() {
             let _ = client.unsubscribe_market(&diff).await;
         }
@@ -2935,8 +3161,9 @@ mod tests {
         // 时间戳停在 1000s 前，超过弱合格窗 → 必须判不合格。
         let stale = health(vec![instrument("RB2701", 1, 5, 2_000.0, 1_000.0, 0.0)]);
         tracker.observe(&stale, 2_001.0);
+        // 陈旧快照给不出强证据 → 整条预检不通过；该合约本身只算"证据不足"。
         assert!(!tracker.passed());
-        assert!(!tracker.rows()[0].verdict.passed());
+        assert_eq!(tracker.rows()[0].verdict, ProbeVerdict::Weak);
     }
 
     #[test]
@@ -3146,10 +3373,11 @@ mod tests {
         let mut tracker = ProbeTracker::new(&expected, None, 180.0);
         let first = health(vec![instrument("MA701", 1, 5, 1_999.0, 1_900.0, 10.0)]);
         tracker.observe(&first, 2_000.0);
-        assert_eq!(tracker.rows()[0].verdict, ProbeVerdict::Fail);
+        // key 合约证据不足只降为 Weak（不通杀整源），但仍然不是 Strong。
+        assert_eq!(tracker.rows()[0].verdict, ProbeVerdict::Weak);
         let second = health(vec![instrument("MA701", 2, 6, 2_001.0, 1_998.0, 24.0)]);
         tracker.observe(&second, 2_002.0);
-        assert_eq!(tracker.rows()[0].verdict, ProbeVerdict::Fail);
+        assert_eq!(tracker.rows()[0].verdict, ProbeVerdict::Weak);
         let third = health(vec![instrument("MA701", 3, 7, 2_002.0, 1_999.0, 30.0)]);
         tracker.observe(&third, 2_003.0);
         assert_eq!(tracker.rows()[0].verdict, ProbeVerdict::Strong);
@@ -3163,8 +3391,12 @@ mod tests {
         let mut tracker = ProbeTracker::new(&expected, None, 180.0);
         let single = health(vec![instrument("MA701", 1, 5, 1_999.0, 1_950.0, 10.0)]);
         tracker.observe(&single, 2_000.0);
+        // 一条 tick 构不成强证据：不允许切，但也不再否决整源（记入 weak，供入场阻断）。
         assert!(!tracker.passed());
-        assert!(tracker.weak_contracts().is_empty());
+        assert_eq!(
+            tracker.weak_contracts(),
+            ["MA701".to_string()].into_iter().collect::<BTreeSet<_>>()
+        );
     }
 
     #[test]
@@ -3730,5 +3962,248 @@ mod tests {
         // 新节次重新记录
         assert!(runtime.note_open_check("20261209-night", serde_json::json!({"ready": true})));
         assert_eq!(runtime.view()["open_check"]["ready"], true);
+    }
+
+    /// R1 必须有备源反证：没有反证时只告警，不判故障（否则冷门合约连环切源）。
+    #[test]
+    fn open_tick_missing_needs_a_backup_that_already_has_the_open_tick() {
+        let local = Local.with_ymd_and_hms(2026, 12, 8, 21, 0, 30).unwrap();
+        let open_ts = Local
+            .with_ymd_and_hms(2026, 12, 8, 21, 0, 0)
+            .unwrap()
+            .timestamp() as f64;
+        let expected = vec![expectation("FU2701", true, true)];
+        let active = Some(SourceId::Ctp(8766));
+        let mut active_verdicts = BTreeMap::new();
+        active_verdicts.insert("FU2701".to_string(), TickVerdict::Silent);
+        // 主源最后一笔在 20:59:06（开盘前），开盘后没有新快照
+        let active_health = health(vec![instrument(
+            "FU2701",
+            30,
+            30,
+            1_000.0,
+            open_ts - 54.0,
+            10.0,
+        )]);
+        let stale_health = health(vec![instrument(
+            "FU2701",
+            30,
+            30,
+            1_000.0,
+            open_ts - 54.0,
+            10.0,
+        )]);
+        let no_evidence = vec![(SourceId::Ctp(8770), Some(&stale_health))];
+        assert_eq!(
+            open_tick_missing_fault(
+                &expected,
+                active,
+                &active_verdicts,
+                Some(&active_health),
+                &no_evidence,
+                open_ts,
+                &local
+            ),
+            None,
+            "备源也没有开盘后快照，不构成反证"
+        );
+
+        // 备源已有 21:00:01 的快照 → 反证成立，判故障
+        let fresh_health = health(vec![instrument(
+            "FU2701",
+            31,
+            31,
+            1_001.0,
+            open_ts + 1.0,
+            10.0,
+        )]);
+        let with_evidence = vec![(SourceId::Ctp(8770), Some(&fresh_health))];
+        assert_eq!(
+            open_tick_missing_fault(
+                &expected,
+                active,
+                &active_verdicts,
+                Some(&active_health),
+                &with_evidence,
+                open_ts,
+                &local
+            ),
+            Some("open_tick_missing:FU2701".into())
+        );
+
+        // 主源自己已经有了开盘后快照：不是缺失
+        active_verdicts.insert("FU2701".to_string(), TickVerdict::Valid);
+        assert_eq!(
+            open_tick_missing_fault(
+                &expected,
+                active,
+                &active_verdicts,
+                Some(&active_health),
+                &with_evidence,
+                open_ts,
+                &local
+            ),
+            None
+        );
+    }
+
+    /// 故障窗口比告警窗口长：开盘 3 分钟内都判，之后不再判。
+    #[test]
+    fn open_fault_window_covers_three_minutes_but_the_alert_window_does_not() {
+        let at = |sec: u32| {
+            Local
+                .with_ymd_and_hms(2026, 12, 8, 21, 0, sec.min(59))
+                .unwrap()
+        };
+        assert!(open_fault_window(&at(4)).is_none());
+        assert!(open_fault_window(&at(5)).is_some());
+        assert!(open_fault_window(&at(59)).is_some());
+        let later = Local.with_ymd_and_hms(2026, 12, 8, 21, 2, 59).unwrap();
+        assert!(open_fault_window(&later).is_some());
+        let too_late = Local.with_ymd_and_hms(2026, 12, 8, 21, 3, 1).unwrap();
+        assert!(open_fault_window(&too_late).is_none());
+        // 告警窗口仍然只有开盘后的第一分钟
+        assert!(open_check_window(&later).is_none());
+    }
+
+    /// 预检：key 合约只到 Weak 也能通过，哨兵才是源级硬门槛。
+    #[test]
+    fn probe_lets_key_contracts_be_weak_while_the_sentinel_decides() {
+        let expected = vec![
+            expectation("FU2701", true, false),
+            expectation("RB2701", false, true),
+        ];
+        let before = health(vec![
+            instrument("FU2701", 10, 10, 1_000.0, 1_000.0, 10.0),
+            instrument("RB2701", 10, 10, 1_000.0, 1_000.0, 10.0),
+        ]);
+        let mut tracker = ProbeTracker::new(&expected, Some(&before), 180.0);
+        let after = health(vec![
+            // key：只前进 1 条 → Weak
+            instrument("FU2701", 11, 11, 1_001.0, 1_001.0, 10.0),
+            // 哨兵：前进 2 条 → Strong
+            instrument("RB2701", 12, 12, 1_001.0, 1_001.0, 10.0),
+        ]);
+        tracker.observe(&after, 1_001.0);
+        assert!(tracker.passed(), "哨兵强合格即可切换，不该被冷合约否掉");
+        assert_eq!(
+            tracker.weak_contracts(),
+            ["FU2701".to_string()].into_iter().collect::<BTreeSet<_>>()
+        );
+    }
+
+    /// 只有源级（哨兵）证据失败才判预检不合格。
+    #[test]
+    fn probe_fails_only_when_the_sentinel_has_no_evidence() {
+        let expected = vec![
+            expectation("FU2701", true, false),
+            expectation("RB2701", false, true),
+        ];
+        let before = health(vec![
+            instrument("FU2701", 10, 10, 1_000.0, 1_000.0, 10.0),
+            instrument("RB2701", 10, 10, 1_000.0, 1_000.0, 10.0),
+        ]);
+        let mut tracker = ProbeTracker::new(&expected, Some(&before), 180.0);
+        // 两个都没前进：哨兵 Fail、key Weak → 不通过
+        let after = health(vec![
+            instrument("FU2701", 10, 10, 1_000.0, 1_000.0, 10.0),
+            instrument("RB2701", 10, 10, 1_000.0, 1_000.0, 10.0),
+        ]);
+        tracker.observe(&after, 1_000.0);
+        assert!(!tracker.passed());
+    }
+
+    /// 封禁可以提前解除：不必等满 blacklist_secs。
+    #[test]
+    fn blacklisted_port_can_be_released_early() {
+        let mut evaluator = RouteEvaluator::new(auto_cfg());
+        let now = Instant::now();
+        evaluator.abandon(SourceId::Ctp(8770), now);
+        assert!(evaluator.is_blacklisted(SourceId::Ctp(8770), now));
+        evaluator.clear_blacklist(SourceId::Ctp(8770));
+        assert!(!evaluator.is_blacklisted(SourceId::Ctp(8770), now));
+    }
+
+    /// 被禁用 / 被封禁的端口不能给主源定罪：它们连着、也收到了开盘 tick，
+    /// 但本来就不允许被切过去。拿它们当反证会把路由推向天勤或 AlertOnly。
+    #[test]
+    fn r1_backup_evidence_must_come_from_an_eligible_port() {
+        let local = Local.with_ymd_and_hms(2026, 12, 8, 21, 0, 30).unwrap();
+        let open_ts = Local
+            .with_ymd_and_hms(2026, 12, 8, 21, 0, 0)
+            .unwrap()
+            .timestamp() as f64;
+        let expected = vec![expectation("FU2701", true, true)];
+        let active = Some(SourceId::Ctp(8766));
+
+        let stale_health = health(vec![instrument(
+            "FU2701",
+            30,
+            30,
+            1_000.0,
+            open_ts - 54.0,
+            10.0,
+        )]);
+        let fresh_health = health(vec![instrument(
+            "FU2701",
+            31,
+            31,
+            1_001.0,
+            open_ts + 1.0,
+            10.0,
+        )]);
+        let mut by_port = BTreeMap::new();
+        by_port.insert(8766u16, stale_health.clone());
+        by_port.insert(8769u16, fresh_health.clone());
+        by_port.insert(8770u16, fresh_health.clone());
+
+        let mut active_verdicts = BTreeMap::new();
+        active_verdicts.insert("FU2701".to_string(), TickVerdict::Silent);
+
+        // 8769 被配置禁用、8770 处于封禁期：都连着且收到开盘 tick，但都不是合格备选。
+        let candidates = vec![
+            Candidate::from_health(SourceId::Ctp(8766), Some(&stale_health), false, false),
+            Candidate::from_health(SourceId::Ctp(8769), Some(&fresh_health), false, true),
+            Candidate::from_health(SourceId::Ctp(8770), Some(&fresh_health), true, false),
+        ];
+        assert!(
+            backup_candidates(&candidates, &by_port, active).is_empty(),
+            "不合格端口不得进入反证集合"
+        );
+        assert_eq!(
+            open_tick_missing_fault(
+                &expected,
+                active,
+                &active_verdicts,
+                Some(&stale_health),
+                &backup_candidates(&candidates, &by_port, active),
+                open_ts,
+                &local
+            ),
+            None,
+            "只有不合格端口有开盘 tick 时，不能判主源故障"
+        );
+
+        // 8770 解封后，同一份数据才构成反证。
+        let candidates = vec![
+            Candidate::from_health(SourceId::Ctp(8766), Some(&stale_health), false, false),
+            Candidate::from_health(SourceId::Ctp(8769), Some(&fresh_health), false, true),
+            Candidate::from_health(SourceId::Ctp(8770), Some(&fresh_health), false, false),
+        ];
+        let backups = backup_candidates(&candidates, &by_port, active);
+        assert_eq!(backups.len(), 1, "只应剩 8770");
+        assert_eq!(backups[0].0, SourceId::Ctp(8770));
+        assert_eq!(
+            open_tick_missing_fault(
+                &expected,
+                active,
+                &active_verdicts,
+                Some(&stale_health),
+                &backups,
+                open_ts,
+                &local
+            ),
+            Some("open_tick_missing:FU2701".into())
+        );
     }
 }

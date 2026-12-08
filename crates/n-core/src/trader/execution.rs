@@ -67,9 +67,6 @@ const EXIT_BLOCK_ALERT_SECONDS: i64 = 60;
 /// 这两个分钟内报单一律被拒（今晚 20:59:06 的 fu2701 就是这么废掉的）。
 const AUCTION_FROZEN_HOURS: [u32; 2] = [8, 20];
 const AUCTION_FROZEN_MINUTE: u32 = 59;
-/// 保护价平仓允许的盘口年龄上限（秒）。超过即视为 Stale，只告警不发单：
-/// 用几分钟前的盘口算涨跌停价，等于拿过期信息赌一次市价成交。
-const PROTECTIVE_QUOTE_MAX_AGE_SECONDS: i64 = 60;
 /// 允许走保护价（涨跌停）的退出原因：只覆盖止损/保护类。
 /// 止盈（`target*`）、人工（`manual*`）、减仓（`risk_budget`）绝不适用——
 /// 它们的限价单被卡住时用跌停价强平，会把盈利单做成亏损单。
@@ -570,6 +567,13 @@ pub struct ExecutionConfig {
     /// 盘口失效时是否允许用保护价（涨跌停）完成止损。默认只告警。
     #[serde(default)]
     pub exit_on_stale_quote: StaleQuoteExit,
+    /// 保护价平仓允许的盘口年龄上限（秒）。超过即只告警不发单：
+    /// 用几分钟前的盘口算涨跌停价，等于拿过期信息赌一次市价成交。
+    ///
+    /// 120 秒是刻意留出"跨节"余量：夜盘 21:00 开盘时，最后一笔有效快照
+    /// 往往出现在 20:59 附近（撮合前），60 秒窗口只够 6 秒，太紧。
+    #[serde(default = "default_exit_quote_max_age_seconds")]
+    pub exit_quote_max_age_seconds: u64,
 }
 
 impl Default for ExecutionConfig {
@@ -590,8 +594,13 @@ impl Default for ExecutionConfig {
             filter_long_s1_wick: false,
             quote_source: QuoteSource::default(),
             exit_on_stale_quote: StaleQuoteExit::default(),
+            exit_quote_max_age_seconds: default_exit_quote_max_age_seconds(),
         }
     }
+}
+
+fn default_exit_quote_max_age_seconds() -> u64 {
+    120
 }
 
 fn default_wait() -> u64 {
@@ -4590,6 +4599,8 @@ impl ExecutionEngine {
         // 保护价开关读取**当前**配置而不是建仓时的冻结快照：
         // 这是操作员的安全开关，必须切换后立即生效，不能等下一笔新仓。
         let stale_exit_mode = cfg.exit_on_stale_quote;
+        // 同属操作员开关：盘口最多能旧到什么程度，也读当前配置（可热更新）。
+        let stale_exit_max_age = cfg.exit_quote_max_age_seconds.max(1) as i64;
         if state.comparison.modify(|c| c.advance(&state.quotes, now)) {
             self.save(&mut s)?;
         }
@@ -4740,7 +4751,7 @@ impl ExecutionEngine {
                     // 才撤单重报，而且直接对齐保护价。否则只会挂出一张过期价位上
                     // 的死单，把仓位槽占住，反而挡掉真正的保护通道。
                     let armed = stale_exit_mode == StaleQuoteExit::ProtectiveLimit
-                        && now.saturating_sub(q.timestamp) <= PROTECTIVE_QUOTE_MAX_AGE_SECONDS
+                        && now.saturating_sub(q.timestamp) <= stale_exit_max_age
                         && o.reason
                             .as_deref()
                             .is_some_and(|reason| PROTECTIVE_EXIT_REASONS.contains(&reason));
@@ -4876,7 +4887,7 @@ impl ExecutionEngine {
                     let stale_seconds = Some(now.saturating_sub(quote.timestamp).max(0));
                     let protective_ready = stale_exit_mode == StaleQuoteExit::ProtectiveLimit
                         && PROTECTIVE_EXIT_REASONS.contains(&task.reason.as_str())
-                        && stale_seconds.is_some_and(|age| age <= PROTECTIVE_QUOTE_MAX_AGE_SECONDS)
+                        && stale_seconds.is_some_and(|age| age <= stale_exit_max_age)
                         && quote.book_sane();
                     if protective_ready {
                         // 撮合冻结优先于保护通道：20:59 每一轮都发必被拒的停板单
