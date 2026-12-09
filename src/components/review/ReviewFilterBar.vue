@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref } from 'vue'
-import { NButton, NIcon, NInput, NInputNumber, NSelect } from 'naive-ui'
+import { NButton, NDatePicker, NIcon, NInput, NInputNumber, NSelect } from 'naive-ui'
 import { AdjustmentsHorizontal, RotateClockwise } from '@vicons/tabler'
 import { usePublishedReviewStore } from '../../stores/publishedReview'
 import { useSymbolsStore } from '../../stores/symbols'
@@ -48,6 +48,21 @@ const outcomeOptions = [
   { label: '换月', value: 'rollover' },
   { label: '同根歧义', value: 'ambiguous' },
 ]
+const timeBoundaryOptions = [
+  { label: '[) 前闭后开', value: 'left_closed_right_open' },
+  { label: '(] 前开后闭', value: 'left_open_right_closed' },
+]
+const dayStart = (offset = 0) => {
+  const d = new Date()
+  d.setHours(0, 0, 0, 0)
+  d.setDate(d.getDate() + offset)
+  return d.getTime()
+}
+const timeShortcuts: Record<string, () => [number, number]> = {
+  今天: () => [dayStart(), dayStart(1) - 1000],
+  昨天: () => [dayStart(-1), dayStart() - 1000],
+  近7天: () => [dayStart(-6), dayStart(1) - 1000],
+}
 const sortOptions = [
   { label: '时间 ↓', value: 'time_desc' },
   { label: '时间 ↑', value: 'time_asc' },
@@ -75,6 +90,14 @@ const metricLabel = computed(
   () => reviewScoreOptions.find((option) => option.value === filters.value.qualityMetric)?.label || '评分',
 )
 const scoreMax = computed(() => (filters.value.qualityMetric === 'old' ? 5 : 100))
+const timeRange = computed<[string, string] | null>(() =>
+  filters.value.timeStart && filters.value.timeEnd
+    ? [filters.value.timeStart, filters.value.timeEnd]
+    : null,
+)
+function changeTimeRange(value: [string, string] | null) {
+  apply({ timeStart: value?.[0] || null, timeEnd: value?.[1] || null })
+}
 
 let timer: ReturnType<typeof setTimeout> | undefined
 function schedule() {
@@ -129,9 +152,10 @@ const activeChips = computed<ActiveChip[]>(() => {
     })
   }
   if (value.timeStart || value.timeEnd) {
+    const openStart = value.timeBoundary === 'left_open_right_closed'
     chips.push({
       key: 'time',
-      text: `时间 ${fmtShortTime(value.timeStart)} – ${fmtShortTime(value.timeEnd)}`,
+      text: `时间 ${openStart ? '(' : '['}${fmtShortTime(value.timeStart)} – ${fmtShortTime(value.timeEnd)}${openStart ? ']' : ')'}`,
       patch: { timeStart: null, timeEnd: null },
     })
   }
@@ -317,22 +341,26 @@ onBeforeUnmount(() => {
       </div>
       <div class="adv-group">
         <span class="adv-label">时间范围</span>
-        <n-input
-          :value="filters.timeStart ?? ''"
-          size="tiny"
+        <n-date-picker
+          :formatted-value="timeRange"
+          type="datetimerange"
+          value-format="yyyy-MM-dd HH:mm:ss"
+          format="yyyy-MM-dd HH:mm:ss"
+          size="small"
           clearable
-          placeholder="YYYY-MM-DD HH:mm:ss"
-          style="width: 152px"
-          @update:value="(value) => apply({ timeStart: value || null })"
+          :shortcuts="timeShortcuts"
+          start-placeholder="开始时间"
+          end-placeholder="结束时间"
+          style="width: 330px"
+          @update:formatted-value="changeTimeRange"
         />
-        <span class="filter-sep">-</span>
-        <n-input
-          :value="filters.timeEnd ?? ''"
+        <n-select
+          :value="filters.timeBoundary || 'left_closed_right_open'"
           size="tiny"
-          clearable
-          placeholder="YYYY-MM-DD HH:mm:ss"
-          style="width: 152px"
-          @update:value="(value) => apply({ timeEnd: value || null })"
+          :options="timeBoundaryOptions"
+          title="区间端点：前闭后开 [) 或前开后闭 (]"
+          style="width: 118px"
+          @update:value="(value: NonNullable<RecentOutcomeFilters['timeBoundary']>) => apply({ timeBoundary: value })"
         />
       </div>
     </div>

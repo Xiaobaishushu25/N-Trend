@@ -73,10 +73,11 @@ const SORTS: &[&str] = &[
 ];
 
 fn datetime(t: &str) -> Result<()> {
-    let parsed = NaiveDateTime::parse_from_str(t, "%Y-%m-%d %H:%M:%S")?;
+    let parsed = NaiveDateTime::parse_from_str(t, "%Y-%m-%d %H:%M:%S")
+        .map_err(|_| anyhow::anyhow!("时间格式应为 YYYY-MM-DD HH:mm:ss"))?;
     anyhow::ensure!(
         parsed.format("%Y-%m-%d %H:%M:%S").to_string() == t,
-        "invalid timestamp"
+        "时间格式应为 YYYY-MM-DD HH:mm:ss"
     );
     Ok(())
 }
@@ -283,7 +284,17 @@ pub(crate) fn selection(q: &ReviewQuery) -> (String, Vec<sea_orm::Value>) {
         Some("unscored") => conditions.push(format!("{score_column} IS NULL")),
         _ => {}
     }
-    for (v, op) in [(&f.time_start, ">="), (&f.time_end, "<")] {
+    let start_op = if f.time_start_inclusive.unwrap_or(true) {
+        ">="
+    } else {
+        ">"
+    };
+    let end_op = if f.time_end_inclusive.unwrap_or(false) {
+        "<="
+    } else {
+        "<"
+    };
+    for (v, op) in [(&f.time_start, start_op), (&f.time_end, end_op)] {
         if let Some(v) = v {
             conditions.push(format!("r.{time}{op}?"));
             values.push(v.clone().into());

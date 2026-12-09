@@ -2,13 +2,20 @@ import { defineStore } from 'pinia'
 import { api } from '../services/api'
 import type { RecentOutcomeFilters } from '../types'
 import type { ReviewMetadata, ReviewQuery, ReviewQueryResponse, ReviewSummary } from '../types/review'
-import { defaultReviewFilters, validateReviewFilters } from '../utils/reviewFilters'
+import { defaultReviewFilters, normalizeReviewTime, validateReviewFilters } from '../utils/reviewFilters'
 import { publishedQuery, validatePublishedPage } from '../utils/reviewPresentation'
 
 const filterKey = 'ntrend.published-review.filters.v1'
 const METADATA_TTL_MS = 5 * 60_000
 function savedFilters(): RecentOutcomeFilters {
-  try { return { ...defaultReviewFilters(), ...JSON.parse(localStorage.getItem(filterKey) || '{}') } } catch { return defaultReviewFilters() }
+  try {
+    const saved = JSON.parse(localStorage.getItem(filterKey) || '{}') as RecentOutcomeFilters
+    return {
+      ...defaultReviewFilters(), ...saved,
+      timeStart: normalizeReviewTime(saved.timeStart),
+      timeEnd: normalizeReviewTime(saved.timeEnd, true),
+    }
+  } catch { return defaultReviewFilters() }
 }
 let request = 0
 export const usePublishedReviewStore = defineStore('published-review', {

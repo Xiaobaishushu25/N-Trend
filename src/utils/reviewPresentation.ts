@@ -1,5 +1,6 @@
 import type { RecentOutcomeFilters } from '../types'
 import type { ReviewExcursion, ReviewItemsPage, ReviewQuery, ReviewResultDetail, ReviewScoreMetric, ReviewSummary } from '../types/review'
+import { normalizeReviewTime } from './reviewFilters'
 
 const finite = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v)
 export function publishedScore(row: ReviewSummary | null | undefined, metric: ReviewScoreMetric = 'quality_v2'): number | null {
@@ -135,7 +136,10 @@ export function publishedQuery(f: RecentOutcomeFilters, size: number): ReviewQue
           ? ['untriggered']
           : [],
       score_metric: f.qualityMetric || 'quality_v2', score_min: f.qualityMin ?? null, score_max: f.qualityMax ?? null, score_status: f.qualityStatus || 'all',
-      time_field: f.timeField === 'trigger' ? 'entry' : 'warning', time_start: f.timeStart || null, time_end: f.timeEnd || null,
+      time_field: f.timeField === 'trigger' ? 'entry' : 'warning',
+      time_start: normalizeReviewTime(f.timeStart), time_end: normalizeReviewTime(f.timeEnd, true),
+      time_start_inclusive: f.timeBoundary !== 'left_open_right_closed',
+      time_end_inclusive: f.timeBoundary === 'left_open_right_closed',
       sessions: f.hourStart || f.hourEnd ? [{ start: f.hourStart || '00:00', end: f.hourEnd || '23:59' }] : [], sample_scope: f.sampleScope || 'deduplicated',
       instance_triggered: !!f.instanceTriggered,
       triggered_sources: f.triggeredSources ?? [],

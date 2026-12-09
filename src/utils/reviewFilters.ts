@@ -8,11 +8,21 @@ export const reviewScoreOptions: { label: string; value: ReviewScoreMetric }[] =
   { label: 'V3-Clean 综合', value: 'v3_clean' },
   { label: '旧入场分（0～5）', value: 'old' },
 ]
+/** 兼容历史手工输入：把日期或「日期 时:分」补全为后端要求的秒级时间戳。 */
+export function normalizeReviewTime(value: string | null | undefined, end = false): string | null {
+  if (!value) return null
+  const text = value.trim()
+  if (!text) return null
+  if (/^\d{4}-\d{2}-\d{2}$/.test(text)) return `${text} ${end ? '23:59:59' : '00:00:00'}`
+  if (/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$/.test(text)) return `${text}:${end ? '59' : '00'}`
+  return /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(text) ? text : null
+}
 export function defaultReviewFilters(): RecentOutcomeFilters {
   return { symbol: '', symbols: [], version: null, direction: null, level: null, grade: null, outcome: null,
     states: [], outcomes: [], exitReasons: [], terminalReasons: [],
     scoreMin: null, scoreMax: null, qualityMetric: 'quality_v2', qualityMin: null, qualityMax: null,
     qualityStatus: 'all', timeField: 'warning', timeStart: null, timeEnd: null,
+    timeBoundary: 'left_closed_right_open',
     hourStart: null, hourEnd: null, sortBy: 'time_desc', instanceTriggered: false, triggeredSources: [], triggeredMatchAll: false }
 }
 export function reviewFilterQuery(f: RecentOutcomeFilters = {}) {
@@ -22,7 +32,7 @@ export function reviewFilterQuery(f: RecentOutcomeFilters = {}) {
     grade: f.grade || null, outcome: f.outcome || null, score_min: f.scoreMin ?? null, score_max: f.scoreMax ?? null,
     quality_metric: f.qualityMetric || null, quality_min: f.qualityMin ?? null, quality_max: f.qualityMax ?? null,
     quality_status: f.qualityStatus || null, time_field: f.timeField || null,
-    time_start: f.timeStart || null, time_end: f.timeEnd || null,
+    time_start: normalizeReviewTime(f.timeStart), time_end: normalizeReviewTime(f.timeEnd, true),
     hour_start: f.hourStart || null, hour_end: f.hourEnd || null, sort_by: f.sortBy || null,
   }
 }
@@ -44,6 +54,9 @@ export function reviewScoreStatus(status?: string | null): string {
 }
 export function validateReviewFilters(f: RecentOutcomeFilters): string | null {
   if (f.qualityMin != null && f.qualityMax != null && f.qualityMin > f.qualityMax) return '评分下限不能大于上限'
-  if (f.timeStart && f.timeEnd && f.timeStart > f.timeEnd) return '开始时间不能晚于结束时间'
+  const start = normalizeReviewTime(f.timeStart)
+  const end = normalizeReviewTime(f.timeEnd, true)
+  if ((f.timeStart && !start) || (f.timeEnd && !end)) return '时间格式应为 YYYY-MM-DD 或 YYYY-MM-DD HH:mm:ss'
+  if (start && end && start > end) return '开始时间不能晚于结束时间'
   return null
 }

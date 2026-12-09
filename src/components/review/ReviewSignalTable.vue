@@ -22,6 +22,7 @@ import ReviewInstanceSummaryCards from './ReviewInstanceSummaryCards.vue'
 import ReviewDetailDrawer from './ReviewDetailDrawer.vue'
 import { fmtAmount, fmtNumber, fmtR, fmtShortTime, pnlTone } from '../../utils/format'
 import { publishedScore, reviewState } from '../../utils/reviewPresentation'
+import { sortInstanceBriefs } from '../../utils/instanceTrace'
 import { buildSymbolNameMap } from '../../utils/symbolName'
 import { reviewScoreOptions } from '../../utils/reviewFilters'
 import { openReviewChartWindow } from '../../utils/openReviewChartWindow'
@@ -347,6 +348,14 @@ const summaryTotalSignals = computed(() =>
     : (instances.summary?.total_signals ?? published.browserTotal),
 )
 
+/** 实例表现卡片与表格「实盘实例」列共用同一份自定义顺序。 */
+const orderedSummaryInstances = computed(() =>
+  sortInstanceBriefs(
+    instances.summary?.available ? instances.summary.instances : [],
+    instances.instanceOrder,
+  ),
+)
+
 function loadInstanceSummary(force = false) {
   if (!showInstanceSummary.value || !published.currentSnapshotId) return
   const ids = instanceScope.value === 'page' ? published.browserRows.map((r) => r.event_id) : undefined
@@ -586,7 +595,7 @@ watch(
 
     <ReviewInstanceSummaryCards
       v-if="showInstanceSummary"
-      :instances="instances.summary?.available ? instances.summary.instances : []"
+      :instances="orderedSummaryInstances"
       :total-signals="summaryTotalSignals"
       :scope="instanceScope"
       :loading="instances.summaryLoading"

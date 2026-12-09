@@ -716,6 +716,8 @@ export interface RecentOutcomeFilters {
   timeField?: 'warning' | 'trigger'
   timeStart?: string | null
   timeEnd?: string | null
+  /** 时间范围端点开闭：默认 [)，可切换为 (]。 */
+  timeBoundary?: 'left_closed_right_open' | 'left_open_right_closed'
   hourStart?: string | null
   hourEnd?: string | null
   sortBy?: 'score_desc' | 'score_asc' | 'time_desc' | 'time_asc' | 'net_r_desc' | 'net_r_asc' | 'net_amount_desc' | 'net_amount_asc' | 'bars_held_desc' | 'bars_held_asc'

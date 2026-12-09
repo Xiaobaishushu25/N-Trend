@@ -149,6 +149,9 @@ fn score_time_and_multi_session_validation_reject_invalid_queries() {
     q.filters.score_min = Some(101.);
     assert!(super::query::validate(&q).is_err());
     q.filters.score_min = None;
+    q.filters.time_start = Some("2026-01-05".into());
+    assert!(super::query::validate(&q).is_err());
+    q.filters.time_start = None;
     q.sort_by = Some("DROP TABLE review_current".into());
     assert!(super::query::validate(&q).is_err());
 }
@@ -1091,6 +1094,29 @@ async fn filters_sort_counts_groups_snapshot_expiry_and_paging_share_one_populat
             .unwrap()
             .code,
         "SNAPSHOT_EXPIRED"
+    );
+}
+
+#[tokio::test]
+async fn time_range_boundaries_support_both_closed_open_and_open_closed() {
+    let db = db().await;
+    let _ = seed_summaries(&db, 20).await;
+    let engine = ReviewEngine::new(db);
+    let mut q = ReviewQuery::default();
+    q.filters.sample_scope = Some("all".into());
+    q.filters.time_start = Some("2026-01-05 09:00:00".into());
+    q.filters.time_end = Some("2026-01-05 09:05:00".into());
+    let closed_open = engine.query("device", q.clone()).await.unwrap();
+    assert_eq!(
+        closed_open.page.items.iter().map(|r| r.event_id).collect::<Vec<_>>(),
+        vec![1]
+    );
+    q.filters.time_start_inclusive = Some(false);
+    q.filters.time_end_inclusive = Some(true);
+    let open_closed = engine.query("device", q).await.unwrap();
+    assert_eq!(
+        open_closed.page.items.iter().map(|r| r.event_id).collect::<Vec<_>>(),
+        vec![2]
     );
 }
 

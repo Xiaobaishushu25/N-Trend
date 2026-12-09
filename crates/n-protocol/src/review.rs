@@ -23,6 +23,10 @@ pub struct ReviewFilters {
     pub time_field: Option<String>,
     pub time_start: Option<String>,
     pub time_end: Option<String>,
+    /// 时间范围左端是否含边界；None 按前闭处理。
+    pub time_start_inclusive: Option<bool>,
+    /// 时间范围右端是否含边界；None 按后开处理。
+    pub time_end_inclusive: Option<bool>,
     pub sessions: Vec<ReviewSession>,
     pub sample_scope: Option<String>,
     /// 只保留至少有一个策略实例已开仓或持仓的信号。

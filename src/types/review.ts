@@ -8,7 +8,10 @@ export interface ReviewFiltersV2 {
   states?: string[]; outcomes?: ('win' | 'loss' | 'flat')[]; exit_reasons?: string[]; terminal_reasons?: string[]
   score_metric?: ReviewScoreMetric; score_min?: number | null; score_max?: number | null
   score_status?: 'all' | 'scored' | 'unscored'; time_field?: 'warning' | 'entry' | 'exit'
-  time_start?: string | null; time_end?: string | null; sessions?: ReviewSession[]
+  time_start?: string | null; time_end?: string | null
+  /** 时间范围边界：默认前闭后开；两者同时切换为前开后闭。 */
+  time_start_inclusive?: boolean | null; time_end_inclusive?: boolean | null
+  sessions?: ReviewSession[]
   sample_scope?: 'deduplicated' | 'all'
   instance_triggered?: boolean
   triggered_sources?: string[]

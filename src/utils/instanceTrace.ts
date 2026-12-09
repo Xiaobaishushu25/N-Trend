@@ -220,11 +220,10 @@ export function instanceSummary(briefs: ReviewInstanceBrief[] | undefined): Inst
   }
 }
 
-/** 按用户自定义顺序或默认固定顺序排列实例，确保每一行胶囊位置对齐、不随状态跳动。 */
-export function sortInstanceBriefs(
-  briefs: ReviewInstanceBrief[],
-  customOrder?: string[],
-): ReviewInstanceBrief[] {
+/** 按用户自定义顺序或默认固定顺序排列实例，确保表格胶囊、实例表现卡与战绩榜的顺序一致。 */
+export function sortInstanceBriefs<
+  T extends Pick<ReviewInstanceBrief, 'instance_id' | 'instance_name' | 'strategy_id'>,
+>(briefs: T[], customOrder?: string[]): T[] {
   const orderMap = customOrder?.length ? new Map(customOrder.map((id, idx) => [id, idx])) : null
   return [...briefs].sort((a, b) => {
     if (orderMap) {

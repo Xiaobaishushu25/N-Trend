@@ -2295,21 +2295,33 @@ impl RouteWatchState {
 
         // ── 天勤兜底回切计数 ─────────────────────────────────────────────
         //
-        // 只看**在交易哨兵**：哨兵是各所主力，tick 密度高；若要求冷门 key
+        // 优先只看**在交易哨兵**：哨兵是各所主力，tick 密度高；若要求冷门 key
         // 也连续每 2s 出一次成交，计数器会被反复清零，主源明明恢复了也切不回来。
         // 冷门 key 的安全性由正式切换时的 probe 负责（Weak 通道收进 blocks）。
+        //
+        // 但哨兵本身也会收盘：23:00 之后 rb/bu 已停，只剩有色（ao/pb）在交易，
+        // 此时 `trading` 里可能一个哨兵都没有。坚持"全部哨兵 Valid"会让集合恒空、
+        // 计数永远不涨——23:00 切走之后整晚回不来。故哨兵为空时退化为
+        // "该源在 trading 里至少有一个合约 Valid"。
         let tianqin_sentinels: Vec<&str> = trading
             .iter()
             .filter(|row| row.sentinel)
             .map(|row| row.contract.as_str())
             .collect();
         let tianqin_ready = active == SourceId::Tianqin
-            && !tianqin_sentinels.is_empty()
             && candidate_verdicts.iter().any(|(source, verdicts)| {
-                *source != active
-                    && tianqin_sentinels
+                if *source == active {
+                    return false;
+                }
+                if tianqin_sentinels.is_empty() {
+                    trading
+                        .iter()
+                        .any(|row| verdicts.get(&row.contract) == Some(&TickVerdict::Valid))
+                } else {
+                    tianqin_sentinels
                         .iter()
                         .all(|contract| verdicts.get(*contract) == Some(&TickVerdict::Valid))
+                }
             });
         self.tianqin_failback(tianqin_ready);
 
@@ -2318,7 +2330,12 @@ impl RouteWatchState {
         // 旧逻辑三个出口全都要求"备源在同合约上已有 Valid tick"，备源被封
         // 或同源哑火时判据全哑，主源停推也报平安（2026-12-09 09:00 事故）。
         // 这里补一条只看自己的判据。
-        if source_silent && stalled_for >= Duration::from_secs(SILENT_GRACE_SECS) {
+        // 收盘边界分钟不算静默：这一分钟里日历仍判"交易中"，但本该收盘的
+        // 合约已经停推，跨交易所收盘时会把"正常收盘"误判成整源停推。
+        if source_silent
+            && !in_close_boundary_minute(local)
+            && stalled_for >= Duration::from_secs(SILENT_GRACE_SECS)
+        {
             let key = Self::session_key(local);
             if self.silent_switch_session != key {
                 self.silent_switch_session = key;
@@ -2528,6 +2545,24 @@ fn open_fault_window(local: &DateTime<Local>) -> Option<(&'static str, f64)> {
         return None;
     }
     Some((session, open_ts))
+}
+
+/// 收盘边界分钟：日历上仍算"交易中"，但实际已经停推。
+///
+/// `SessionCalendar` 的时段判定按 `(hour, minute)` 做，收盘那一分钟仍落在
+/// 交易区间内（如 23:00 整分钟 `t_mins = 1380` 命中 `1260..=1380`；11:30 的
+/// 690、15:00 的 900 同理）。在这 59 秒里，本该收盘的合约已经一条 tick 都不推，
+/// 而如果另一个交易所仍在交易（`trading` 非空、不会走空集早退），静默判据
+/// 就会把"正常收盘"当成"整源停推"。
+///
+/// 2026-12-09 23:00:27 误切天勤即由此产生：SHFE 有色（ao/pb，夜盘到 01:00）
+/// 仍在推，于是 `trading` 把已收盘的 fu/eb/pp/rb 一并算成"在交易且无 tick"。
+fn in_close_boundary_minute(local: &DateTime<Local>) -> bool {
+    use chrono::Timelike;
+    matches!(
+        (local.hour(), local.minute()),
+        (10, 15) | (11, 30) | (15, 0) | (23, 0) | (1, 0) | (2, 30)
+    )
 }
 
 /// 自证静默的开盘宽限（秒）。
@@ -3629,6 +3664,72 @@ mod tests {
         }
         assert!(seen > 1, "持续静默应持续上报故障");
         assert_eq!(watch.silent_switch_count, 1, "同一次静默只计一次");
+    }
+
+    /// 收盘边界分钟（23:00 整分钟仍命中日历的 `1260..=1380`）不得判静默：
+    /// 这一分钟里本该收盘的合约已经停推，而另一个交易所还在交易，
+    /// `trading` 非空、不会走空集早退——2026-12-09 23:00:27 误切天勤就是它。
+    #[test]
+    fn close_boundary_minute_does_not_trigger_silence() {
+        let cfg = base_cfg();
+        let expected = vec![expectation("fu2701", true, true)];
+        let mut watch = RouteWatchState::default();
+        let verdicts: BTreeMap<String, TickVerdict> = BTreeMap::new();
+        let empty: BTreeMap<SourceId, BTreeMap<String, TickVerdict>> = BTreeMap::new();
+        let base = Instant::now();
+        // 23:00:27：分钟粒度上 fu2701 仍"在交易"，但实际已停推。
+        let local = local_dt(2026, 12, 9, 23, 0);
+        let mut fault = None;
+        for step in 0..=(cfg.silent_streak_samples + 5) {
+            fault = watch.confirmed_fault(
+                &cfg,
+                Some(SourceId::Ctp(8770)),
+                &verdicts,
+                &empty,
+                &expected,
+                &local,
+                None,
+                base + Duration::from_secs(step as u64 * 2),
+            );
+        }
+        assert!(fault.is_none(), "收盘边界分钟不应判静默：{fault:?}");
+        assert!(watch.source_silent, "判定本身成立，只是被边界分钟挡住");
+    }
+
+    /// 哨兵全部收盘（23:00 后只剩有色在交易）时，回切计数必须退化为
+    /// "该源在 trading 里至少一个合约 Valid"，否则切走之后整晚回不来。
+    #[test]
+    fn tianqin_failback_streak_survives_closed_sentinels() {
+        let cfg = base_cfg();
+        let expected = vec![
+            expectation("ao2701", false, false),
+            expectation("fu2701", true, false),
+        ];
+        let local = local_dt(2026, 12, 9, 23, 5);
+        let mut watch = RouteWatchState::default();
+        watch.active = Some(SourceId::Tianqin);
+        let active_verdicts: BTreeMap<String, TickVerdict> = BTreeMap::new();
+        let mut backup: BTreeMap<SourceId, BTreeMap<String, TickVerdict>> = BTreeMap::new();
+        let mut verdicts = BTreeMap::new();
+        verdicts.insert("AO2701".to_string(), TickVerdict::Valid);
+        backup.insert(SourceId::Ctp(8770), verdicts);
+        let base = Instant::now();
+        for step in 0..TIANQIN_FAILBACK_STREAK {
+            watch.confirmed_fault(
+                &cfg,
+                Some(SourceId::Tianqin),
+                &active_verdicts,
+                &backup,
+                &expected,
+                &local,
+                Some(Duration::from_secs(1)),
+                base + Duration::from_secs(step as u64 * 2),
+            );
+        }
+        assert_eq!(
+            watch.tianqin_failback_streak, TIANQIN_FAILBACK_STREAK,
+            "哨兵全收盘时应退化为 trading 内任一合约有效"
+        );
     }
 
     fn base_cfg() -> QuoteRouteConfig {
