@@ -236,12 +236,34 @@ impl TickVerdict {
 pub struct ContractExpectation {
     /// 合约代码（大写比较）。
     pub contract: String,
+    /// CTP 订阅时必须使用的标准写法。
+    ///
+    /// CTP 的 `InstrumentID` 大小写随交易所而定：郑商所 / 中金所是**大写**
+    /// （`MA701`、`IF2701`），上期所 / 大商所 / 能源中心 / 广期所是**小写**
+    /// （`fu2701`、`pp2701`、`sc2701`、`si2701`）。国泰实盘对写法严格校验：
+    /// 写法不对时 `SubscribeMarketData` 照样返回 `ErrorID=0`，但**一个 tick
+    /// 都不推**。2026-12-09 上午 8770 全天只有 CZCE 有数据就是这个原因。
+    ///
+    /// 内部所有比对仍用 `contract`（大写），只有下发订阅用 `wire`。
+    pub wire: String,
     /// 交易所（SHFE / DCE / CZCE / CFFEX / INE / GFEX）。
     pub exchange: String,
     /// L1 风险关键合约（持仓 / 活动委托 / 挂单）。
     pub key: bool,
     /// 哨兵合约（各活跃交易所的高流动性主力），不允许弱合格。
     pub sentinel: bool,
+}
+
+/// 按交易所把合约代码转成 CTP 标准写法。
+///
+/// 不做"混排原样保留"：`Fu2701` 一类一定不是合法 `InstrumentID`，
+/// 保留它只会在下一次排查时继续误导人。
+pub fn wire_instrument_case(contract: &str, exchange: &str) -> String {
+    let trimmed = contract.trim();
+    match exchange.trim().to_ascii_uppercase().as_str() {
+        "CZCE" | "CFFEX" => trimmed.to_ascii_uppercase(),
+        _ => trimmed.to_ascii_lowercase(),
+    }
 }
 
 impl ContractExpectation {
@@ -251,9 +273,13 @@ impl ContractExpectation {
         key: bool,
         sentinel: bool,
     ) -> Self {
+        let contract = contract.into().trim().to_ascii_uppercase();
+        let exchange = exchange.into().trim().to_ascii_uppercase();
+        let wire = wire_instrument_case(&contract, &exchange);
         Self {
-            contract: contract.into().trim().to_ascii_uppercase(),
-            exchange: exchange.into().trim().to_ascii_uppercase(),
+            contract,
+            wire,
+            exchange,
             key,
             sentinel,
         }
@@ -280,6 +306,9 @@ impl ExchangeCoverage {
         }
     }
 }
+
+/// 天勤回切判据：首选 CTP 的在交易哨兵连续 5 次采样有效（约 10 秒）。
+const TIANQIN_FAILBACK_STREAK: u32 = 5;
 
 /// 一次健康判定的完整结果。
 ///
@@ -310,9 +339,26 @@ pub struct Coverage {
     pub key_valid: usize,
     /// 只有跨源对照确认后的故障才允许触发自动切换；普通覆盖率仅用于诊断。
     pub confirmed_fault: Option<String>,
+    /// 自证静默：key 合约级（只拦该合约新开仓，不切源）。
+    pub silent_keys: BTreeSet<String>,
+    /// 自证静默：整源级（在交易哨兵 ∪ key 全部无有效 tick）。
+    pub source_silent: bool,
+    /// 静默期开仓护栏：只拦新开仓，**不进** `blocked` / `was_blocked`，
+    /// 避免切源回到 `Active` 时让全市场再冻一次 `warmup_ticks`。
+    pub silent_guard: BTreeSet<String>,
+    /// 天勤回切：首选 CTP 的在交易哨兵连续有效采样数。
+    pub tianqin_failback_streak: u32,
 }
 
 impl Coverage {
+    /// 天勤回切就绪：首选 CTP 的在交易哨兵已连续有效一段时间。
+    ///
+    /// 只看哨兵不看 key——冷门 key 十几秒没成交很正常，用它当门槛会让
+    /// 计数器反复清零，主源明明恢复了也切不回来。
+    pub fn tianqin_failback_ready(&self) -> bool {
+        self.tianqin_failback_streak >= TIANQIN_FAILBACK_STREAK
+    }
+
     /// 无逐合约遥测的源：覆盖率未知，不参与判定。
     pub fn unknown() -> Self {
         Self {
@@ -1335,6 +1381,24 @@ impl RouteEvaluator {
         })
     }
 
+    /// 天勤回切专用冷却：只受封禁与独立冷却约束。
+    ///
+    /// 不复用 `emergency_cooldown_secs`——那一项防的是"同一条源来回切"，
+    /// 混用会让兜底期间的回切被无关的阈值卡住。
+    fn can_failback(&self, target: SourceId, now: Instant) -> Result<(), SwitchBlocked> {
+        if self.is_blacklisted(target, now) {
+            return Err(SwitchBlocked::Blacklisted);
+        }
+        if let Some(at) = self.last_switch_at {
+            if now.duration_since(at)
+                < Duration::from_secs(self.cfg.tianqin_failback_cooldown_secs)
+            {
+                return Err(SwitchBlocked::Cooldown);
+            }
+        }
+        Ok(())
+    }
+
     fn eligible_tianqin<'a>(&self, candidates: &'a [Candidate]) -> Option<&'a Candidate> {
         if self.active == Some(SourceId::Tianqin) {
             return None;
@@ -1381,6 +1445,38 @@ impl RouteEvaluator {
         // 界面又单独渲染一个 2，三处口径不一致。
         let degraded =
             self.down_failures >= self.cfg.fail_threshold() || coverage.confirmed_fault.is_some();
+
+        // ── 天勤兜底回切 ────────────────────────────────────────────────
+        //
+        // 天勤本身健康时 `degraded` 为 false，旧逻辑会直接回 `Active`
+        // ——但 `active` 仍是天勤，从此永久赖在兜底源上还对外显示正常
+        // （`FallbackTianqin` 只在一处赋值、没有任何分支消费它）。
+        if !degraded
+            && self.active == Some(SourceId::Tianqin)
+            && coverage.tianqin_failback_ready()
+        {
+            if let Some(candidate) = self.eligible_ctp_candidate(candidates, now) {
+                decision.shadow_target = Some(candidate.source);
+                match self.can_failback(candidate.source, now) {
+                    Ok(()) => {
+                        decision.emergency = false;
+                        decision.reason = "tianqin_failback_to_ctp".into();
+                        // `switch_to` 只能在 auto 下填：observe 模式只做影子观测，
+                        // 漏到外面会让 route_tick 真的去 probe 并切源（§9.3 升级不变性）。
+                        if self.mode == QuoteRouteMode::Auto {
+                            self.state = RouteState::Switching;
+                            decision.state = self.state;
+                            decision.switch_to = Some(candidate.source);
+                        }
+                    }
+                    Err(blocked) => {
+                        decision.shadow_target = None;
+                        decision.reason = format!("tianqin_failback_to_ctp:{}", blocked.as_str());
+                    }
+                }
+            }
+            return decision;
+        }
 
         if !degraded {
             // 恢复健康即回到 Active：未提交的 Switching/Degraded 一律作废，
@@ -1511,7 +1607,7 @@ pub fn exchange_of_contract(contract: &str) -> &'static str {
     let prefix = n_core::session::SessionCalendar::contract_prefix(contract);
     match prefix.as_str() {
         "CU" | "AL" | "ZN" | "PB" | "NI" | "SN" | "AU" | "AG" | "RB" | "WR" | "HC" | "SS"
-        | "BU" | "RU" | "SP" | "FU" => "SHFE",
+        | "BU" | "RU" | "SP" | "FU" | "BR" | "AD" => "SHFE",
         "SC" | "NR" | "LU" | "BC" | "EC" => "INE",
         "C" | "CS" | "A" | "B" | "M" | "Y" | "P" | "FB" | "BB" | "JD" | "RR" | "L" | "V" | "PP"
         | "J" | "JM" | "I" | "EG" | "EB" | "PG" | "LH" => "DCE",
@@ -1780,6 +1876,18 @@ impl RouteRuntime {
         inner.candidates = candidates.clone();
         let down = inner.down;
         let decision = inner.evaluator.observe(&coverage, &candidates, down, now);
+        if decision.reason.starts_with("tianqin_failback_to_ctp") {
+            match decision.switch_to {
+                Some(target) => tracing::info!(
+                    target_source = %target.label(),
+                    "天勤兜底结束：首选 CTP 哨兵已连续有效，回切常规源"
+                ),
+                None => tracing::debug!(
+                    reason = %decision.reason,
+                    "天勤回切已判定，但被封禁或冷却挡住"
+                ),
+            }
+        }
         inner.decision = decision.clone();
         let blocks = compute_blocks(&mut *inner, &cfg, &decision);
         inner.blocks = blocks;
@@ -1921,6 +2029,12 @@ fn compute_blocks(
         }
         inner.warm.clear();
     }
+    // 静默护栏：叠加在结果上，但**不写 `was_blocked`**。
+    // 写进去的话，切源回到 Active 后每个合约都要再过 `warmup_ticks` 条有效
+    // tick 才解冻，等于在开盘静默之后又人为冻一次。静默恢复即自动解除。
+    for contract in inner.coverage.silent_guard.iter() {
+        blocks.insert(contract.clone());
+    }
     blocks
 }
 
@@ -2019,6 +2133,23 @@ struct RouteWatchState {
     last_active_progress: Option<Instant>,
     backup_sentinel_streak: u32,
     backup_key_streak: HashMap<String, u32>,
+    /// 哨兵 / key 合约「连续无 Valid tick」的采样计数（自证静默用）。
+    silent_streak: HashMap<String, u32>,
+    /// 本轮判定出的 key 合约静默集合（供 S3 护栏消费）。
+    silent_keys: BTreeSet<String>,
+    /// 本轮是否判定为整源静默。
+    source_silent: bool,
+    /// 天勤兜底期间，首选 CTP 在交易哨兵上的连续 Valid 采样数。
+    tianqin_failback_streak: u32,
+    /// 本交易节已触发过的自证切源次数。
+    silent_switch_count: u32,
+    /// 上一次已计过数的自证故障原因。
+    ///
+    /// `confirmed_fault` 每 2 秒调用一次，同一次静默会连续返回同一个 fault。
+    /// 没有这个去重，次数会在预检结束前就被烧光（2 次额度 4 秒用完）。
+    last_silent_fault: Option<String>,
+    /// 计数所属的交易节标识（`YYYYMMDD-day/afternoon/night`），跨节归零。
+    silent_switch_session: String,
     /// 被封禁端口"哨兵连续有效"的采样计数：用于提前解封。
     blacklist_streak: HashMap<SourceId, u32>,
 }
@@ -2032,10 +2163,37 @@ impl RouteWatchState {
         self.last_active_progress = active.map(|_| now);
         self.backup_sentinel_streak = 0;
         self.backup_key_streak.clear();
+        self.silent_streak.clear();
+        self.silent_keys.clear();
+        self.tianqin_failback_streak = 0;
+        // active 变了说明上一轮切源已落地，同一次静默的计数中断就此结束。
+        self.last_silent_fault = None;
+        self.source_silent = false;
+    }
+
+    /// 交易节标识：用于「每节最多切 N 次」的计数归零。
+    fn session_key(local: &DateTime<Local>) -> String {
+        use chrono::Timelike;
+        let slot = match local.hour() {
+            9 | 10 | 11 => "day",
+            13 | 14 => "afternoon",
+            21 | 22 | 23 | 0 | 1 | 2 => "night",
+            _ => "closed",
+        };
+        format!("{}-{}", local.format("%Y%m%d"), slot)
+    }
+
+    fn tianqin_failback(&mut self, ready: bool) {
+        if ready {
+            self.tianqin_failback_streak = self.tianqin_failback_streak.saturating_add(1);
+        } else {
+            self.tianqin_failback_streak = 0;
+        }
     }
 
     fn confirmed_fault(
         &mut self,
+        cfg: &QuoteRouteConfig,
         active: Option<SourceId>,
         active_verdicts: &BTreeMap<String, TickVerdict>,
         candidate_verdicts: &BTreeMap<SourceId, BTreeMap<String, TickVerdict>>,
@@ -2056,8 +2214,16 @@ impl RouteWatchState {
             self.last_active_progress = Some(now);
             self.backup_sentinel_streak = 0;
             self.backup_key_streak.clear();
+            self.silent_streak.clear();
+            self.silent_keys.clear();
+            self.tianqin_failback_streak = 0;
+            self.source_silent = false;
             return None;
         }
+
+        // 自证静默：只看自己，不要求备源反证。无论下面走哪个出口，
+        // `silent_keys` 都要先更新——S3 的开仓护栏靠它。
+        let source_silent = self.observe_silence(cfg, active, active_verdicts, &trading);
 
         let active_progress = if active == SourceId::Tianqin {
             active_progress_age.is_some_and(|age| age < Duration::from_secs(5))
@@ -2126,7 +2292,109 @@ impl RouteWatchState {
         if stalled_for >= Duration::from_secs(15) && self.backup_sentinel_streak >= 2 {
             return Some("global_sequence_stalled_confirmed".into());
         }
+
+        // ── 天勤兜底回切计数 ─────────────────────────────────────────────
+        //
+        // 只看**在交易哨兵**：哨兵是各所主力，tick 密度高；若要求冷门 key
+        // 也连续每 2s 出一次成交，计数器会被反复清零，主源明明恢复了也切不回来。
+        // 冷门 key 的安全性由正式切换时的 probe 负责（Weak 通道收进 blocks）。
+        let tianqin_sentinels: Vec<&str> = trading
+            .iter()
+            .filter(|row| row.sentinel)
+            .map(|row| row.contract.as_str())
+            .collect();
+        let tianqin_ready = active == SourceId::Tianqin
+            && !tianqin_sentinels.is_empty()
+            && candidate_verdicts.iter().any(|(source, verdicts)| {
+                *source != active
+                    && tianqin_sentinels
+                        .iter()
+                        .all(|contract| verdicts.get(*contract) == Some(&TickVerdict::Valid))
+            });
+        self.tianqin_failback(tianqin_ready);
+
+        // ── 自证静默 ─────────────────────────────────────────────────────
+        //
+        // 旧逻辑三个出口全都要求"备源在同合约上已有 Valid tick"，备源被封
+        // 或同源哑火时判据全哑，主源停推也报平安（2026-12-09 09:00 事故）。
+        // 这里补一条只看自己的判据。
+        if source_silent && stalled_for >= Duration::from_secs(SILENT_GRACE_SECS) {
+            let key = Self::session_key(local);
+            if self.silent_switch_session != key {
+                self.silent_switch_session = key;
+                self.silent_switch_count = 0;
+                self.last_silent_fault = None;
+            }
+            if self.silent_switch_count < cfg.silent_switch_max_per_session {
+                let reason = if open_fault_window(local).is_some() {
+                    "active_source_silent_open"
+                } else {
+                    "active_source_silent"
+                };
+                // 同一次静默会连续返回同一个 fault（2s/轮），只在"新事件"时计一次，
+                // 否则 2 次额度会在 5 秒预检结束前就烧光。
+                if self.last_silent_fault.as_deref() != Some(reason) {
+                    self.silent_switch_count = self.silent_switch_count.saturating_add(1);
+                    self.last_silent_fault = Some(reason.to_string());
+                }
+                return Some(reason.into());
+            }
+        }
         None
+    }
+
+    /// 自证静默：只看自己，不要求备源反证。
+    ///
+    /// 返回 `true` 表示整源静默（在交易哨兵 ∪ key 全部连续无有效 tick）。
+    ///
+    /// 三条必须同时成立：
+    /// 1. 生效源是 CTP —— 天勤没有逐合约遥测，`active_verdicts` 恒为空，
+    ///    按这套判据会把它全判缺失（`check_open_readiness` 里同样的坑）；
+    /// 2. 判定集合（哨兵 ∪ key）**非空** —— `.all()` 对空集恒真，不判空
+    ///    会在空仓时每 20s 误判一次整源静默；
+    /// 3. 每个合约连续 `silent_streak_samples` 次采样都没有 `Valid`。
+    fn observe_silence(
+        &mut self,
+        cfg: &QuoteRouteConfig,
+        active: SourceId,
+        active_verdicts: &BTreeMap<String, TickVerdict>,
+        trading: &[&ContractExpectation],
+    ) -> bool {
+        self.silent_keys.clear();
+        self.source_silent = false;
+        if active == SourceId::Tianqin {
+            self.silent_streak.clear();
+            return false;
+        }
+        let watch: Vec<&ContractExpectation> = trading
+            .iter()
+            .copied()
+            .filter(|row| row.key || row.sentinel)
+            .collect();
+        if watch.is_empty() {
+            self.silent_streak.clear();
+            return false;
+        }
+        let watch_keys: BTreeSet<String> =
+            watch.iter().map(|row| row.contract.clone()).collect();
+        self.silent_streak
+            .retain(|contract, _| watch_keys.contains(contract));
+        for row in &watch {
+            let alive = active_verdicts.get(&row.contract) == Some(&TickVerdict::Valid);
+            let streak = self.silent_streak.entry(row.contract.clone()).or_default();
+            *streak = if alive { 0 } else { streak.saturating_add(1) };
+        }
+        let limit = cfg.silent_streak_samples.max(1);
+        for row in &watch {
+            if row.key && self.silent_streak.get(&row.contract).copied().unwrap_or(0) >= limit {
+                self.silent_keys.insert(row.contract.clone());
+            }
+        }
+        let all = watch
+            .iter()
+            .all(|row| self.silent_streak.get(&row.contract).copied().unwrap_or(0) >= limit);
+        self.source_silent = all;
+        all
     }
 }
 
@@ -2262,16 +2530,27 @@ fn open_fault_window(local: &DateTime<Local>) -> Option<(&'static str, f64)> {
     Some((session, open_ts))
 }
 
+/// 自证静默的开盘宽限（秒）。
+///
+/// 09:00:00 / 13:30:00 / 21:00:00 开盘后几秒内本来就可能一条 tick 都没有，
+/// 这段时间判故障只会每天误切一次源。
+const SILENT_GRACE_SECS: u64 = 20;
+
 /// 当前是否处在某个开盘节次的前几分钟，并给出开盘时刻的本机 epoch。
+///
+/// 一天三个开盘：09:00 / 13:30 / 21:00。`session` 必须各自独立命名——
+/// `note_open_check` 按 `{YYYYMMDD}-{session}` 去重，下午盘若沿用 `"day"`
+/// 会被 09:00 那条判成"已发送"而跳过。
 fn open_session_bounds(local: &DateTime<Local>) -> Option<(&'static str, f64)> {
     use chrono::{Datelike, TimeZone, Timelike};
-    let (hour, session) = match local.hour() {
-        21 => (21, "night"),
-        9 => (9, "day"),
+    let (hour, minute, session) = match (local.hour(), local.minute()) {
+        (21, _) => (21, 0, "night"),
+        (9, _) => (9, 0, "day"),
+        (13, m) if m >= 30 => (13, 30, "afternoon"),
         _ => return None,
     };
     let open = Local
-        .with_ymd_and_hms(local.year(), local.month(), local.day(), hour, 0, 0)
+        .with_ymd_and_hms(local.year(), local.month(), local.day(), hour, minute, 0)
         .single()?;
     Some((session, open.timestamp() as f64))
 }
@@ -2387,11 +2666,13 @@ async fn check_open_readiness(
         return;
     }
     let key = format!("{}-{session}", local.format("%Y%m%d"));
+    let mut checked = 0usize;
     let mut not_ready: Vec<String> = Vec::new();
     for row in expected.iter().filter(|row| row.key) {
         if !n_core::scheduler::is_symbol_trading_time(&row.contract, local) {
             continue;
         }
+        checked += 1;
         let ready = match active_verdicts.get(&row.contract) {
             Some(TickVerdict::Valid) => true,
             // 无基线（进程在开盘后重启、首见该合约）：退回"交易所时间是否已过开盘"。
@@ -2404,12 +2685,17 @@ async fn check_open_readiness(
             not_ready.push(row.contract.clone());
         }
     }
+    // 全部在交易关键合约一起哑，说明是整条通道停了，不是某几个品种的问题。
+    // 这两种形态的处置完全不同，文案必须分开——罗列品种名只会误导人。
+    let whole_source_silent = checked > 0 && not_ready.len() == checked;
     let report = serde_json::json!({
         "at": now_secs(),
         "session": session,
         "source": active.map(SourceId::label),
         "ready": not_ready.is_empty(),
         "not_ready": not_ready,
+        "checked": checked,
+        "source_silent": whole_source_silent,
         "mode": ctx.quote_route.view()["mode"].clone(),
     });
     if !ctx.quote_route.note_open_check(&key, report.clone()) {
@@ -2427,31 +2713,62 @@ async fn check_open_readiness(
         .filter_map(|row| row.as_str())
         .collect::<Vec<_>>()
         .join("、");
-    tracing::error!(
-        session,
-        source = active.map(SourceId::label).unwrap_or_else(|| "-".into()),
-        not_ready = %list,
-        contracts = contracts.len(),
-        "开盘行情未就绪：关键合约在开盘后仍无有效新 tick"
-    );
+    let headline = if whole_source_silent {
+        format!("开盘整源静默：{checked} 个在交易关键合约全部没有新 tick")
+    } else {
+        format!(
+            "开盘部分合约未就绪：{}/{} 个关键合约缺 tick",
+            contracts.len(),
+            checked
+        )
+    };
+    if whole_source_silent {
+        tracing::error!(
+            session,
+            source = active.map(SourceId::label).unwrap_or_else(|| "-".into()),
+            checked,
+            "{}",
+            headline
+        );
+    } else {
+        tracing::error!(
+            session,
+            source = active.map(SourceId::label).unwrap_or_else(|| "-".into()),
+            not_ready = %list,
+            contracts = contracts.len(),
+            checked,
+            "{}：{}",
+            headline,
+            list
+        );
+    }
     // 告警同时走邮件：这条故障的代价是"止损静默失效"，不能只躺在日志里。
     let email = email.clone();
+    let session_label = match session {
+        "night" => "夜盘",
+        "afternoon" => "下午盘",
+        _ => "日盘",
+    };
     let body = format!(
-        "会话：{}\n生效源：{}\n路由模式：{}\n未就绪合约（{}）：{}\n\n\
+        "会话：{}\n生效源：{}\n路由模式：{}\n{}\n\n\
          处置建议：确认该源是否开盘后未推 tick；若已开启 auto + hot_standby，\
          路由会在下一轮采样自动重估并切换到备源。",
-        if session == "night" {
-            "夜盘"
-        } else {
-            "日盘"
-        },
+        session_label,
         active.map(SourceId::label).unwrap_or_else(|| "-".into()),
         report["mode"].as_str().unwrap_or("-"),
-        contracts.len(),
-        list,
+        if whole_source_silent {
+            format!("{headline}。\n提示：整源静默通常意味着前置断供或合约写法不匹配，不是个别品种冷门。")
+        } else {
+            format!("{headline}：{list}")
+        },
     );
     tokio::task::spawn_blocking(move || {
-        let _ = n_core::notify::email::send_summary("【N-Trend】开盘行情未就绪", &body, &email);
+        let subject = if whole_source_silent {
+            "【N-Trend】开盘整源静默"
+        } else {
+            "【N-Trend】开盘行情未就绪"
+        };
+        let _ = n_core::notify::email::send_summary(subject, &body, &email);
     });
 }
 
@@ -2535,7 +2852,7 @@ async fn route_tick(
         let standby_contracts: Vec<String> = expected
             .iter()
             .filter(|row| row.key || row.sentinel)
-            .map(|row| row.contract.clone())
+            .map(|row| row.wire.clone())
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect();
@@ -2549,19 +2866,17 @@ async fn route_tick(
             .filter(|port| !cfg.market_port_disabled(*port))
             .collect();
         for port in standby_ports {
+            // 精确匹配桥接回报的写法：若它记着大写 `"FU2701"` 而我们期望
+            // 小写 `"fu2701"`，必须把请求发下去——桥侧才会退订旧写法重订
+            // （`ctp_trader.subscribe` 的 stale 分支）。用大小写不敏感比对
+            // 会把这条自愈路径直接挡掉。
             let already: BTreeSet<String> = health_by_port
                 .get(&port)
-                .map(|health| {
-                    health
-                        .subscribed
-                        .iter()
-                        .map(|contract| contract.to_ascii_uppercase())
-                        .collect()
-                })
+                .map(|health| health.subscribed.iter().cloned().collect())
                 .unwrap_or_default();
             let missing: Vec<String> = standby_contracts
                 .iter()
-                .filter(|contract| !already.contains(&contract.to_ascii_uppercase()))
+                .filter(|contract| !already.contains(*contract))
                 .cloned()
                 .collect();
             if !missing.is_empty() {
@@ -2621,6 +2936,7 @@ async fn route_tick(
         })
         .collect();
     coverage.confirmed_fault = watch.confirmed_fault(
+        &cfg,
         active,
         &active_verdicts,
         &eligible_verdicts,
@@ -2629,6 +2945,21 @@ async fn route_tick(
         ctx.quote_route.active_progress_age(Instant::now()),
         Instant::now(),
     );
+    coverage.silent_keys = watch.silent_keys.clone();
+    coverage.source_silent = watch.source_silent;
+    coverage.tianqin_failback_streak = watch.tianqin_failback_streak;
+    // 整源静默时拦**全部在交易合约**：空仓待开仓时 `route_key_contracts()`
+    // 是空集（只有持仓和活动委托），只拦 key 等于没拦——2026-12-09 09:00
+    // 那笔 eb2701 竞价快照开仓正是这个形态。
+    coverage.silent_guard = if coverage.source_silent {
+        expected
+            .iter()
+            .filter(|row| n_core::scheduler::is_symbol_trading_time(&row.contract, &local))
+            .map(|row| row.contract.clone())
+            .collect()
+    } else {
+        coverage.silent_keys.clone()
+    };
     if active
         .and_then(SourceId::ctp_port)
         .is_some_and(|port| cfg.market_port_disabled(port))
@@ -2845,18 +3176,12 @@ async fn probe_and_schedule(
     );
     let already: BTreeSet<String> = baseline
         .as_ref()
-        .map(|health| {
-            health
-                .subscribed
-                .iter()
-                .map(|contract| contract.to_ascii_uppercase())
-                .collect()
-        })
+        .map(|health| health.subscribed.iter().cloned().collect())
         .unwrap_or_default();
     let to_subscribe: Vec<String> = samples
         .iter()
-        .map(|row| row.contract.clone())
-        .filter(|contract| !already.contains(&contract.to_ascii_uppercase()))
+        .map(|row| row.wire.clone())
+        .filter(|contract| !already.contains(contract))
         .collect();
     if !to_subscribe.is_empty() && client.subscribe_market(&to_subscribe).await.is_err() {
         ctx.quote_route.note_probe_result(
@@ -2991,6 +3316,319 @@ mod tests {
 
     fn expectation(contract: &str, key: bool, sentinel: bool) -> ContractExpectation {
         ContractExpectation::new(contract, exchange_of(contract), key, sentinel)
+    }
+
+    /// CTP 的 InstrumentID 大小写随交易所而定：郑商所 / 中金所大写，其余小写。
+    /// 2026-12-09 上午 8770 全天只有 CZCE 有数据，就是热备把 fu2701 写成了 FU2701。
+    #[test]
+    fn wire_uses_exchange_case() {
+        assert_eq!(ContractExpectation::new("MA701", "CZCE", true, false).wire, "MA701");
+        assert_eq!(ContractExpectation::new("IF2701", "CFFEX", false, true).wire, "IF2701");
+        assert_eq!(ContractExpectation::new("FU2701", "SHFE", true, false).wire, "fu2701");
+        assert_eq!(ContractExpectation::new("PP2701", "DCE", true, false).wire, "pp2701");
+        assert_eq!(ContractExpectation::new("SC2701", "INE", true, false).wire, "sc2701");
+        assert_eq!(ContractExpectation::new("SI2701", "GFEX", false, true).wire, "si2701");
+    }
+
+    /// 混排写法一定不是合法 InstrumentID，必须按交易所规则强制规范化；
+    /// 内部比对用的 `contract` 仍然是全大写。
+    #[test]
+    fn wire_normalizes_mixed_case_and_keeps_internal_key_uppercase() {
+        assert_eq!(wire_instrument_case("Fu2701", "SHFE"), "fu2701");
+        assert_eq!(wire_instrument_case("ma701", "CZCE"), "MA701");
+        let row = ContractExpectation::new("fu2701", "SHFE", true, true);
+        assert_eq!(row.contract, "FU2701");
+        assert_eq!(row.wire, "fu2701");
+    }
+
+    /// 预检失败按差集退订时，发出去的必须是 wire 写法，否则国泰侧那条订阅
+    /// 永远退不掉，下次继续用错误写法"成功"订阅并静默。
+    #[test]
+    fn lease_releases_wire_spelling() {
+        let row = ContractExpectation::new("fu2701", "SHFE", true, false);
+        let lease = SubscriptionLease::new(
+            SourceId::Ctp(8770),
+            vec![row.wire.clone()],
+            Duration::from_secs(60),
+            Instant::now(),
+        );
+        let desired: BTreeSet<String> = BTreeSet::new();
+        assert_eq!(lease.release_diff(&desired), vec!["fu2701".to_string()]);
+    }
+
+    /// 单 key 合约静默 20 秒：不需要任何备源反证也要记进 `silent_keys`，
+    /// 但**不能**因此切源——切源解决不了"单个合约没数据"。
+    #[test]
+    fn key_silent_without_backup_does_not_switch_source() {
+        let cfg = base_cfg();
+        let expected = vec![
+            expectation("fu2701", true, false),
+            expectation("MA701", false, true),
+        ];
+        let local = local_dt(2026, 12, 9, 21, 5);
+        let mut watch = RouteWatchState::default();
+        let mut verdicts = BTreeMap::new();
+        verdicts.insert("MA701".to_string(), TickVerdict::Valid);
+        let empty: BTreeMap<SourceId, BTreeMap<String, TickVerdict>> = BTreeMap::new();
+        let base = Instant::now();
+        let mut fault = None;
+        for step in 0..=cfg.silent_streak_samples {
+            fault = watch.confirmed_fault(
+                &cfg,
+                Some(SourceId::Ctp(8766)),
+                &verdicts,
+                &empty,
+                &expected,
+                &local,
+                None,
+                base + Duration::from_secs(step as u64 * 2),
+            );
+        }
+        assert!(watch.silent_keys.contains("FU2701"));
+        assert!(!watch.source_silent);
+        assert!(fault.is_none());
+    }
+
+    /// 整源静默且一个合格备源都没有：仍要在 20 秒后判 `active_source_silent`。
+    /// 旧逻辑的三条判据全部要求备源反证，这种情况下永远报平安。
+    #[test]
+    fn active_source_silent_triggers_without_any_backup() {
+        let cfg = base_cfg();
+        let expected = vec![expectation("fu2701", true, true)];
+        let local = local_dt(2026, 12, 9, 21, 5);
+        let mut watch = RouteWatchState::default();
+        let verdicts: BTreeMap<String, TickVerdict> = BTreeMap::new();
+        let empty: BTreeMap<SourceId, BTreeMap<String, TickVerdict>> = BTreeMap::new();
+        let base = Instant::now();
+        let mut fault = None;
+        for step in 0..=cfg.silent_streak_samples {
+            fault = watch.confirmed_fault(
+                &cfg,
+                Some(SourceId::Ctp(8766)),
+                &verdicts,
+                &empty,
+                &expected,
+                &local,
+                None,
+                base + Duration::from_secs(step as u64 * 2),
+            );
+        }
+        assert_eq!(fault.as_deref(), Some("active_source_silent"));
+    }
+
+    /// 空仓且没有活动委托时判定集合为空：`.all()` 对空集恒真，
+    /// 不显式判空就会每 20 秒误判一次整源静默。
+    #[test]
+    fn empty_watch_set_never_reports_source_silent() {
+        let cfg = base_cfg();
+        let expected = vec![expectation("fu2701", false, false)];
+        let local = local_dt(2026, 12, 9, 21, 5);
+        let mut watch = RouteWatchState::default();
+        let verdicts: BTreeMap<String, TickVerdict> = BTreeMap::new();
+        let empty: BTreeMap<SourceId, BTreeMap<String, TickVerdict>> = BTreeMap::new();
+        let base = Instant::now();
+        let mut fault = None;
+        for step in 0..=20u64 {
+            fault = watch.confirmed_fault(
+                &cfg,
+                Some(SourceId::Ctp(8766)),
+                &verdicts,
+                &empty,
+                &expected,
+                &local,
+                None,
+                base + Duration::from_secs(step * 2),
+            );
+        }
+        assert!(!watch.source_silent);
+        assert!(fault.is_none());
+    }
+
+    /// 下午盘 13:30 也要进入开盘窗口，且 session 名必须与 09:00 区分开，
+    /// 否则 `note_open_check` 会按 `{日期}-{session}` 去重把告警吞掉。
+    #[test]
+    fn afternoon_open_is_checked_and_named_distinctly() {
+        let local = local_dt(2026, 12, 9, 13, 31);
+        let (session, open_ts) = open_session_bounds(&local).expect("13:30 应进入开盘窗口");
+        assert_eq!(session, "afternoon");
+        assert_eq!(open_ts as i64, local_dt(2026, 12, 9, 13, 30).timestamp());
+        assert!(open_fault_window(&local).is_some());
+        let day = local_dt(2026, 12, 9, 9, 1);
+        assert_eq!(open_session_bounds(&day).map(|row| row.0), Some("day"));
+        assert_ne!(
+            RouteWatchState::session_key(&local),
+            RouteWatchState::session_key(&day)
+        );
+    }
+
+    /// 天勤兜底后，首选 CTP 的哨兵连续 5 次有效 → 必须产出回切，
+    /// 而不是继续停在天勤、把状态显示成 Active。
+    #[test]
+    fn tianqin_failback_switches_back_to_ctp() {
+        let now = Instant::now();
+        let mut evaluator = RouteEvaluator::new(auto_cfg());
+        evaluator.active = Some(SourceId::Tianqin);
+        evaluator.last_from = Some(SourceId::Ctp(8770));
+        evaluator.last_switch_at = Some(now - Duration::from_secs(200));
+        let coverage = Coverage {
+            known: true,
+            tianqin_failback_streak: TIANQIN_FAILBACK_STREAK,
+            ..Coverage::default()
+        };
+        let candidates = vec![Candidate {
+            source: SourceId::Ctp(8770),
+            capability: Capability::Full,
+            connected: true,
+            logged_in: true,
+            eligible: true,
+            reason: String::new(),
+            probe_coverage: None,
+            probe: None,
+        }];
+        let decision = evaluator.observe(&coverage, &candidates, false, now);
+        assert_eq!(decision.switch_to, Some(SourceId::Ctp(8770)));
+        assert_eq!(decision.reason, "tianqin_failback_to_ctp");
+        assert!(!decision.emergency);
+    }
+
+    /// 回切计数只看在交易哨兵：冷门 key 一直没成交也不能把计数器清零，
+    /// 否则主源明明恢复了也永远切不回来。
+    #[test]
+    fn tianqin_failback_streak_ignores_cold_key() {
+        let cfg = base_cfg();
+        let expected = vec![
+            expectation("fu2701", true, false),
+            expectation("MA701", false, true),
+        ];
+        let local = local_dt(2026, 12, 9, 21, 5);
+        let mut watch = RouteWatchState::default();
+        watch.active = Some(SourceId::Tianqin);
+        let active_verdicts: BTreeMap<String, TickVerdict> = BTreeMap::new();
+        let mut backup: BTreeMap<SourceId, BTreeMap<String, TickVerdict>> = BTreeMap::new();
+        let mut sentinel_verdicts = BTreeMap::new();
+        sentinel_verdicts.insert("MA701".to_string(), TickVerdict::Valid);
+        backup.insert(SourceId::Ctp(8770), sentinel_verdicts);
+        let base = Instant::now();
+        for step in 0..TIANQIN_FAILBACK_STREAK {
+            watch.confirmed_fault(
+                &cfg,
+                Some(SourceId::Tianqin),
+                &active_verdicts,
+                &backup,
+                &expected,
+                &local,
+                Some(Duration::from_secs(1)),
+                base + Duration::from_secs(step as u64 * 2),
+            );
+        }
+        assert_eq!(watch.tianqin_failback_streak, TIANQIN_FAILBACK_STREAK);
+    }
+
+    /// 静默护栏必须拦住**非 key** 合约（空仓时开仓候选来自策略订阅，
+    /// `route_key_contracts()` 是空集），但**不能**写进 `was_blocked`——
+    /// 写进去的话切源回 Active 后还要再过 `warmup_ticks` 条 tick 才解冻，
+    /// 等于在开盘静默之后又人为冻一次。
+    #[test]
+    fn silent_guard_blocks_non_key_contracts_without_touching_was_blocked() {
+        let cfg = auto_cfg();
+        let mut inner = RuntimeInner::fresh(cfg.clone(), Some(SourceId::Ctp(8770)));
+        let mut coverage = healthy_coverage();
+        coverage.silent_guard.insert("EB2701".to_string());
+        inner.coverage = coverage;
+        let decision = RouteDecision {
+            state: RouteState::Active,
+            shadow_target: None,
+            switch_to: None,
+            reason: String::new(),
+            emergency: false,
+            blocked: BTreeSet::new(),
+        };
+        let blocks = compute_blocks(&mut inner, &cfg, &decision);
+        assert!(blocks.contains("EB2701"), "{blocks:?}");
+        assert!(inner.was_blocked.is_empty(), "{:?}", inner.was_blocked);
+        assert!(!inner.coverage.blocked.contains("EB2701"));
+    }
+
+    /// 静默恢复后护栏随 `silent_guard` 清空而解除，不残留阻断。
+    #[test]
+    fn silent_guard_clears_when_silence_recovers() {
+        let cfg = auto_cfg();
+        let mut inner = RuntimeInner::fresh(cfg.clone(), Some(SourceId::Ctp(8770)));
+        inner.coverage = healthy_coverage();
+        let decision = RouteDecision {
+            state: RouteState::Active,
+            shadow_target: None,
+            switch_to: None,
+            reason: String::new(),
+            emergency: false,
+            blocked: BTreeSet::new(),
+        };
+        let blocks = compute_blocks(&mut inner, &cfg, &decision);
+        assert!(!blocks.contains("EB2701"));
+    }
+
+    /// observe 模式只做影子观测：天勤回切条件成立也不能填 `switch_to`
+    /// ——漏出去的话 `route_tick` 会真的去 probe 并切源，破坏升级不变性。
+    #[test]
+    fn observe_mode_never_switches_on_tianqin_failback() {
+        let now = Instant::now();
+        let mut evaluator = RouteEvaluator::new(base_cfg());
+        assert_eq!(evaluator.mode, QuoteRouteMode::Observe);
+        evaluator.active = Some(SourceId::Tianqin);
+        evaluator.last_from = Some(SourceId::Ctp(8770));
+        evaluator.last_switch_at = Some(now - Duration::from_secs(200));
+        let coverage = Coverage {
+            known: true,
+            tianqin_failback_streak: TIANQIN_FAILBACK_STREAK,
+            ..Coverage::default()
+        };
+        let candidates = vec![Candidate {
+            source: SourceId::Ctp(8770),
+            capability: Capability::Full,
+            connected: true,
+            logged_in: true,
+            eligible: true,
+            reason: String::new(),
+            probe_coverage: None,
+            probe: None,
+        }];
+        let decision = evaluator.observe(&coverage, &candidates, false, now);
+        assert!(decision.switch_to.is_none(), "observe 模式不得切源");
+        assert_eq!(decision.shadow_target, Some(SourceId::Ctp(8770)));
+    }
+
+    /// 同一次静默会连续返回同一个 fault（2s/轮），每节切源配额只能计一次，
+    /// 否则 2 次额度会在 5 秒预检结束前就烧光。
+    #[test]
+    fn silent_switch_count_counts_once_per_silence_event() {
+        let mut cfg = base_cfg();
+        cfg.silent_switch_max_per_session = 2;
+        let expected = vec![expectation("fu2701", true, true)];
+        let local = local_dt(2026, 12, 9, 21, 5);
+        let mut watch = RouteWatchState::default();
+        let verdicts: BTreeMap<String, TickVerdict> = BTreeMap::new();
+        let empty: BTreeMap<SourceId, BTreeMap<String, TickVerdict>> = BTreeMap::new();
+        let base = Instant::now();
+        let mut seen = 0;
+        for step in 0..=(cfg.silent_streak_samples + 5) {
+            if watch
+                .confirmed_fault(
+                    &cfg,
+                    Some(SourceId::Ctp(8766)),
+                    &verdicts,
+                    &empty,
+                    &expected,
+                    &local,
+                    None,
+                    base + Duration::from_secs(step as u64 * 2),
+                )
+                .is_some()
+            {
+                seen += 1;
+            }
+        }
+        assert!(seen > 1, "持续静默应持续上报故障");
+        assert_eq!(watch.silent_switch_count, 1, "同一次静默只计一次");
     }
 
     fn base_cfg() -> QuoteRouteConfig {
@@ -3840,6 +4478,7 @@ mod tests {
 
         assert_eq!(
             watch.confirmed_fault(
+                &base_cfg(),
                 Some(active),
                 &BTreeMap::new(),
                 &candidates,
@@ -3852,6 +4491,7 @@ mod tests {
         );
         assert_eq!(
             watch.confirmed_fault(
+                &base_cfg(),
                 Some(active),
                 &BTreeMap::new(),
                 &candidates,
@@ -3879,6 +4519,7 @@ mod tests {
 
         assert_eq!(
             watch.confirmed_fault(
+                &base_cfg(),
                 Some(active),
                 &BTreeMap::from([("AO2701".into(), TickVerdict::Silent)]),
                 &candidates,
@@ -3891,6 +4532,7 @@ mod tests {
         );
         assert_eq!(
             watch.confirmed_fault(
+                &base_cfg(),
                 Some(active),
                 &BTreeMap::from([("AO2701".into(), TickVerdict::Silent)]),
                 &candidates,

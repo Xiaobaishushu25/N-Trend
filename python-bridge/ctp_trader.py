@@ -48,7 +48,7 @@ EXCHANGE_PREFIX_MAP = {
     # SHFE (上期所)
     "cu": "SHFE", "al": "SHFE", "zn": "SHFE", "pb": "SHFE", "ni": "SHFE", "sn": "SHFE",
     "au": "SHFE", "ag": "SHFE", "rb": "SHFE", "wr": "SHFE", "hc": "SHFE", "ss": "SHFE",
-    "bu": "SHFE", "ru": "SHFE", "sp": "SHFE", "fu": "SHFE",
+    "bu": "SHFE", "ru": "SHFE", "sp": "SHFE", "fu": "SHFE", "br": "SHFE", "ad": "SHFE",
     # INE (能源中心)
     "sc": "INE", "nr": "INE", "lu": "INE", "bc": "INE", "ec": "INE",
     # DCE (大商所)
@@ -1593,21 +1593,66 @@ class CtpMdManager(mdapi.CThostFtdcMdSpi if mdapi else object):
         state["seq"] = int(tick.get("seq_id", 0) or 0)
         state["count"] = int(state.get("count", 0)) + 1
 
+    def _wire_symbol(self, symbol: str) -> str:
+        """把合约还原成 CTP 标准写法。
+
+        CTP 的 InstrumentID 大小写随交易所而定：郑商所/中金所是大写
+        （MA701、IF2701），上期所/大商所/能源中心/广期所是小写（fu2701、
+        pp2701、sc2701、si2701）。国泰实盘对写法严格校验——写法不对时
+        SubscribeMarketData 照样返回 ErrorID=0，但一个 tick 都不推。
+
+        优先用 OnRspQryInstrument 返回的精确 instrument_id；元数据尚未查到
+        时按交易所前缀推断。混排写法一律不保留。
+        """
+        raw = str(symbol).strip()
+        if not raw:
+            return raw
+        meta = self._meta_for(raw) or {}
+        exact = str(meta.get("instrument_id") or "").strip()
+        if exact:
+            return exact
+        exchange = str(meta.get("exchange_id") or guess_exchange_id(raw)).strip().upper()
+        if exchange in ("CZCE", "CFFEX"):
+            return raw.upper()
+        return raw.lower()
+
     def subscribe(self, symbols: List[str]) -> bool:
         if not symbols:
             return True
         with self.lock:
-            existing = {s.upper() for s in self.subscribed_symbols}
+            current = {s.upper(): s for s in self.subscribed_symbols}
             symbols_to_sub = []
+            stale = []
             skipped = 0
             for raw in symbols:
                 symbol = str(raw).strip()
-                key = symbol.upper()
-                if not symbol or key in existing:
+                if not symbol:
                     skipped += 1
                     continue
-                existing.add(key)
-                symbols_to_sub.append(symbol)
+                wire = self._wire_symbol(symbol)
+                key = wire.upper()
+                old = current.get(key)
+                if old is not None:
+                    if old == wire:
+                        skipped += 1
+                        continue
+                    # 同合约但写法不规范（例如 8770 里残留的 "FU2701"）：
+                    # 先退订旧写法再重订，否则 CTP 侧会留下两条订阅。
+                    # 退订返回码不可预期，失败不阻塞新订阅。
+                    stale.append(old)
+                current[key] = wire
+                symbols_to_sub.append(wire)
+
+            if stale:
+                for s in stale:
+                    self.subscribed_symbols.discard(s)
+                if self.is_logged_in and self.api:
+                    encoded_old = [s.encode("utf-8") for s in stale]
+                    try:
+                        self.api.UnSubscribeMarketData(encoded_old, len(encoded_old))
+                        logger.info(f"[行情订阅] 退订不规范写法 {stale}，将按标准写法重订")
+                    except Exception as exc:  # noqa: BLE001 - 退订失败不应影响订阅
+                        logger.warning(f"[行情订阅] 退订不规范写法失败（忽略）: {exc}")
 
             # subscribe() is the idempotency boundary for every caller: the
             # periodic position reconciliation, trade callback and Rust SSE

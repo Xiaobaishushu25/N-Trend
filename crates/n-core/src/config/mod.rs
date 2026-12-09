@@ -498,6 +498,20 @@ pub struct QuoteRouteConfig {
 
     /// 切换后是否保留旧源全量订阅。
     pub hot_standby: bool,
+
+    /// 静默自证门槛：连续多少次采样「零有效 tick」判为主源停推。
+    ///
+    /// 采样是 2s/次，默认 10 = 20 秒。这个判据**不要求备源反证**——
+    /// 2026-12-09 09:00 主源停推 36 秒，就因为备源被封、没人能给主源定罪，
+    /// 系统一路报平安。
+    pub silent_streak_samples: u32,
+    /// 每个交易节最多触发几次「自证静默 → 切源」，防止在新源上反复震荡。
+    pub silent_switch_max_per_session: u32,
+    /// 天勤兜底后回切首选 CTP 的独立冷却（秒）。
+    ///
+    /// 不复用 `emergency_cooldown_secs`：那一项是防"同源来回切"的，
+    /// 语义不同，混用会让兜底期间的回切被无关的冷却卡住。
+    pub tianqin_failback_cooldown_secs: u64,
 }
 
 impl Default for QuoteRouteConfig {
@@ -523,6 +537,9 @@ impl Default for QuoteRouteConfig {
             emergency_cooldown_secs: 60,
             blacklist_secs: 600,
             hot_standby: false,
+            silent_streak_samples: 10,
+            silent_switch_max_per_session: 2,
+            tianqin_failback_cooldown_secs: 120,
         }
     }
 }
