@@ -2,6 +2,8 @@ import type { ReviewEquityPoint } from '../types/review'
 
 export type EquityMode = 'net_r' | 'net_amount' | 'drawdown'
 export type EquityUnit = 'net_r' | 'net_amount'
+/** `net` 为扣过成本的净额/净R，`gross` 为未扣成本的毛额/毛R。 */
+export type EquityBasis = 'net' | 'gross'
 
 export interface EquityViewPoint {
   event_id: number
@@ -26,11 +28,22 @@ export interface EquityStats {
  * 回撤模式以 0 为初始峰值，所以第一笔亏损就会立刻显示回撤，
  * 与后端 max_drawdown 的口径保持一致。
  */
-export function equityView(points: ReviewEquityPoint[], mode: EquityMode): EquityViewPoint[] {
+export function equityView(
+  points: ReviewEquityPoint[],
+  mode: EquityMode,
+  basis: EquityBasis = 'net',
+): EquityViewPoint[] {
   let peak = 0
   const out: EquityViewPoint[] = []
   for (const point of points) {
-    const equity = mode === 'net_amount' ? point.net_amount : point.net_r
+    const equity =
+      basis === 'gross'
+        ? mode === 'net_amount'
+          ? point.gross_amount
+          : point.gross_r
+        : mode === 'net_amount'
+          ? point.net_amount
+          : point.net_r
     if (equity == null || !Number.isFinite(equity)) continue
     peak = Math.max(peak, equity)
     out.push({

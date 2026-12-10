@@ -4,7 +4,15 @@ import { NButton, NDatePicker, NIcon, NInput, NInputNumber, NSelect } from 'naiv
 import { AdjustmentsHorizontal, RotateClockwise } from '@vicons/tabler'
 import { usePublishedReviewStore } from '../../stores/publishedReview'
 import { useSymbolsStore } from '../../stores/symbols'
-import { defaultReviewFilters, reviewScoreOptions } from '../../utils/reviewFilters'
+import {
+  defaultReviewFilters,
+  normalizeReviewTime,
+  reviewScoreOptions,
+  reviewTimePresetMs,
+  reviewTimePresetRange,
+  reviewTimePresets,
+  type ReviewTimePreset,
+} from '../../utils/reviewFilters'
 import { fmtShortTime } from '../../utils/format'
 import { buildSymbolNameMap } from '../../utils/symbolName'
 import type { RecentOutcomeFilters } from '../../types'
@@ -52,17 +60,10 @@ const timeBoundaryOptions = [
   { label: '[) 前闭后开', value: 'left_closed_right_open' },
   { label: '(] 前开后闭', value: 'left_open_right_closed' },
 ]
-const dayStart = (offset = 0) => {
-  const d = new Date()
-  d.setHours(0, 0, 0, 0)
-  d.setDate(d.getDate() + offset)
-  return d.getTime()
-}
-const timeShortcuts: Record<string, () => [number, number]> = {
-  今天: () => [dayStart(), dayStart(1) - 1000],
-  昨天: () => [dayStart(-1), dayStart() - 1000],
-  近7天: () => [dayStart(-6), dayStart(1) - 1000],
-}
+/** 日期选择器面板里的快捷键与下方快捷按钮共用同一套区间定义。 */
+const timeShortcuts = Object.fromEntries(
+  reviewTimePresets.map((preset) => [preset.label, () => reviewTimePresetMs(preset)]),
+)
 const sortOptions = [
   { label: '时间 ↓', value: 'time_desc' },
   { label: '时间 ↑', value: 'time_asc' },
@@ -98,6 +99,23 @@ const timeRange = computed<[string, string] | null>(() =>
 function changeTimeRange(value: [string, string] | null) {
   apply({ timeStart: value?.[0] || null, timeEnd: value?.[1] || null })
 }
+
+/** 点快捷区间：直接写入解析好的起止时间，并沿用当前区间端点口径。 */
+function applyTimePreset(preset: ReviewTimePreset) {
+  const [start, end] = reviewTimePresetRange(preset)
+  apply({ timeStart: start, timeEnd: end })
+}
+/** 当前时间范围正好等于某个快捷区间时高亮。 */
+const activePreset = computed(() => {
+  const start = normalizeReviewTime(filters.value.timeStart)
+  const end = normalizeReviewTime(filters.value.timeEnd, true)
+  if (!start && !end) return 'all'
+  const hit = reviewTimePresets.find((preset) => {
+    const [presetStart, presetEnd] = reviewTimePresetRange(preset)
+    return presetStart === start && presetEnd === end
+  })
+  return hit?.key ?? ''
+})
 
 let timer: ReturnType<typeof setTimeout> | undefined
 function schedule() {
@@ -363,6 +381,31 @@ onBeforeUnmount(() => {
           @update:value="(value: NonNullable<RecentOutcomeFilters['timeBoundary']>) => apply({ timeBoundary: value })"
         />
       </div>
+      <div class="adv-group">
+        <span class="adv-label">快捷</span>
+        <div class="preset-chips">
+          <button
+            v-for="preset in reviewTimePresets"
+            :key="preset.key"
+            type="button"
+            class="preset-btn"
+            :class="{ 'is-active': activePreset === preset.key }"
+            :title="`${reviewTimePresetRange(preset)[0]} ~ ${reviewTimePresetRange(preset)[1]}`"
+            @click="applyTimePreset(preset)"
+          >
+            {{ preset.label }}
+          </button>
+          <button
+            type="button"
+            class="preset-btn"
+            :class="{ 'is-active': activePreset === 'all' }"
+            title="不限时间"
+            @click="apply({ timeStart: null, timeEnd: null })"
+          >
+            全部
+          </button>
+        </div>
+      </div>
     </div>
 
     <div v-if="hasActive" class="chip-row">
@@ -405,6 +448,34 @@ onBeforeUnmount(() => {
 .adv-label {
   font-size: 11px;
   color: var(--rv-text-3);
+}
+.preset-chips {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  flex-wrap: wrap;
+}
+.preset-btn {
+  border: 1px solid var(--rv-border);
+  background: #ffffff;
+  color: var(--rv-text-2);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 18px;
+  padding: 0 7px;
+  border-radius: 4px;
+  cursor: pointer;
+  transition: all 0.12s ease;
+}
+.preset-btn:hover {
+  border-color: var(--rv-primary-border);
+  color: var(--rv-primary);
+}
+.preset-btn.is-active {
+  border-color: var(--rv-primary-border);
+  background: var(--rv-primary-weak);
+  color: var(--rv-primary);
+  font-weight: 600;
 }
 .filter-sep {
   font-size: 11px;

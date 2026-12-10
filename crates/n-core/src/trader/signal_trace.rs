@@ -223,7 +223,11 @@ struct Classification {
     reason_text: String,
     reason_source: &'static str,
     condition: Option<ConditionLite>,
+    /// 代表性成交：同一信号里平仓时间最晚的一笔，仅用于展示开平时间、出场原因等。
     trade: Option<TradeLite>,
+    /// 该信号的全部成交腿，按平仓时间升序。分批止盈/分批止损时一个信号会有多笔成交，
+    /// 金额与 R 必须按腿合计；只取最后一笔会把先平掉的止盈腿丢掉。
+    legs: Vec<TradeLite>,
     position: Option<PositionLite>,
     decision: Option<DecisionLite>,
     entry_decision: Option<EntryDecisionLite>,
@@ -231,14 +235,25 @@ struct Classification {
 
 impl Classification {
     fn r_multiple(&self) -> Option<f64> {
-        self.trade
+        if !self.legs.is_empty() {
+            return Some(self.legs.iter().map(|leg| leg.r_multiple).sum());
+        }
+        self.position
             .as_ref()
-            .map(|trade| trade.r_multiple)
-            .or_else(|| {
-                self.position
-                    .as_ref()
-                    .and_then(|position| position.r_multiple)
-            })
+            .and_then(|position| position.r_multiple)
+    }
+
+    /// 按腿合计的成交金额；实盘盈亏口径与「实盘」页的累计一致。
+    fn net_amount(&self, symbol: &str, direction: &str) -> Option<f64> {
+        if self.legs.is_empty() {
+            return None;
+        }
+        let total: f64 = self
+            .legs
+            .iter()
+            .map(|leg| trade_pnl_amount(leg, self.condition.as_ref(), symbol, direction))
+            .sum();
+        total.is_finite().then_some(total)
     }
 }
 
@@ -562,15 +577,16 @@ pub(crate) async fn signal_trace_overview(
             } else {
                 Some(trade.exit_reason.clone())
             };
-            net_r = Some(trade.r_multiple).filter(|v| v.is_finite());
-            let amount = trade_pnl_amount(
-                trade,
-                class.condition.as_ref(),
-                &signal.symbol,
-                &signal.direction,
-            );
-            net_amount = Some(amount).filter(|v| v.is_finite());
-            bars_held = trade.bars_held;
+            // 分批平仓时一个信号会有多条成交腿，R 与金额都按腿合计，
+            // 否则会漏掉先平掉的止盈腿，累计盈亏会系统性偏负。
+            net_r = class.r_multiple().filter(|v| v.is_finite());
+            net_amount = class.net_amount(&signal.symbol, &signal.direction);
+            bars_held = class
+                .legs
+                .iter()
+                .map(|leg| leg.bars_held)
+                .max()
+                .unwrap_or(trade.bars_held);
         } else if let Some(pos) = &class.position {
             entry_ts = Some(pos.open_ts.clone());
             bars_held = pos.bars_held;
@@ -614,6 +630,10 @@ pub(crate) async fn signal_trace_overview(
         });
     }
 
+    // 毛额先落 gross_amount；随后按账户真实手续费把净额扣到 net_amount，
+    // 两条曲线（毛/净）都由 equity() 分别累计得到。
+    apply_instance_fees(manager, meta.id, &mut rows).await;
+
     let overview = crate::review::query::statistics(&rows);
     let equity = crate::review::query::equity(&rows, 500);
     let mut dims: Vec<&str> = vec!["symbol", "hour", "direction", "exit_reason"];
@@ -640,6 +660,60 @@ pub(crate) async fn signal_trace_overview(
         equity,
         groups,
     })
+}
+
+/// 把账户真实手续费折进每笔结算：`trader_equity.fees` 是券商回报的**当日累计**手续费，
+/// 每个交易日结算后归零，所以只能按交易日取增量，再按平仓时间切给对应的信号。
+/// 折算后 `gross_amount` 保持毛额、`net_amount` 变成“毛额 − 手续费”，
+/// 前端据此在同一张图里画毛/净两条累计曲线。
+async fn apply_instance_fees(manager: &InstanceManager, instance_id: &str, rows: &mut [ReviewSummary]) {
+    let mut points: Vec<(usize, i64)> = rows
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| r.state == "closed" && r.net_amount.is_some())
+        .filter_map(|(index, r)| {
+            parse_shanghai(r.exit_ts.as_deref()?).map(|epoch| (index, epoch))
+        })
+        .collect();
+    if points.is_empty() {
+        return;
+    }
+    let samples = match manager.equity_fee_samples(instance_id).await {
+        Ok(samples) if !samples.is_empty() => samples,
+        _ => return,
+    };
+    points.sort_by_key(|(_, epoch)| *epoch);
+    for (index, charged) in fee_increments(&points, &samples) {
+        if let Some(gross) = rows[index].gross_amount {
+            rows[index].net_amount = Some(gross - charged);
+        }
+    }
+}
+
+/// 把“按交易日累计、结算后归零”的手续费样本折算成每个结算时点的增量。
+/// `points` 必须按时间升序；同一天取差值，跨日直接取当日累计（日初为 0）。
+fn fee_increments(points: &[(usize, i64)], samples: &[(i64, f64, String)]) -> Vec<(usize, f64)> {
+    let mut out = Vec::with_capacity(points.len());
+    let mut cursor = 0usize;
+    let mut previous: Option<(&str, f64)> = None;
+    for (index, epoch) in points {
+        while cursor < samples.len() && samples[cursor].0 <= *epoch {
+            cursor += 1;
+        }
+        // 早于第一条采样时不扣费，避免把未来的样本当成已发生的手续费。
+        let Some((_, fee, day)) = cursor.checked_sub(1).map(|index| &samples[index]) else {
+            continue;
+        };
+        let charged = match &previous {
+            Some((previous_day, previous_fee)) if *previous_day == day.as_str() => {
+                (*fee - previous_fee).max(0.0)
+            }
+            _ => fee.max(0.0),
+        };
+        previous = Some((day.as_str(), *fee));
+        out.push((*index, charged));
+    }
+    out
 }
 
 async fn sorted_runtimes(manager: &InstanceManager) -> Vec<Arc<InstanceRuntime>> {
@@ -1052,7 +1126,8 @@ fn classify(
         )),
     );
 
-    let trade = pick_trade(&trades);
+    let legs = trade_legs(&trades);
+    let trade = legs.last().cloned();
     let position = pick_position(&positions);
     let condition = pick_condition(&conditions, trade.as_ref(), position.as_ref());
     let entry_decision = condition
@@ -1067,6 +1142,7 @@ fn classify(
             reason_source: "trade",
             condition,
             trade: Some(trade),
+            legs,
             position,
             decision,
             entry_decision,
@@ -1080,6 +1156,7 @@ fn classify(
             reason_source: "position",
             condition,
             trade: None,
+            legs: Vec::new(),
             position: Some(position.clone()),
             decision,
             entry_decision,
@@ -1119,6 +1196,7 @@ fn classify(
             reason_source,
             condition: Some(condition),
             trade: None,
+            legs: Vec::new(),
             position,
             decision,
             entry_decision,
@@ -1141,6 +1219,7 @@ fn classify(
             reason_source: "decision",
             condition: None,
             trade: None,
+            legs: Vec::new(),
             position,
             decision: Some(decision),
             entry_decision,
@@ -1155,17 +1234,20 @@ fn classify(
         reason_source: "inferred",
         condition: None,
         trade: None,
+        legs: Vec::new(),
         position,
         decision: None,
         entry_decision: None,
     }
 }
 
-fn pick_trade(trades: &[TradeLite]) -> Option<TradeLite> {
-    trades
-        .iter()
-        .max_by(|left, right| (&left.exit_ts, &left.open_ts).cmp(&(&right.exit_ts, &right.open_ts)))
-        .cloned()
+/// 同一信号的全部成交腿，按 (平仓时间, 开仓时间) 升序。
+fn trade_legs(trades: &[TradeLite]) -> Vec<TradeLite> {
+    let mut legs = trades.to_vec();
+    legs.sort_by(|left, right| {
+        (&left.exit_ts, &left.open_ts).cmp(&(&right.exit_ts, &right.open_ts))
+    });
+    legs
 }
 
 fn pick_position(positions: &[PositionLite]) -> Option<PositionLite> {
@@ -1369,20 +1451,31 @@ fn trace_one(
     let exit_price = trade
         .map(|trade| trade.exit_price)
         .or_else(|| position.and_then(|position| position.exit_price));
-    let volume = trade
-        .map(|trade| trade.volume)
-        .or_else(|| position.map(|position| position.volume))
-        .or_else(|| condition.map(|condition| condition.volume));
+    // 同一信号可能分批成交，手数/点数/金额都按成交腿合计。
+    let volume = if class.legs.is_empty() {
+        trade
+            .map(|trade| trade.volume)
+            .or_else(|| position.map(|position| position.volume))
+            .or_else(|| condition.map(|condition| condition.volume))
+    } else {
+        Some(class.legs.iter().map(|leg| leg.volume).sum())
+    };
     let r_multiple = class.r_multiple();
-    let pnl_points = trade
-        .map(|trade| trade.pnl_points)
-        .or_else(|| position.and_then(|position| position.pnl_points));
-    let pnl_amount = trade.map(|trade| {
-        trade_pnl_amount(trade, condition, &signal.symbol, &signal.direction)
-    });
-    let bars_held = trade
-        .map(|trade| trade.bars_held)
-        .or_else(|| position.map(|position| position.bars_held));
+    let pnl_points = if class.legs.is_empty() {
+        trade
+            .map(|trade| trade.pnl_points)
+            .or_else(|| position.and_then(|position| position.pnl_points))
+    } else {
+        Some(class.legs.iter().map(|leg| leg.pnl_points).sum())
+    };
+    let pnl_amount = class.net_amount(&signal.symbol, &signal.direction);
+    let bars_held = if class.legs.is_empty() {
+        trade
+            .map(|trade| trade.bars_held)
+            .or_else(|| position.map(|position| position.bars_held))
+    } else {
+        Some(class.legs.iter().map(|leg| leg.bars_held).max().unwrap_or(0))
+    };
     let exit_reason = trade
         .map(|trade| trade.exit_reason.clone())
         .or_else(|| position.and_then(|position| position.exit_reason.clone()));
@@ -1966,6 +2059,70 @@ mod tests {
             trace.evidence.get("trade_id").and_then(Value::as_str),
             Some("t1")
         );
+    }
+
+    #[test]
+    fn split_exit_legs_are_all_counted() {
+        // 分批止盈：第一腿 1R 止盈 +100（先平），第二腿移动止损 -500（后平）。
+        // 修复前只取平仓时间最晚的一腿，会把已经落袋的止盈腿整段丢掉。
+        let mut first = trade(7, "c1");
+        first.id = "t1".into();
+        first.realized_pnl_pts = 10.0;
+        first.realized_pnl_amount = 100.0;
+        first.r_multiple = 1.0;
+        first.exit_reason = "target_1r".into();
+        first.exit_ts = "2026-11-01 11:00:00".into();
+        let mut second = trade(7, "c1");
+        second.id = "t2".into();
+        second.realized_pnl_pts = -50.0;
+        second.realized_pnl_amount = -500.0;
+        second.r_multiple = -5.0;
+        second.exit_reason = "stop".into();
+        second.exit_ts = "2026-11-01 14:00:00".into();
+
+        let index = build_index(source(
+            vec![condition("c1", 7, ConditionState::Closed)],
+            vec![first, second],
+            vec![],
+            HashMap::new(),
+            HashMap::new(),
+        ));
+        let trace = trace_one(&index, meta(0), &signal(7, Some(3.2)), 0);
+        assert_eq!(trace.pnl_amount, Some(-400.0));
+        assert_eq!(trace.pnl_points, Some(-40.0));
+        assert_eq!(trace.r_multiple, Some(-4.0));
+        assert_eq!(trace.volume, Some(2));
+        assert_eq!(trace.trade_count, 2);
+        // 展示仍用最后一腿：出场原因、平仓时间取最晚的一笔。
+        assert_eq!(trace.exit_reason.as_deref(), Some("stop"));
+        assert_eq!(trace.closed_at.as_deref(), Some("2026-11-01 14:00:00"));
+
+        let aggregate = summarize(&index, meta(0), &[signal(7, Some(3.2))], 0);
+        assert_eq!(aggregate.opened, 1);
+        assert_eq!(aggregate.total_r, Some(-4.0));
+        assert_eq!(aggregate.avg_r, Some(-4.0));
+    }
+
+    #[test]
+    fn fee_increments_follow_daily_reset() {
+        // 券商回报的累计手续费每日结算后归零：同日取差值，跨日取当日累计。
+        let samples = vec![
+            (100, 10.0, "20260101".to_owned()),
+            (200, 25.0, "20260101".to_owned()),
+            (300, 0.0, "20260102".to_owned()),
+            (400, 8.0, "20260102".to_owned()),
+        ];
+        let points = vec![(0usize, 150), (1, 250), (2, 350), (3, 450)];
+        assert_eq!(
+            fee_increments(&points, &samples),
+            vec![(0, 10.0), (1, 15.0), (2, 0.0), (3, 8.0)]
+        );
+        // 分笔落在同一样本区间内时不再重复扣费。
+        let points = vec![(0usize, 120), (1, 180)];
+        assert_eq!(fee_increments(&points, &samples), vec![(0, 10.0), (1, 0.0)]);
+        // 样本缺失时该笔不扣（返回项少于点数）。
+        let points = vec![(0usize, 50)];
+        assert!(fee_increments(&points, &samples).is_empty());
     }
 
     #[test]

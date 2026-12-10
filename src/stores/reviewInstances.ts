@@ -47,6 +47,17 @@ function loadSavedOrder(): string[] {
   }
 }
 
+/** 绩效总览当前视角：记住上次选中的实例（空串表示基准回放）。 */
+const PERSPECTIVE_STORAGE_KEY = 'ntrend.review.instancePerspective.v1'
+function loadSavedPerspective(): string {
+  try {
+    const saved = localStorage.getItem(PERSPECTIVE_STORAGE_KEY)
+    return typeof saved === 'string' ? saved : ''
+  } catch {
+    return ''
+  }
+}
+
 export const useReviewInstancesStore = defineStore('review-instances', {
   state: () => ({
     briefs: {} as Record<number, ReviewInstanceBrief[]>,
@@ -55,6 +66,8 @@ export const useReviewInstancesStore = defineStore('review-instances', {
     briefsLoading: false,
     briefsError: '',
     instanceOrder: loadSavedOrder(),
+    /** 绩效总览当前视角的实例 id；空串为基准回放。 */
+    perspective: loadSavedPerspective(),
 
     details: {} as Record<number, ReviewSignalInstances>,
     detailAt: {} as Record<number, number>,
@@ -101,6 +114,16 @@ export const useReviewInstancesStore = defineStore('review-instances', {
     },
   },
   actions: {
+    /** 记住绩效总览的视角；空串表示基准回放，直接清掉存储。 */
+    setPerspective(instanceId: string) {
+      this.perspective = instanceId || ''
+      try {
+        if (this.perspective) localStorage.setItem(PERSPECTIVE_STORAGE_KEY, this.perspective)
+        else localStorage.removeItem(PERSPECTIVE_STORAGE_KEY)
+      } catch {
+        // ignore storage error
+      }
+    },
     setInstanceOrder(order: string[]) {
       this.instanceOrder = [...order]
       try {

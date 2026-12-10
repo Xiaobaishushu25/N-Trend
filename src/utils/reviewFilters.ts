@@ -17,6 +17,90 @@ export function normalizeReviewTime(value: string | null | undefined, end = fals
   if (/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$/.test(text)) return `${text}:${end ? '59' : '00'}`
   return /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(text) ? text : null
 }
+
+/** 本地时间的 yyyy-MM-dd HH:mm:ss，与筛选器提交格式一致。 */
+export function fmtReviewDateTime(date: Date): string {
+  const pad = (value: number) => String(value).padStart(2, '0')
+  return (
+    `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}` +
+    ` ${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`
+  )
+}
+
+function startOfDay(date = new Date()): Date {
+  const next = new Date(date)
+  next.setHours(0, 0, 0, 0)
+  return next
+}
+
+function endOfDay(date = new Date()): Date {
+  const next = new Date(date)
+  next.setHours(23, 59, 59, 0)
+  return next
+}
+
+function shiftDays(days: number): Date {
+  const next = startOfDay()
+  next.setDate(next.getDate() + days)
+  return next
+}
+
+/** 往前推 N 个自然月；月末超出时退到当月最后一天，避免 3-31 变成 3-03。 */
+function shiftMonths(months: number): Date {
+  const today = startOfDay()
+  const day = today.getDate()
+  const target = new Date(today.getFullYear(), today.getMonth() - months, 1, 0, 0, 0, 0)
+  const lastDay = new Date(target.getFullYear(), target.getMonth() + 1, 0).getDate()
+  target.setDate(Math.min(day, lastDay))
+  return target
+}
+
+/** 本周一 00:00（周一为一周起点）。 */
+function startOfWeek(): Date {
+  const today = startOfDay()
+  const weekday = (today.getDay() + 6) % 7
+  today.setDate(today.getDate() - weekday)
+  return today
+}
+
+export interface ReviewTimePreset {
+  key: string
+  label: string
+  /** 左闭右闭的本地时间区间，结束点固定到今天收盘。 */
+  range: () => [Date, Date]
+}
+
+/** 复盘时间快捷区间：区间右端统一到今天 23:59:59。 */
+export const reviewTimePresets: ReviewTimePreset[] = [
+  { key: 'today', label: '今天', range: () => [startOfDay(), endOfDay()] },
+  { key: 'yesterday', label: '昨天', range: () => [shiftDays(-1), endOfDay(shiftDays(-1))] },
+  { key: 'week', label: '本周', range: () => [startOfWeek(), endOfDay()] },
+  { key: 'last_week', label: '近一周', range: () => [shiftDays(-6), endOfDay()] },
+  {
+    key: 'month',
+    label: '本月',
+    range: () => {
+      const first = startOfDay()
+      first.setDate(1)
+      return [first, endOfDay()]
+    },
+  },
+  { key: 'last_month', label: '近一月', range: () => [shiftMonths(1), endOfDay()] },
+  { key: 'last_quarter', label: '近三月', range: () => [shiftMonths(3), endOfDay()] },
+  { key: 'last_half_year', label: '近半年', range: () => [shiftMonths(6), endOfDay()] },
+]
+
+/** 取快捷区间的毫秒端点，供日期选择器 shortcuts 使用。 */
+export function reviewTimePresetMs(preset: ReviewTimePreset): [number, number] {
+  const [start, end] = preset.range()
+  return [start.getTime(), end.getTime()]
+}
+
+/** 取快捷区间的字符串端点，供筛选器直接写入。 */
+export function reviewTimePresetRange(preset: ReviewTimePreset): [string, string] {
+  const [start, end] = preset.range()
+  return [fmtReviewDateTime(start), fmtReviewDateTime(end)]
+}
 export function defaultReviewFilters(): RecentOutcomeFilters {
   return { symbol: '', symbols: [], version: null, direction: null, level: null, grade: null, outcome: null,
     states: [], outcomes: [], exitReasons: [], terminalReasons: [],

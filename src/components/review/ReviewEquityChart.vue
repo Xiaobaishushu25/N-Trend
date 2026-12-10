@@ -12,7 +12,8 @@ const props = defineProps<{
   loading?: boolean
 }>()
 
-const mode = ref<ChartMode>('symbol_pnl')
+/** 默认落在「净金额」：这是复盘里最常看的累计盈亏口径。 */
+const mode = ref<ChartMode>('net_amount')
 const metric = computed<EquityMode>(() =>
   mode.value === 'net_amount' || mode.value === 'drawdown' ? mode.value : 'net_r',
 )
@@ -24,6 +25,21 @@ const HEIGHT = 212
 const PAD = { left: 46, right: 14, top: 14, bottom: 22 }
 
 const series = computed(() => equityView(props.points, metric.value))
+/** 毛曲线：未扣成本的同口径累计，与净曲线并排画在同一张图里。 */
+const grossSeries = computed(() => equityView(props.points, metric.value, 'gross'))
+const dual = computed(() => {
+  if (metric.value === 'drawdown') return false
+  const gross = grossSeries.value
+  if (gross.length !== series.value.length || !gross.length) return false
+  return gross.some((point, index) => Math.abs(point.value - series.value[index].value) > 1e-6)
+})
+/** 毛 − 净的差即累计成本（实盘为手续费）。 */
+const costTotal = computed(() => {
+  if (!dual.value) return 0
+  const gross = grossSeries.value[grossSeries.value.length - 1]?.value ?? 0
+  const net = series.value[series.value.length - 1]?.value ?? 0
+  return gross - net
+})
 const unit = computed<EquityUnit>(() => (metric.value === 'net_amount' ? 'net_amount' : 'net_r'))
 const stats = computed(() => equityStats(props.points, unit.value))
 const months = computed(() => monthlyPnl(props.points, unit.value))
@@ -53,8 +69,11 @@ const innerH = HEIGHT - PAD.top - PAD.bottom
 
 const range = computed(() => {
   if (!series.value.length) return { min: -1, max: 1 }
-  const min = Math.min(0, ...series.value.map((point) => point.value))
-  const max = Math.max(0, ...series.value.map((point) => point.value))
+  const values = dual.value
+    ? [...series.value.map((point) => point.value), ...grossSeries.value.map((point) => point.value)]
+    : series.value.map((point) => point.value)
+  const min = Math.min(0, ...values)
+  const max = Math.max(0, ...values)
   if (Math.abs(max - min) < 1e-9) {
     return { min: -1, max: 1 }
   }
@@ -77,6 +96,12 @@ const zeroY = computed(() => yAt(0))
 
 const linePath = computed(() =>
   series.value.map((point, index) => `${index ? 'L' : 'M'}${xAt(index).toFixed(2)},${yAt(point.value).toFixed(2)}`).join(' '),
+)
+/** 毛曲线用同一组 x 坐标，保证两条线严格对齐。 */
+const grossPath = computed(() =>
+  dual.value
+    ? grossSeries.value.map((point, index) => `${index ? 'L' : 'M'}${xAt(index).toFixed(2)},${yAt(point.value).toFixed(2)}`).join(' ')
+    : '',
 )
 const areaPath = computed(() => {
   if (!series.value.length) return ''
@@ -111,6 +136,7 @@ const hoverPoint = computed(() => {
   if (!point) return null
   return { ...point, x: xAt(hover.value), y: yAt(point.value) }
 })
+const hoverGross = computed(() => (dual.value ? grossSeries.value[hover.value ?? -1] ?? null : null))
 
 const subtitle = computed(() => {
   const prefix = props.isInstance ? '实盘成交' : '基准回放'
@@ -120,6 +146,13 @@ const subtitle = computed(() => {
     ? `从历史峰值回落 · ${series.value.length} 个结算点`
     : `${prefix}按平仓时间累计 · ${series.value.length} 个结算点`
 })
+const costLabel = computed(() => (props.isInstance ? '手续费' : '成本'))
+/** 图例：实线净、虚线毛，两者之差就是手续费/成本。 */
+const legend = computed(() =>
+  dual.value
+    ? { net: `${props.isInstance ? '净盈亏' : '净额'}（已扣${costLabel.value}）`, gross: `毛${props.isInstance ? '盈亏' : '额'}（未扣）` }
+    : null,
+)
 
 function onMove(event: MouseEvent) {
   if (!series.value.length) return
@@ -151,14 +184,18 @@ onBeforeUnmount(() => observer?.disconnect())
       <div class="equity-title">
         <span class="rv-card-title">{{ mode === 'symbol_pnl' ? '品种盈亏贡献' : mode === 'monthly' ? '月度盈亏分布' : props.isInstance ? '实盘累计盈亏曲线' : '基准累计盈亏曲线' }}</span>
         <span class="rv-card-sub">{{ subtitle }}</span>
+        <span v-if="legend" class="equity-legend rv-num">
+          <i class="lg-line lg-net" />{{ legend.net }}
+          <i class="lg-line lg-gross" />{{ legend.gross }}
+        </span>
       </div>
       <div class="equity-side">
         <span v-if="last && mode !== 'symbol_pnl' && mode !== 'monthly'" class="equity-last rv-num" :class="lastClass">{{ fmtValue(last.value) }}</span>
         <div class="seg">
+          <button type="button" :class="{ active: mode === 'net_amount' }" @click="mode = 'net_amount'">净金额</button>
           <button type="button" :class="{ active: mode === 'symbol_pnl' }" @click="mode = 'symbol_pnl'">品种贡献</button>
           <button type="button" :class="{ active: mode === 'monthly' }" @click="mode = 'monthly'">月度</button>
           <button type="button" :class="{ active: mode === 'net_r' }" @click="mode = 'net_r'">净R曲线</button>
-          <button type="button" :class="{ active: mode === 'net_amount' }" @click="mode = 'net_amount'">净金额</button>
           <button
             type="button"
             title="从历史峰值回落；0 表示仍在历史新高"
@@ -240,9 +277,11 @@ onBeforeUnmount(() => observer?.disconnect())
             :d="areaPath"
             :fill="metric === 'drawdown' ? 'url(#rv-drawdown-fill)' : 'url(#rv-equity-fill)'"
           />
+          <path v-if="grossPath" class="line-gross" :d="grossPath" />
           <path class="line" :class="{ 'line-dd': metric === 'drawdown' }" :d="linePath" />
           <template v-if="hoverPoint">
             <line class="cross" :x1="hoverPoint.x" :x2="hoverPoint.x" :y1="PAD.top" :y2="HEIGHT - PAD.bottom" />
+            <circle v-if="hoverGross" class="dot dot-gross" :cx="hoverPoint.x" :cy="yAt(hoverGross.value)" r="3" />
             <circle class="dot" :class="{ 'dot-dd': metric === 'drawdown' }" :cx="hoverPoint.x" :cy="hoverPoint.y" r="3.5" />
           </template>
           <circle
@@ -263,6 +302,7 @@ onBeforeUnmount(() => observer?.disconnect())
           <div class="tooltip-time">{{ hoverPoint.ts }}</div>
           <div class="tooltip-value" :class="metric === 'drawdown' ? 'rv-warn' : `rv-${pnlTone(hoverPoint.value)}`">{{ fmtValue(hoverPoint.value) }}</div>
           <div v-if="metric === 'drawdown'" class="tooltip-sub">权益 {{ fmtR(hoverPoint.equity) }}</div>
+          <div v-else-if="hoverGross" class="tooltip-sub">毛 {{ fmtValue(hoverGross.value) }}</div>
           <div class="tooltip-id">#{{ hoverPoint.event_id }}</div>
         </div>
       </div>
@@ -270,6 +310,7 @@ onBeforeUnmount(() => observer?.disconnect())
         <span>峰值 <b :class="`rv-${pnlTone(stats.peak)}`">{{ fmtStat(stats.peak) }}</b></span>
         <span>{{ metric === 'drawdown' ? '权益' : '当前' }} <b :class="`rv-${pnlTone(stats.final)}`">{{ fmtStat(stats.final) }}</b></span>
         <span>最大回撤 <b class="rv-down">{{ stats.maxDrawdown > 1e-9 ? fmtStat(-stats.maxDrawdown) : '—' }}</b></span>
+        <span v-if="dual">累计{{ costLabel }} <b class="rv-warn">{{ fmtStat(Math.abs(costTotal)) }}</b></span>
         <span v-if="stats.peak <= 1e-9 && stats.final < -1e-9" class="foot-note">全程未回到 0 以上</span>
         <span v-if="monthNote" class="foot-sub">{{ monthNote }}</span>
       </div>
@@ -285,9 +326,10 @@ onBeforeUnmount(() => observer?.disconnect())
 }
 .equity-head {
   display: flex;
+  flex-wrap: wrap;
   align-items: flex-start;
   justify-content: space-between;
-  gap: 12px;
+  gap: 8px 12px;
   padding: 12px 16px 8px;
   flex: none;
 }
@@ -360,6 +402,43 @@ onBeforeUnmount(() => observer?.disconnect())
 }
 .line-dd {
   stroke: var(--rv-warn);
+}
+/* 毛曲线：同口径未扣成本，用灰色虚线压在净曲线后面。 */
+.line-gross {
+  fill: none;
+  stroke: #94a3b8;
+  stroke-width: 1.4;
+  stroke-dasharray: 4 3;
+  stroke-linejoin: round;
+  stroke-linecap: round;
+}
+.dot-gross {
+  fill: #94a3b8;
+  stroke: #fff;
+  stroke-width: 1.2;
+}
+.equity-legend {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  margin-left: 10px;
+  color: var(--rv-text-3);
+  font-size: 10.5px;
+  white-space: nowrap;
+}
+.lg-line {
+  display: inline-block;
+  width: 14px;
+  height: 0;
+  border-top-width: 2px;
+  border-top-style: solid;
+}
+.lg-net {
+  border-top-color: #1d4ed8;
+}
+.lg-gross {
+  border-top-color: #94a3b8;
+  border-top-style: dashed;
 }
 .cross {
   stroke: #cbd5e1;

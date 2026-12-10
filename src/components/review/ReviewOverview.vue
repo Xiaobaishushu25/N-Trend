@@ -30,7 +30,8 @@ const dimensions = REVIEW_GROUP_DIMENSIONS.map((item) => ({ ...item }))
 
 const dimension = ref('symbol')
 const distMode = ref<'exit' | 'block' | 'band'>('exit')
-const selectedInstanceId = ref('')
+/** 视角随实例记忆：上次选中的实例（或基准回放）下次打开自动还原。 */
+const selectedInstanceId = ref(instances.perspective)
 const extraGroups = ref<Record<string, ReviewGroup[]>>({})
 const extraLoading = ref(false)
 const extraError = ref('')
@@ -183,6 +184,21 @@ watch(
 function selectPerspective(instanceId: string) {
   selectedInstanceId.value = selectedInstanceId.value === instanceId ? '' : instanceId
 }
+
+watch(selectedInstanceId, (instanceId) => instances.setPerspective(instanceId))
+
+/** 存储里记着的实例可能已被删除：实例榜加载后校验一次，不存在就退回基准回放。 */
+watch(
+  () => instances.summary,
+  (summary) => {
+    if (!summary?.available || !summary.instances.length) return
+    const saved = selectedInstanceId.value
+    if (saved && !summary.instances.some((item) => item.instance_id === saved)) {
+      selectedInstanceId.value = ''
+    }
+  },
+  { immediate: true },
+)
 
 watch(
   () => published.currentSnapshotId,

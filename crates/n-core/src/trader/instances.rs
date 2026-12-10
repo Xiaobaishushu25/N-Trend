@@ -5,6 +5,7 @@ use crate::{
     storage::repo,
 };
 use anyhow::{ensure, Context, Result};
+use futures_util::TryStreamExt;
 use n_protocol::review::{
     ReviewInstanceBatchResponse, ReviewInstanceOverviewResponse, ReviewInstanceSummaryResponse,
     ReviewSignalInstances, SignalRef,
@@ -464,6 +465,20 @@ impl InstanceManager {
             refresh,
         )
         .await
+    }
+    /// 账户真实手续费样本：`trader_equity.fees` 是券商回报的当日累计手续费，
+    /// 每交易日结算后归零，所以只能按交易日做增量。
+    pub(crate) async fn equity_fee_samples(&self, id: &str) -> Result<Vec<(i64, f64, String)>> {
+        let mut samples = sea_orm::sqlx::query_as::<_, (i64, f64, Option<String>)>(
+            "SELECT timestamp,fees,trading_day FROM trader_equity WHERE instance_id=? AND fees IS NOT NULL ORDER BY timestamp",
+        )
+        .bind(id)
+        .fetch(self.db.get_sqlite_connection_pool());
+        let mut out = Vec::new();
+        while let Some((timestamp, fees, day)) = samples.try_next().await? {
+            out.push((timestamp, fees, day.unwrap_or_default()));
+        }
+        Ok(out)
     }
     /// 任一实例已开仓或持仓的信号 event_id 集合（只读、复用缓存索引）。
     pub async fn triggered_event_ids(&self, refresh: bool) -> Result<Vec<i64>> {
