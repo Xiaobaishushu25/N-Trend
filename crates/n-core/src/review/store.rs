@@ -25,6 +25,57 @@ pub(crate) fn now() -> String {
     Utc::now().to_rfc3339()
 }
 
+fn stage_result(job_id: &str, event_id: i64, result_version: &str) -> Statement {
+    sql(
+        "INSERT INTO review_staging(job_id,event_id,result_version) VALUES (?,?,?)
+         ON CONFLICT(job_id,event_id) DO UPDATE SET result_version=excluded.result_version",
+        vec![job_id.into(), event_id.into(), result_version.into()],
+    )
+}
+
+fn sqlite_write_contended(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        let Some(sea_orm::sqlx::Error::Database(error)) =
+            cause.downcast_ref::<sea_orm::sqlx::Error>()
+        else {
+            return false;
+        };
+        // The low byte is the primary result code, including for BUSY_SNAPSHOT (517).
+        error
+            .code()
+            .and_then(|code| code.parse::<u32>().ok())
+            .is_some_and(|code| matches!(code & 0xff, 5 | 6))
+    })
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn wal_snapshot_lock_is_retryable() {
+    let path = std::env::temp_dir().join(format!("ntrend-review-{}.sqlite", uuid::Uuid::new_v4()));
+    let db = crate::storage::connect(&path).await.unwrap();
+    let stale = db.begin().await.unwrap();
+    stale
+        .query_one(sql("SELECT revision FROM review_state WHERE id=1", vec![]))
+        .await
+        .unwrap()
+        .unwrap();
+    let bump = || {
+        sql(
+            "UPDATE review_state SET revision=revision+1 WHERE id=1",
+            vec![],
+        )
+    };
+    db.execute(bump()).await.unwrap();
+    let error = stale.execute(bump()).await.unwrap_err();
+    assert!(error.to_string().contains("517"));
+    assert!(sqlite_write_contended(&error.into()));
+    stale.rollback().await.unwrap();
+    db.execute(bump()).await.unwrap();
+    assert_eq!(revision(&db).await.unwrap(), 2);
+    db.close().await.unwrap();
+    let _ = std::fs::remove_file(path);
+}
+
 fn implementation_version() -> String {
     let mut hash = blake3::Hasher::new();
     for source in [
@@ -360,9 +411,18 @@ impl ReviewEngine {
             updated_at: now(),
             revision: None,
         };
-        let tx = self.db.begin().await?;
         let calendar = CalendarInput::current();
         let calendar_version = calendar.version();
+        let calendar_json = serde_json::to_string(&calendar)?;
+        let job_json = serde_json::to_string(&job)?;
+        let implementation = implementation_version();
+        let tx = self.db.begin().await?;
+        // Reserve the writer before reading the queue count and dirty revisions.
+        tx.execute(sql(
+            "INSERT INTO review_calendars(version,json) VALUES (?,?) ON CONFLICT(version) DO UPDATE SET json=excluded.json",
+            vec![calendar_version.clone().into(), calendar_json.into()],
+        ))
+        .await?;
         let waiting = tx
             .query_one(sql(
                 "SELECT count(*) AS n FROM review_jobs WHERE status IN ('queued','running')",
@@ -375,19 +435,11 @@ impl ReviewEngine {
             return Err(super::error("QUEUE_FULL", "review queue full"));
         }
         tx.execute(sql(
-            "INSERT INTO review_calendars(version,json) VALUES (?,?) ON CONFLICT(version) DO UPDATE SET json=excluded.json",
-            vec![
-                calendar_version.clone().into(),
-                serde_json::to_string(&calendar)?.into(),
-            ],
-        ))
-        .await?;
-        tx.execute(sql(
             "INSERT INTO review_jobs(id,status,data,calendar_json,implementation_version,calendar_version) VALUES (?,'queued',?,'',?,?)",
             vec![
                 job.id.clone().into(),
-                serde_json::to_string(&job)?.into(),
-                implementation_version().into(),
+                job_json.into(),
+                implementation.into(),
                 calendar_version.into(),
             ],
         ))
@@ -412,7 +464,30 @@ impl ReviewEngine {
         let mut job = if let Some(row) = selected {
             self.get_job(&row.try_get::<String>("", "id")?).await?
         } else {
-            let selected=self.db.query_all(sql("SELECT d.symbol FROM review_dirty d WHERE NOT EXISTS(SELECT 1 FROM review_job_symbols s JOIN review_jobs j ON j.id=s.job_id WHERE j.status='failed' AND s.symbol=d.symbol AND s.dirty_revision=d.revision) ORDER BY d.symbol",vec![])).await?.into_iter().map(|r|r.try_get("","symbol")).collect::<Result<Vec<String>,_>>()?;
+            // Old workers marked SQLite lock errors as failed. Allow those exact dirty
+            // revisions to run again while retaining the guard for other failures.
+            let selected = self
+                .db
+                .query_all(sql(
+                    "SELECT d.symbol FROM review_dirty d WHERE NOT EXISTS(
+                         SELECT 1 FROM review_job_symbols s JOIN review_jobs j ON j.id=s.job_id
+                         WHERE j.status='failed' AND s.symbol=d.symbol AND s.dirty_revision=d.revision
+                         AND (
+                             COALESCE(json_array_length(j.data,'$.errors'),0)=0 OR EXISTS(
+                                 SELECT 1 FROM json_each(j.data,'$.errors') e
+                                 WHERE lower(e.value) NOT LIKE '%database is locked%'
+                                   AND lower(e.value) NOT LIKE '%database table is locked%'
+                                   AND lower(e.value) NOT LIKE '%database schema is locked%'
+                                   AND lower(e.value) NOT LIKE '%database is busy%'
+                             )
+                         )
+                     ) ORDER BY d.symbol",
+                    vec![],
+                ))
+                .await?
+                .into_iter()
+                .map(|r| r.try_get("", "symbol"))
+                .collect::<Result<Vec<String>, _>>()?;
             if selected.is_empty() {
                 return Ok(None);
             }
@@ -438,35 +513,10 @@ impl ReviewEngine {
                 .await?
                 .ok_or_else(|| super::error("NOT_FOUND", "review job calendar missing"))?
                 .try_get("", "json")?;
-            let mut build_res = None;
-            for attempt in 0..4 {
-                match self
-                    .build_symbol(&job, &symbol, serde_json::from_str(&calendar)?)
-                    .await
-                {
-                    Ok(res) => {
-                        build_res = Some(Ok(res));
-                        break;
-                    }
-                    Err(e) => {
-                        let err_str = format!("{e:#}");
-                        let is_busy = err_str.contains("locked")
-                            || err_str.contains("busy")
-                            || err_str.contains("code 5");
-                        if is_busy && attempt < 3 {
-                            tracing::warn!(symbol=%symbol, attempt, "复盘品种计算遇到数据库锁冲突，退避重试: {err_str}");
-                            tokio::time::sleep(std::time::Duration::from_millis(
-                                150 * (1 << attempt),
-                            ))
-                            .await;
-                            continue;
-                        }
-                        build_res = Some(Err(e));
-                        break;
-                    }
-                }
-            }
-            match build_res.unwrap() {
+            match self
+                .build_symbol(&job, &symbol, serde_json::from_str(&calendar)?)
+                .await
+            {
                 Ok((count, coverage)) => {
                     job.processed_signals += count;
                     job.completed_symbols += 1;
@@ -474,149 +524,108 @@ impl ReviewEngine {
                     for (key, n) in coverage {
                         *job.coverage.entry(key).or_default() += n;
                     }
-                    let mut backoff = 50;
-                    for attempt in 0..5 {
-                        let tx_res = self.db.begin().await;
-                        match tx_res {
-                            Ok(tx) => {
-                                let r1 = tx.execute(sql(
-                                    "UPDATE review_job_symbols SET done=1 WHERE job_id=? AND symbol=?",
-                                    vec![job.id.clone().into(), symbol.clone().into()],
-                                )).await;
-                                let r2 = tx
-                                    .execute(sql(
-                                        "UPDATE review_jobs SET data=? WHERE id=?",
-                                        vec![
-                                            serde_json::to_string(&job)?.into(),
-                                            job.id.clone().into(),
-                                        ],
-                                    ))
-                                    .await;
-                                if r1.is_ok() && r2.is_ok() {
-                                    if tx.commit().await.is_ok() {
-                                        break;
-                                    }
-                                }
-                            }
-                            Err(_) => {}
-                        }
-                        if attempt < 4 {
-                            tokio::time::sleep(std::time::Duration::from_millis(backoff)).await;
-                            backoff *= 2;
-                        }
-                    }
+                    let data = serde_json::to_string(&job)?;
+                    let tx = self.db.begin().await?;
+                    tx.execute(sql(
+                        "UPDATE review_job_symbols SET done=1 WHERE job_id=? AND symbol=?",
+                        vec![job.id.clone().into(), symbol.clone().into()],
+                    ))
+                    .await?;
+                    tx.execute(sql(
+                        "UPDATE review_jobs SET data=? WHERE id=?",
+                        vec![data.into(), job.id.clone().into()],
+                    ))
+                    .await?;
+                    tx.commit().await?;
+                }
+                // The worker will retry from the durable checkpoint on its next tick.
+                Err(e) if sqlite_write_contended(&e) => {
+                    return Err(e.context(format!("review job {} building {symbol}", job.id)));
                 }
                 Err(e) => {
-                    job.status = "failed".into();
-                    job.errors.push(format!("{symbol}: {e:#}"));
-                    job.updated_at = now();
-                    self.db
-                        .execute(sql(
-                            "UPDATE review_jobs SET status='failed',data=? WHERE id=?",
-                            vec![serde_json::to_string(&job)?.into(), job.id.clone().into()],
-                        ))
-                        .await?;
-                    let _ = self
-                        .db
-                        .execute(sql(
-                            "DELETE FROM review_staging WHERE job_id=?",
-                            vec![job.id.clone().into()],
-                        ))
-                        .await;
-                    // Keep durable dirty entries for an explicit retry; avoid an endless failed-job loop.
+                    self.fail_job(&mut job, format!("{symbol}: {e:#}")).await?;
                     return Ok(Some(job));
                 }
             }
         }
         if job.completed_symbols == job.total_symbols {
-            let mut backoff = 50;
-            for attempt in 0..5 {
-                let tx_res = self.db.begin().await;
-                let tx = match tx_res {
-                    Ok(tx) => tx,
-                    Err(e) => {
-                        if attempt < 4 {
-                            tokio::time::sleep(std::time::Duration::from_millis(backoff)).await;
-                            backoff *= 2;
-                            continue;
-                        }
-                        return Err(e.into());
-                    }
-                };
-                let res = async {
-                    let missing = tx.query_one(sql(
-                        "SELECT COUNT(*) AS n FROM review_staging s LEFT JOIN review_results r ON r.result_version=s.result_version WHERE s.job_id=? AND r.result_version IS NULL",
-                        vec![job.id.clone().into()],
-                    )).await?.unwrap().try_get::<i64>("", "n")?;
-                    anyhow::ensure!(missing == 0, "review staging has {missing} missing results; rebuild required");
-                    tx.execute(sql("DELETE FROM review_current WHERE event_id IN (SELECT c.event_id FROM review_current c JOIN review_results r ON r.result_version=c.result_version WHERE r.symbol IN (SELECT symbol FROM review_job_symbols WHERE job_id=?))",vec![job.id.clone().into()])).await?;
-                    tx.execute(sql("INSERT INTO review_current(event_id,result_version) SELECT event_id,result_version FROM review_staging WHERE job_id=?",vec![job.id.clone().into()])).await?;
-                    tx.execute(sql("DELETE FROM review_dirty WHERE EXISTS(SELECT 1 FROM review_job_symbols j WHERE j.job_id=? AND j.symbol=review_dirty.symbol AND j.dirty_revision=review_dirty.revision)",vec![job.id.clone().into()])).await?;
-                    tx.execute(sql(
-                        "UPDATE review_state SET revision=revision+1 WHERE id=1",
-                        vec![],
-                    ))
-                    .await?;
-                    let rev = tx
-                        .query_one(sql("SELECT revision FROM review_state WHERE id=1", vec![]))
-                        .await?
-                        .unwrap()
-                        .try_get("", "revision")?;
-                    job.status = "completed".into();
-                    job.revision = Some(rev);
-                    job.updated_at = now();
-                    tx.execute(sql(
-                        "UPDATE review_jobs SET status='completed',data=? WHERE id=?",
-                        vec![serde_json::to_string(&job)?.into(), job.id.clone().into()],
-                    ))
-                    .await?;
-                    tx.execute(sql(
-                        "DELETE FROM review_staging WHERE job_id=?",
-                        vec![job.id.clone().into()],
-                    ))
-                    .await?;
-                    Self::prune_job_orphan_artifacts(&tx, &job.id).await?;
-                    tx.commit().await?;
-                    Ok::<i64, anyhow::Error>(rev)
-                }.await;
-
-                match res {
-                    Ok(rev) => {
-                        tracing::info!(job_id=%job.id,revision=rev,signals=job.processed_signals,"review generation published");
-                        break;
-                    }
-                    Err(e) => {
-                        let s = format!("{e:#}");
-                        if (s.contains("locked") || s.contains("busy") || s.contains("code 5"))
-                            && attempt < 4
-                        {
-                            tokio::time::sleep(std::time::Duration::from_millis(backoff)).await;
-                            backoff *= 2;
-                            continue;
-                        }
-                        // A permanent publication failure must not retry the
-                        // same broken staging set every worker tick.
-                        job.status = "failed".into();
-                        job.updated_at = now();
-                        job.errors.push(format!("publish: {e:#}"));
-                        self.db
-                            .execute(sql(
-                                "UPDATE review_jobs SET status='failed',data=? WHERE id=?",
-                                vec![serde_json::to_string(&job)?.into(), job.id.clone().into()],
-                            ))
-                            .await?;
-                        self.db
-                            .execute(sql(
-                                "DELETE FROM review_staging WHERE job_id=?",
-                                vec![job.id.clone().into()],
-                            ))
-                            .await?;
-                        return Ok(Some(job));
-                    }
+            match self.publish_job(&job).await {
+                Ok(published) => job = published,
+                Err(e) if sqlite_write_contended(&e) => {
+                    return Err(e.context(format!("review job {} publishing", job.id)));
                 }
+                Err(e) => self.fail_job(&mut job, format!("publish: {e:#}")).await?,
             }
         }
         Ok(Some(job))
+    }
+
+    async fn fail_job(&self, job: &mut ReviewJob, error: String) -> Result<()> {
+        job.status = "failed".into();
+        job.errors.push(error);
+        job.updated_at = now();
+        let data = serde_json::to_string(job)?;
+        let tx = self.db.begin().await?;
+        tx.execute(sql(
+            "UPDATE review_jobs SET status='failed',data=? WHERE id=?",
+            vec![data.into(), job.id.clone().into()],
+        ))
+        .await?;
+        tx.execute(sql(
+            "DELETE FROM review_staging WHERE job_id=?",
+            vec![job.id.clone().into()],
+        ))
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn publish_job(&self, job: &ReviewJob) -> Result<ReviewJob> {
+        let tx = self.db.begin().await?;
+        // Take the write lock before validating staged results. A failed publication
+        // rolls the revision increment back along with all other changes.
+        tx.execute(sql(
+            "UPDATE review_state SET revision=revision+1 WHERE id=1",
+            vec![],
+        ))
+        .await?;
+        let missing = tx.query_one(sql(
+            "SELECT COUNT(*) AS n FROM review_staging s LEFT JOIN review_results r ON r.result_version=s.result_version WHERE s.job_id=? AND r.result_version IS NULL",
+            vec![job.id.clone().into()],
+        )).await?.unwrap().try_get::<i64>("", "n")?;
+        anyhow::ensure!(
+            missing == 0,
+            "review staging has {missing} missing results; rebuild required"
+        );
+        tx.execute(sql("DELETE FROM review_current WHERE event_id IN (SELECT c.event_id FROM review_current c JOIN review_results r ON r.result_version=c.result_version WHERE r.symbol IN (SELECT symbol FROM review_job_symbols WHERE job_id=?))",vec![job.id.clone().into()])).await?;
+        tx.execute(sql("INSERT INTO review_current(event_id,result_version) SELECT event_id,result_version FROM review_staging WHERE job_id=?",vec![job.id.clone().into()])).await?;
+        tx.execute(sql("DELETE FROM review_dirty WHERE EXISTS(SELECT 1 FROM review_job_symbols j WHERE j.job_id=? AND j.symbol=review_dirty.symbol AND j.dirty_revision=review_dirty.revision)",vec![job.id.clone().into()])).await?;
+        let rev = tx
+            .query_one(sql("SELECT revision FROM review_state WHERE id=1", vec![]))
+            .await?
+            .unwrap()
+            .try_get::<i64>("", "revision")?;
+        let mut published = job.clone();
+        published.status = "completed".into();
+        published.revision = Some(rev);
+        published.updated_at = now();
+        tx.execute(sql(
+            "UPDATE review_jobs SET status='completed',data=? WHERE id=?",
+            vec![
+                serde_json::to_string(&published)?.into(),
+                job.id.clone().into(),
+            ],
+        ))
+        .await?;
+        tx.execute(sql(
+            "DELETE FROM review_staging WHERE job_id=?",
+            vec![job.id.clone().into()],
+        ))
+        .await?;
+        Self::prune_job_orphan_artifacts(&tx, &job.id).await?;
+        tx.commit().await?;
+        tracing::info!(job_id=%job.id,revision=rev,signals=job.processed_signals,"review generation published");
+        Ok(published)
     }
 
     async fn build_symbol(
@@ -674,16 +683,15 @@ impl ReviewEngine {
                 }
             }
             if dirty.is_empty() {
-                for e in &events {
-                    if let Some((rv, _)) = existing_current.get(&e.id) {
-                        tx.execute(sql(
-                            "INSERT INTO review_staging(job_id,event_id,result_version) VALUES (?,?,?) ON CONFLICT(job_id,event_id) DO UPDATE SET result_version=excluded.result_version",
-                            vec![job.id.clone().into(), e.id.into(), rv.clone().into()],
-                        ))
-                        .await?;
-                    }
-                }
+                let reusable: Vec<_> = events
+                    .iter()
+                    .filter_map(|event| {
+                        let (version, _) = existing_current.get(&event.id)?;
+                        Some((event.id, version.clone()))
+                    })
+                    .collect();
                 tx.commit().await?;
+                self.stage_existing_results(&job.id, &reusable).await?;
                 return Ok((0, BTreeMap::new()));
             }
             if let Some(ts) = min_ts {
@@ -803,88 +811,34 @@ impl ReviewEngine {
             )
         })
         .await??;
-        if !reusable_staging.is_empty() {
-            for chunk in reusable_staging.chunks(100) {
-                let tx = self.db.begin().await?;
-                for (eid, rv) in chunk {
-                    tx.execute(sql(
-                        "INSERT INTO review_staging(job_id,event_id,result_version) VALUES (?,?,?) ON CONFLICT(job_id,event_id) DO UPDATE SET result_version=excluded.result_version",
-                        vec![job.id.clone().into(), (*eid).into(), rv.clone().into()],
-                    ))
-                    .await?;
-                }
-                tx.commit().await?;
-            }
-        }
+        self.stage_existing_results(&job.id, &reusable_staging)
+            .await?;
         let mut coverage = BTreeMap::new();
         for chunk in batch.chunks(20) {
-            let mut backoff = 50;
-            for attempt in 0..5 {
-                let tx_res = self.db.begin().await;
-                match tx_res {
-                    Ok(tx) => {
-                        let mut chunk_err = None;
-                        for (detail, holding) in chunk {
-                            if let Err(e) =
-                                Self::save_result_tx(&tx, &job.id, detail, holding).await
-                            {
-                                chunk_err = Some(e);
-                                break;
-                            }
-                        }
-                        if let Some(e) = chunk_err {
-                            let _ = tx.rollback().await;
-                            let s = format!("{e:#}");
-                            if (s.contains("locked") || s.contains("busy") || s.contains("code 5"))
-                                && attempt < 4
-                            {
-                                tokio::time::sleep(std::time::Duration::from_millis(backoff)).await;
-                                backoff *= 2;
-                                continue;
-                            }
-                            return Err(e);
-                        }
-                        match tx.commit().await {
-                            Ok(_) => {
-                                for (detail, _) in chunk {
-                                    for key in &detail.summary.coverage {
-                                        *coverage.entry(key.clone()).or_default() += 1;
-                                    }
-                                    *coverage.entry(detail.summary.state.clone()).or_default() += 1;
-                                }
-                                break;
-                            }
-                            Err(e) => {
-                                let s = format!("{e:#}");
-                                if (s.contains("locked")
-                                    || s.contains("busy")
-                                    || s.contains("code 5"))
-                                    && attempt < 4
-                                {
-                                    tokio::time::sleep(std::time::Duration::from_millis(backoff))
-                                        .await;
-                                    backoff *= 2;
-                                    continue;
-                                }
-                                return Err(e.into());
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        let s = format!("{e:#}");
-                        if (s.contains("locked") || s.contains("busy") || s.contains("code 5"))
-                            && attempt < 4
-                        {
-                            tokio::time::sleep(std::time::Duration::from_millis(backoff)).await;
-                            backoff *= 2;
-                            continue;
-                        }
-                        return Err(e.into());
-                    }
+            let tx = self.db.begin().await?;
+            for (detail, holding) in chunk {
+                Self::save_result_tx(&tx, &job.id, detail, holding).await?;
+            }
+            tx.commit().await?;
+            for (detail, _) in chunk {
+                for key in &detail.summary.coverage {
+                    *coverage.entry(key.clone()).or_default() += 1;
                 }
+                *coverage.entry(detail.summary.state.clone()).or_default() += 1;
             }
         }
         Ok((batch.len(), coverage))
+    }
+
+    async fn stage_existing_results(&self, job_id: &str, results: &[(i64, String)]) -> Result<()> {
+        for chunk in results.chunks(100) {
+            let tx = self.db.begin().await?;
+            for (event_id, version) in chunk {
+                tx.execute(stage_result(job_id, *event_id, version)).await?;
+            }
+            tx.commit().await?;
+        }
+        Ok(())
     }
 
     async fn save_result_tx(
@@ -894,6 +848,10 @@ impl ReviewEngine {
         holding: &[ReviewHoldingPoint],
     ) -> Result<()> {
         let s = &detail.summary;
+        // The staged reference and its target commit together. Writing it first
+        // avoids upgrading a read snapshot when checking immutable results.
+        tx.execute(stage_result(job_id, s.event_id, &s.result_version))
+            .await?;
         if tx
             .query_one(sql(
                 "SELECT 1 AS present FROM review_results WHERE result_version=?",
@@ -902,7 +860,6 @@ impl ReviewEngine {
             .await?
             .is_some()
         {
-            tx.execute(sql("INSERT INTO review_staging(job_id,event_id,result_version) VALUES (?,?,?) ON CONFLICT(job_id,event_id) DO UPDATE SET result_version=excluded.result_version",vec![job_id.into(),s.event_id.into(),s.result_version.clone().into()])).await?;
             return Ok(());
         }
         let mut head = detail.clone();
@@ -944,7 +901,6 @@ impl ReviewEngine {
             }
             tx.execute(sql(&format!("INSERT OR IGNORE INTO review_holding(result_version,sequence,data) VALUES {placeholders}"),values)).await?;
         }
-        tx.execute(sql("INSERT INTO review_staging(job_id,event_id,result_version) VALUES (?,?,?) ON CONFLICT(job_id,event_id) DO UPDATE SET result_version=excluded.result_version",vec![job_id.into(),s.event_id.into(),s.result_version.clone().into()])).await?;
         Ok(())
     }
 

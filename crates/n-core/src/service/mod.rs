@@ -1615,6 +1615,8 @@ pub struct Services {
     preclose_candidate_last_tick: Mutex<Option<Instant>>,
     /// 本次进程内已完成整段深度回填的品种，避免每轮都拉几百根再去重
     deep_backfilled: RwLock<HashSet<String>>,
+    /// 下一根开始后已提交的天勤闭合事件，绑定数据库历史版本。
+    tq_refresh_closures: RwLock<HashMap<String, (String, i64)>>,
     /// 月合约 5m K 线缓存：同一品种换月确认短时间不重复抓取
     month_kline_cache: RwLock<HashMap<String, (Instant, usize, Vec<Kline>)>>,
     /// 图表临时新浪数据缓存；只存在内存，不进入 RawPipeline。
@@ -1767,6 +1769,7 @@ impl Services {
             preclose_last_tick: Mutex::new(None),
             preclose_candidate_last_tick: Mutex::new(None),
             deep_backfilled: RwLock::new(HashSet::new()),
+            tq_refresh_closures: RwLock::new(HashMap::new()),
             month_kline_cache: RwLock::new(HashMap::new()),
             chart_fallback_cache: Arc::default(),
             chart_recovery: chart_recovery::ChartRecovery::default(),
@@ -3166,25 +3169,35 @@ impl Services {
     }
     /// 定时增量刷新：每品种按增量窗口抓取，缺口过大时回补。
     pub async fn refresh_data(&self) -> Result<RefreshStats> {
-        self.refresh_data_inner(false, &[]).await
+        self.refresh_data_inner(false, &[], None).await
     }
 
     /// Strategy subscriptions share the normal raw-data refresh without changing
     /// the user's enabled-symbol list or opening another market connection.
     pub async fn refresh_data_with_subscriptions(&self, extra: &[String]) -> Result<RefreshStats> {
-        self.refresh_data_inner(false, extra).await
+        self.refresh_data_inner(false, extra, None).await
+    }
+
+    pub async fn refresh_scheduled_data(
+        &self,
+        extra: &[String],
+        scheduled_close: NaiveDateTime,
+    ) -> Result<RefreshStats> {
+        self.refresh_data_inner(false, extra, Some(scheduled_close))
+            .await
     }
 
     /// 数据源启动/恢复后的安全刷新：无论本地已有多少历史，都强制拉取一段完整窗口，
     /// 避免实时订阅只推进最新时间而把中间缺口掩盖掉。
     pub async fn refresh_data_with_backfill(&self) -> Result<RefreshStats> {
-        self.refresh_data_inner(true, &[]).await
+        self.refresh_data_inner(true, &[], None).await
     }
 
     async fn refresh_data_inner(
         &self,
         force_backfill: bool,
         extra: &[String],
+        scheduled_close: Option<NaiveDateTime>,
     ) -> Result<RefreshStats> {
         let lock_started = Instant::now();
         let _cycle_guard = self.data_cycle_lock.lock().await;
@@ -3210,7 +3223,10 @@ impl Services {
             if !crate::session::SessionCalendar::is_active_for_refresh(&sym.code, &now) {
                 continue;
             }
-            match self.refresh_symbol_data(&sym.code, force_backfill).await {
+            match self
+                .refresh_symbol_data(&sym.code, force_backfill, scheduled_close)
+                .await
+            {
                 Ok(_) => stats.succeeded += 1,
                 Err(e) => {
                     stats.failures += 1;
@@ -3221,7 +3237,12 @@ impl Services {
         Ok(stats)
     }
 
-    async fn refresh_symbol_data(&self, code: &str, force_backfill: bool) -> Result<()> {
+    async fn refresh_symbol_data(
+        &self,
+        code: &str,
+        force_backfill: bool,
+        scheduled_close: Option<NaiveDateTime>,
+    ) -> Result<()> {
         let s = self.config().await;
         let integrity_started = Instant::now();
         let mut oldest_recoverable_gap: Option<String> = None;
@@ -3232,14 +3253,24 @@ impl Services {
         // 只有天勤可用时才执行自动修复；天勤不可用时保留原有刷新错误语义，
         // 避免把新浪回退数据混入标准 Raw 库。
         if self.data_source.tq_is_available() {
-            match crate::integrity::RawDataIntegrityChecker::inspect_symbol(
-                &self.db,
-                code,
-                s.fetch.backfill_count,
-            )
-            .await
-            {
-                Ok(report) => {
+            use crate::integrity::RawDataIntegrityChecker;
+            let check = if scheduled_close.is_some() {
+                // Inspect the same database revision as the closure proof and
+                // keep the full historical scan off the async execution workers.
+                RawDataIntegrityChecker::inspect_symbol_with_revision(
+                    &self.db,
+                    code,
+                    s.fetch.backfill_count,
+                )
+                .await
+                .map(|(report, revision)| (report, Some(revision)))
+            } else {
+                RawDataIntegrityChecker::inspect_symbol(&self.db, code, s.fetch.backfill_count)
+                    .await
+                    .map(|report| (report, None))
+            };
+            match check {
+                Ok((report, revision)) => {
                     let recoverable_gaps: Vec<_> = report
                         .missing_gaps
                         .iter()
@@ -3251,6 +3282,27 @@ impl Services {
                         .iter()
                         .min_by_key(|gap| gap.start_ts.as_str())
                         .map(|gap| gap.start_ts.clone());
+
+                    if let (Some(close), Some(revision)) = (scheduled_close, revision) {
+                        if s.data_source.primary_source == "tqsdk"
+                            && self
+                                .scheduled_refresh_covered(
+                                    code,
+                                    close,
+                                    &report,
+                                    revision,
+                                    s.fetch.backfill_count,
+                                )
+                                .await
+                        {
+                            tracing::info!(
+                                target: "scan_perf", symbol = code, bar_end = %close,
+                                integrity_ms = integrity_started.elapsed().as_millis(),
+                                "[REFRESH] skipped duplicate confirmed 5m pull"
+                            );
+                            return Ok(());
+                        }
+                    }
 
                     // 恢复回补本身会按缺口跨度取数；日常刷新则先走已有的精确缺口修复。
                     if !force_backfill && recoverable_missing_count > 0 {
@@ -3482,6 +3534,33 @@ impl Services {
         Ok(())
     }
 
+    async fn scheduled_refresh_covered(
+        &self,
+        code: &str,
+        close: NaiveDateTime,
+        report: &crate::integrity::SymbolIntegrityReport,
+        revision: i64,
+        required_depth: usize,
+    ) -> bool {
+        let end = close.format("%Y-%m-%d %H:%M:%S").to_string();
+        if report.total_bars < required_depth
+            || report.latest_ts.as_deref() != Some(end.as_str())
+            || report.missing_gaps.iter().any(|gap| gap.recoverable_by_api)
+            || report.corrupted_bars.contains(&end)
+            || !crate::scheduler::expected_5m_close(code, close)
+            || crate::session::SessionCalendar::is_session_close(code, close.hour(), close.minute())
+        {
+            return false;
+        }
+        let has_proof = self.tq_refresh_closures.read().await.get(code).is_some_and(
+            |(proven_end, proven_revision)| proven_end == &end && *proven_revision == revision,
+        );
+        has_proof
+            && market_history_revision(&self.db, code)
+                .await
+                .is_ok_and(|current| current == revision)
+    }
+
     /// 用原始 5m 重新派生并落库 15m/60m（Issue 02：受 Per-Symbol 锁与单事务保护）。
     pub async fn derive_and_store(&self, symbol: &str) -> Result<()> {
         self.pipeline.rebuild_derived(symbol).await?;
@@ -3687,6 +3766,16 @@ impl Services {
             .write_raw_batch_locked(symbol, std::slice::from_ref(&event.kline), false)
             .await?;
         let series_revision = market_history_revision(&self.db, symbol).await?;
+        if event.proof == crate::fetch::tq_client::BarCloseProof::NextBarStarted
+            && previous_end
+                .as_ref()
+                .is_none_or(|end| end <= &event.bar_end)
+        {
+            self.tq_refresh_closures
+                .write()
+                .await
+                .insert(symbol.clone(), (event.bar_end.clone(), series_revision));
+        }
         if series_revision == previous_revision {
             return Ok(None);
         }
@@ -6829,6 +6918,121 @@ mod tests {
             services.get_klines("RB0", "15m", None).await.unwrap()[0].close,
             105.0
         );
+    }
+
+    #[tokio::test]
+    async fn scheduled_refresh_skips_confirmed_bar_but_repairs_a_real_middle_gap() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let symbol = "RB0";
+        let mut slot = parse_local_ts("2026-01-05 09:05:00").unwrap();
+        let mut bars = Vec::new();
+        for _ in 0..55 {
+            bars.push(source_test_bar(
+                &slot.format("%Y-%m-%d %H:%M:%S").to_string(),
+                100.0,
+            ));
+            slot = crate::integrity::next_expected_5m_slot(symbol, slot).unwrap();
+        }
+        let target = bars[bars.len() - 2].clone();
+        let close = parse_local_ts(&target.datetime).unwrap();
+        let missing = bars[bars.len() - 4].datetime.clone();
+        let body = serde_json::json!({"klines": bars, "includes_current": true}).to_string();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let requests = Arc::new(AtomicUsize::new(0));
+        let reads = requests.clone();
+        let bridge = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let mut stream = BufReader::new(stream);
+                let mut line = String::new();
+                stream.read_line(&mut line).await.unwrap();
+                let reply = if line.starts_with("GET /health ") {
+                    r#"{"status":"ok","tq_connected":true,"worker_alive":true}"#
+                } else {
+                    assert!(line.starts_with("GET /api/kline?"), "{line}");
+                    reads.fetch_add(1, Ordering::SeqCst);
+                    &body
+                };
+                loop {
+                    line.clear();
+                    if stream.read_line(&mut line).await.unwrap() == 0 || line == "\r\n" {
+                        break;
+                    }
+                }
+                let response = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}", reply.len());
+                stream
+                    .get_mut()
+                    .write_all(response.as_bytes())
+                    .await
+                    .unwrap();
+            }
+        });
+
+        let db = crate::storage::connect(std::path::Path::new(":memory:"))
+            .await
+            .unwrap();
+        let mut config = Config::default();
+        config.data_source.primary_source = "tqsdk".into();
+        config.data_source.fallback_enabled = false;
+        config.fetch.backfill_count = 50;
+        let services = Services::new(
+            db,
+            config,
+            std::env::temp_dir().join("scheduled-refresh-test.json"),
+        )
+        .await
+        .unwrap();
+        services.seed_symbols(symbol).await.unwrap();
+        services.data_source.update_bridge_port(port).await;
+        assert!(services.data_source.probe_and_activate("test", false).await);
+        services
+            .process_raw_batch(symbol, &bars[..bars.len() - 2])
+            .await
+            .unwrap();
+        let event = ClosedBarEvent {
+            event_id: 1,
+            event_type: "bar_closed".into(),
+            source: "tqsdk".into(),
+            proof: crate::fetch::tq_client::BarCloseProof::NextBarStarted,
+            symbol: symbol.into(),
+            tq_symbol: "KQ.m@SHFE.rb".into(),
+            period: "5m".into(),
+            bar_end: target.datetime.clone(),
+            next_bar_start: Some(target.datetime.clone()),
+            kline: target,
+            market_event_time: String::new(),
+            emitted_at: String::new(),
+            event_lag_ms: 0,
+        };
+        services.store_tq_chart_closure(&event).await.unwrap();
+        services
+            .refresh_symbol_data(symbol, false, Some(close))
+            .await
+            .unwrap();
+        assert_eq!(requests.load(Ordering::SeqCst), 0);
+
+        use sea_orm::{DbBackend, Statement};
+        let deleted = services.db.execute(Statement::from_sql_and_values(
+            DbBackend::Sqlite,
+            "DELETE FROM klines WHERE symbol = ? AND timeframe = '5m' AND ts = ? AND source = 'raw'",
+            [symbol.into(), missing.as_str().into()],
+        )).await.unwrap();
+        assert_eq!(deleted.rows_affected(), 1);
+        // The current close is still proven at the current revision. The
+        // missing interior bar must nevertheless take the repair path.
+        services.store_tq_chart_closure(&event).await.unwrap();
+        services
+            .refresh_symbol_data(symbol, false, Some(close))
+            .await
+            .unwrap();
+        assert!(requests.load(Ordering::SeqCst) > 0);
+        let repaired = repo::raw_klines_window(&services.db, symbol, &missing, &missing)
+            .await
+            .unwrap();
+        assert_eq!(repaired.len(), 1);
+        bridge.abort();
     }
 
     #[tokio::test]

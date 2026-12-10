@@ -1217,8 +1217,16 @@ fn spawn_execution(ctx: Arc<ServerContext>) {
         let mut slow_batches = 0u64;
         let mut slow_log = RepeatLimiter::new(Duration::from_secs(60));
         while let Some(events) = rx.recv().await {
+            let queued_batches_at_start = rx.len().saturating_add(1);
             let events = drain_quote_batches(&mut rx, events);
             let batch_quotes = events.events.len();
+            let now = chrono::Utc::now().timestamp();
+            let oldest_feed_to_consumer_seconds = events
+                .events
+                .iter()
+                .map(|event| now.saturating_sub(event.received_at).max(0))
+                .max()
+                .unwrap_or_default();
             if let Some(first) = events.events.first() {
                 worker
                     .market_watch
@@ -1232,15 +1240,43 @@ fn spawn_execution(ctx: Arc<ServerContext>) {
             {
                 break;
             }
-            let dropped = std::mem::take(&mut *r.quote_gap.lock().await);
-            if !dropped.is_empty() {
-                let _ = r.engine.quote_queue_gap(&dropped).await;
-            }
-            if let Err(e) = apply_execution_quote_batch(&r.engine, events).await {
+            let ((result, gap_ms), execution) =
+                n_core::trader::execution::ExecutionTimings::measure(async {
+                    let gap_started = Instant::now();
+                    let dropped = std::mem::take(&mut *r.quote_gap.lock().await);
+                    if !dropped.is_empty() {
+                        if let Err(error) = r.engine.quote_queue_gap(&dropped).await {
+                            tracing::error!(%error, "默认实例行情缺口保护保存失败");
+                        }
+                    }
+                    let gap_ms = gap_started.elapsed().as_millis();
+                    (apply_execution_quote_batch(&r.engine, events).await, gap_ms)
+                })
+                .await;
+            if let Err(e) = result {
                 tracing::warn!("默认实例行情推进失败: {e}");
             }
             let processing_ms = processing_started.elapsed().as_millis();
             heartbeat.observe("processing_ms", processing_ms);
+            let phases = [
+                ("gap_ms", gap_ms),
+                ("observe_quotes_ms", execution.observe_quotes.as_millis()),
+                ("drive_ms", execution.drive_after_quotes.as_millis()),
+                ("drive_lock_wait_ms", execution.drive_lock_wait.as_millis()),
+                ("state_lock_wait_ms", execution.state_lock_wait.as_millis()),
+                ("state_lock_hold_ms", execution.state_lock_hold.as_millis()),
+                ("save_ms", execution.save_total.as_millis()),
+                ("sqlite_write_ms", execution.sqlite_write.as_millis()),
+                ("sqlite_commit_ms", execution.sqlite_commit.as_millis()),
+                ("broker_request_ms", execution.broker_requests.as_millis()),
+                (
+                    "feed_to_consumer_seconds",
+                    oldest_feed_to_consumer_seconds as u128,
+                ),
+            ];
+            for (name, elapsed) in phases {
+                heartbeat.observe(name, elapsed);
+            }
             if processing_ms >= 250 {
                 slow_batches = slow_batches.saturating_add(1);
             }
@@ -1252,7 +1288,22 @@ fn spawn_execution(ctx: Arc<ServerContext>) {
                         instance_id = "default",
                         batch_quotes,
                         processing_ms,
+                        queued_batches_at_start,
                         quote_queue_batches = rx.len(),
+                        oldest_feed_to_consumer_seconds,
+                        gap_ms,
+                        observe_quotes_ms = execution.observe_quotes.as_millis(),
+                        strategy_handler_ms = execution.strategy_handler.as_millis(),
+                        flush_quotes_ms = execution.flush_quotes.as_millis(),
+                        drive_after_quotes_ms = execution.drive_after_quotes.as_millis(),
+                        drive_lock_wait_ms = execution.drive_lock_wait.as_millis(),
+                        state_lock_wait_ms = execution.state_lock_wait.as_millis(),
+                        state_lock_hold_ms = execution.state_lock_hold.as_millis(),
+                        broker_request_ms = execution.broker_requests.as_millis(),
+                        save_count = execution.save_count,
+                        save_ms = execution.save_total.as_millis(),
+                        sqlite_write_ms = execution.sqlite_write.as_millis(),
+                        sqlite_commit_ms = execution.sqlite_commit.as_millis(),
                         suppressed,
                         "实例行情处理严重超时"
                     );
@@ -1581,6 +1632,9 @@ fn spawn_execution(ctx: Arc<ServerContext>) {
                                 {
                                     let commit_timeout = pending_commit_timeout(&quote_ctx).await;
                                     let baseline_seq = cursor;
+                                    let required_contract = quote_ctx
+                                        .quote_route
+                                        .pending_contract(crate::quote_route::SourceId::Ctp(port));
                                     let deadline = Instant::now() + commit_timeout;
                                     let mut ready = false;
                                     while Instant::now() < deadline {
@@ -1593,7 +1647,17 @@ fn spawn_execution(ctx: Arc<ServerContext>) {
                                         else {
                                             continue;
                                         };
-                                        if health.latest_seq_id > baseline_seq {
+                                        if health.stream_id == stream_id
+                                            && health.latest_seq_id > baseline_seq
+                                            && required_contract.as_deref().is_none_or(|contract| {
+                                                health.instrument(contract).is_some_and(|row| {
+                                                    crate::quote_route::fresh_contract_quote(
+                                                        row,
+                                                        crate::quote_route::now_secs(),
+                                                    )
+                                                })
+                                            })
+                                        {
                                             ready = true;
                                             break;
                                         }
@@ -1601,6 +1665,7 @@ fn spawn_execution(ctx: Arc<ServerContext>) {
                                     if !ready {
                                         tracing::warn!(
                                             port,
+                                            required_contract,
                                             timeout_ms = commit_timeout.as_millis() as u64,
                                             "切换目标在提交超时内没有新行情，放弃该候选"
                                         );
@@ -2217,7 +2282,13 @@ fn spawn_scheduler(ctx: Arc<ServerContext>) {
             let startup_refresh = !startup_done && n_core::scheduler::is_trading_time(&now);
             startup_done = true;
             if startup_refresh || n_core::scheduler::regular_refresh_due(now, &cfg, last_refresh) {
-                if let Ok(stats) = run_refresh(&ctx).await {
+                let scheduled_close = if startup_refresh {
+                    None
+                } else {
+                    now.date_naive()
+                        .and_hms_opt(now.hour(), now.minute() / 5 * 5, 0)
+                };
+                if let Ok(stats) = run_refresh(&ctx, scheduled_close).await {
                     last_refresh = Some(now);
                     broadcast_data_updated(&ctx, stats.succeeded, stats.failures).await;
                 }
@@ -2277,7 +2348,10 @@ pub(crate) async fn broadcast_data_updated(ctx: &ServerContext, succeeded: usize
         .await;
 }
 
-async fn run_refresh(ctx: &Arc<ServerContext>) -> anyhow::Result<RefreshStats> {
+async fn run_refresh(
+    ctx: &Arc<ServerContext>,
+    scheduled_close: Option<chrono::NaiveDateTime>,
+) -> anyhow::Result<RefreshStats> {
     let t0 = Instant::now();
     tracing::info!("🔄 刷新触发 | {}", Local::now().format("%H:%M:%S"));
     let mut strategy_symbols = Vec::new();
@@ -2295,11 +2369,19 @@ async fn run_refresh(ctx: &Arc<ServerContext>) -> anyhow::Result<RefreshStats> {
     }
     strategy_symbols.sort();
     strategy_symbols.dedup();
-    match ctx
-        .services
-        .refresh_data_with_subscriptions(&strategy_symbols)
-        .await
-    {
+    let result = match scheduled_close {
+        Some(close) => {
+            ctx.services
+                .refresh_scheduled_data(&strategy_symbols, close)
+                .await
+        }
+        None => {
+            ctx.services
+                .refresh_data_with_subscriptions(&strategy_symbols)
+                .await
+        }
+    };
+    match result {
         Ok(s) => {
             *ctx.last_refresh.write().await = Some(Local::now().naive_local());
             tracing::info!(

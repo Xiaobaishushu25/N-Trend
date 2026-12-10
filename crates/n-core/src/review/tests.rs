@@ -430,6 +430,90 @@ async fn install_job_calendar(db: &sea_orm::DatabaseConnection, id: &str) {
 }
 
 #[tokio::test]
+async fn incremental_worker_reopens_only_dirty_revisions_failed_by_legacy_locks() {
+    use sea_orm::ConnectionTrait;
+    let db = db().await;
+    seed(&db, "RB0", 1).await;
+    seed(&db, "SA0", 2).await;
+    seed(&db, "PB0", 3).await;
+    let engine = ReviewEngine::new(db.clone());
+    for (symbol, errors) in [
+        (
+            "RB0",
+            vec!["RB0: Execution Error: (code: 517) database is locked"],
+        ),
+        ("SA0", vec!["publish: review staging has 1 missing results"]),
+        ("PB0", vec!["PB0: database is locked", "invalid checkpoint"]),
+    ] {
+        let mut failed = engine
+            .rebuild(ReviewRebuildRequest {
+                symbols: vec![symbol.into()],
+            })
+            .await
+            .unwrap();
+        failed.status = "failed".into();
+        failed.errors = errors.into_iter().map(str::to_string).collect();
+        db.execute(store::sql(
+            "UPDATE review_jobs SET status='failed',data=? WHERE id=?",
+            vec![
+                serde_json::to_string(&failed).unwrap().into(),
+                failed.id.into(),
+            ],
+        ))
+        .await
+        .unwrap();
+    }
+
+    let next = engine.worker_step().await.unwrap().unwrap();
+    assert_eq!(next.origin, "incremental");
+    assert_eq!(next.status, "completed");
+    assert_eq!(next.total_symbols, 1);
+    let remaining = db
+        .query_all(store::sql(
+            "SELECT symbol FROM review_dirty ORDER BY symbol",
+            vec![],
+        ))
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|row| row.try_get::<String>("", "symbol").unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(remaining, ["PB0", "SA0"]);
+    assert!(engine.worker_step().await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn failed_symbol_checkpoint_keeps_the_job_unpublished_and_resumable() {
+    use sea_orm::ConnectionTrait;
+    let db = db().await;
+    seed(&db, "RB0", 1).await;
+    let engine = ReviewEngine::new(db.clone());
+    let queued = engine
+        .rebuild(ReviewRebuildRequest::default())
+        .await
+        .unwrap();
+    db.execute_unprepared(
+        "CREATE TRIGGER deny_review_checkpoint BEFORE UPDATE OF done ON review_job_symbols
+         BEGIN SELECT RAISE(ABORT, 'injected checkpoint failure'); END",
+    )
+    .await
+    .unwrap();
+    assert!(engine.worker_step().await.is_err());
+    let running = engine.get_job(&queued.id).await.unwrap();
+    assert_eq!(running.status, "running");
+    assert_eq!(running.completed_symbols, 0);
+    assert_eq!(store::revision(&db).await.unwrap(), 0);
+    db.execute_unprepared("DROP TRIGGER deny_review_checkpoint")
+        .await
+        .unwrap();
+    let published = engine.worker_step().await.unwrap().unwrap();
+    assert_eq!(published.id, queued.id);
+    assert_eq!(published.status, "completed");
+    assert_eq!(published.completed_symbols, 1);
+    assert_eq!(published.revision, Some(1));
+}
+
+#[tokio::test]
 async fn transactional_outbox_atomic_publication_resume_and_immutable_details() {
     use sea_orm::ConnectionTrait;
     let db = db().await;

@@ -1059,12 +1059,31 @@ impl ExecutionState {
     /// `filter + sort_by_key((!closes, warning, signal, id))`，但不再每批排序。
     fn drive_candidates(&mut self, rejected_entries: &HashSet<String>) -> Vec<String> {
         let order = self.condition_order();
+        let unsettled = self.unsettled_condition_ids();
         let mut pending = Vec::new();
         let mut closing = Vec::new();
         for id in order.iter() {
             let Some(condition) = self.conditions.get(id) else {
                 continue;
             };
+            // Legacy broker rejections can still need to clear an entry authorization.
+            let needs_rejection_cleanup =
+                rejected_entries.contains(id) && self.authorized_entries.contains(id);
+            if condition.state.is_terminal()
+                && self.entry_stopped(id)
+                && !needs_rejection_cleanup
+                && !unsettled.contains(id)
+                && self
+                    .positions
+                    .get(id)
+                    .is_none_or(|p| p.is_closed && p.volume <= 0)
+                && self
+                    .closes
+                    .get(id)
+                    .is_none_or(|task| task.filled >= task.target)
+            {
+                continue;
+            }
             let is_close = self.closes.contains_key(id);
             let candidate = is_close
                 || self.authorized_entries.contains(id)
@@ -1273,6 +1292,51 @@ impl ExecutionState {
 
     fn entry_stopped(&self, id: &str) -> bool {
         self.entry_stops.contains_key(id)
+    }
+
+    fn quote_candidate_ids(&mut self) -> Vec<String> {
+        let order = self.condition_order();
+        let mut unsettled = HashMap::<&str, bool>::new();
+        for reference in &self.unsettled_orders {
+            if let Some(order) = self.orders.get(reference) {
+                // The flag records entry exposure. An unsettled exit also
+                // prevents a terminal condition from being treated as history.
+                *unsettled.entry(&order.condition_id).or_default() |= order.reason.is_none();
+            }
+        }
+        let mut candidates = Vec::new();
+        for id in order.iter() {
+            let Some(condition) = self.conditions.get(id) else {
+                continue;
+            };
+            let has_position = self
+                .positions
+                .get(id)
+                .is_some_and(|p| !p.is_closed || p.volume > 0);
+            let unsettled_entry = unsettled.get(id.as_str());
+            if condition.state.is_terminal()
+                && self.entry_stopped(id)
+                && !has_position
+                && unsettled_entry.is_none()
+            {
+                continue;
+            }
+            if matches!(
+                condition.state,
+                ConditionState::Pending
+                    | ConditionState::WaitingConfirm
+                    | ConditionState::Triggered
+                    | ConditionState::Working
+                    | ConditionState::PartFilled
+                    | ConditionState::Unknown
+            ) || self.authorized_entries.contains(id)
+                || has_position
+                || unsettled_entry.copied().unwrap_or_default()
+            {
+                candidates.push(id.clone());
+            }
+        }
+        candidates
     }
 
     /// 这条条件是否仍需要实时行情。
@@ -2038,19 +2102,10 @@ impl ExecutionEngine {
     /// Persist the capital wait once per rejection, including legacy saved orders.
     /// Replayed counter snapshots must not move the recovery threshold each time.
     fn refresh_entry_funding_waits(s: &mut ExecutionState) -> bool {
-        let mut latest: HashMap<&str, &ExecutionOrder> = HashMap::new();
-        for order in s.orders.values().filter(|o| o.reason.is_none()) {
-            let old = latest.entry(&order.condition_id).or_insert(order);
-            if (order.action_at, &order.request.order_ref) > (old.action_at, &old.request.order_ref)
-            {
-                *old = order;
-            }
-        }
         let mut changed = false;
-        for (id, order) in latest {
-            if order.phase != OrderPhase::Rejected || !insufficient_funds(&order.note) {
-                continue;
-            }
+        for reference in s.orders.funding_rejections().iter() {
+            let order = &s.orders[reference];
+            let id = &order.condition_id;
             let order_ref = order.request.order_ref.clone().unwrap_or_default();
             if s.entry_funding_waits
                 .get(id)
@@ -2070,7 +2125,7 @@ impl ExecutionEngine {
                 continue;
             }
             s.entry_funding_waits.insert(
-                id.to_owned(),
+                id.clone(),
                 EntryFundingWait {
                     order_ref,
                     checkpoint,
@@ -4050,32 +4105,7 @@ impl ExecutionEngine {
         // Normal quote batches commit ordinary observations at batch end.
         // A counter update has no such batch, so save any changes here.
         s.quote_observations_dirty |= slots_changed || comparison_changed;
-        // 候选按条件索引的既有顺序产出，和旧的「全量收集 + 排序」等价，
-        // 但不再每笔行情对上千条条件排序（旧实现每次比较还要两次 HashMap 查找）。
-        let order = s.condition_order();
-        let mut candidate_ids = Vec::new();
-        for id in order.iter() {
-            let Some(condition) = s.conditions.get(id) else {
-                continue;
-            };
-            if matches!(
-                condition.state,
-                ConditionState::Pending
-                    | ConditionState::WaitingConfirm
-                    | ConditionState::Triggered
-                    | ConditionState::Working
-                    | ConditionState::PartFilled
-                    | ConditionState::Unknown
-            ) || s.authorized_entries.contains(id)
-                || s.positions
-                    .get(id)
-                    .is_some_and(|p| !p.is_closed || p.volume > 0)
-                || s.is_entry_exposed(id)
-            {
-                candidate_ids.push(id.clone());
-            }
-        }
-        for cond_id in candidate_ids {
+        for cond_id in s.quote_candidate_ids() {
             // 策略、约束、计划是否过期、本批是否有该合约的新盘口都先借用判定，
             // 只有确实要进入撮合逻辑的候选才克隆一次 ConditionOrder。
             let (strategy, constraints, expired, new_quote, state) = {
@@ -4594,6 +4624,7 @@ impl ExecutionEngine {
         let lock_started = Instant::now();
         let mut s = self.state.lock().await;
         execution_timing::record(|timings| timings.state_lock_wait += lock_started.elapsed());
+        let state_lock_hold = execution_timing::StateLockHold::start();
         let cfg = s.active_config.as_ref().unwrap_or(&cfg).clone();
         let state = &mut *s;
         // 保护价开关读取**当前**配置而不是建仓时的冻结快照：
@@ -4780,6 +4811,7 @@ impl ExecutionEngine {
             .min_by_key(|(_, o)| (o.reason.is_none(), o.action_at))
             .map(|(r, _)| r.clone());
         if !s.broker_ready || s.error.is_some() {
+            drop(state_lock_hold);
             drop(s);
             return if let Some(reference) = cancel {
                 self.request_cancel(reference, now).await
@@ -5252,6 +5284,7 @@ impl ExecutionEngine {
                 if entry_state_changed {
                     self.save(&mut s)?;
                 }
+                drop(state_lock_hold);
                 drop(s);
                 return self.request_cancel(reference, now).await;
             }
@@ -5325,11 +5358,15 @@ impl ExecutionEngine {
         }
         s.last_action_at = now;
         self.save(&mut s)?;
+        drop(state_lock_hold);
         drop(s);
         let broker_started = Instant::now();
         let result = self.client.insert_order(&req).await;
         execution_timing::record(|timings| timings.broker_requests += broker_started.elapsed());
+        let lock_started = Instant::now();
         let mut s = self.state.lock().await;
+        execution_timing::record(|timings| timings.state_lock_wait += lock_started.elapsed());
+        let _state_lock_hold = execution_timing::StateLockHold::start();
         let order = s.orders.get_mut(&r).unwrap();
         if order.phase == OrderPhase::Unknown {
             match result {

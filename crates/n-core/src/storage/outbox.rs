@@ -170,24 +170,6 @@ pub async fn persist_notice(
     task: &Delivery,
     item: &n_protocol::NewNotificationHistoryItem,
 ) -> Result<Option<n_protocol::NotificationHistoryItem>> {
-    let tx = db.begin().await?;
-    if tx
-        .query_one(sql(
-            "SELECT notification_id FROM signal_delivery_receipts WHERE event_id=? AND kind=?",
-            vec![task.event_id.into(), item.kind.clone().into()],
-        ))
-        .await?
-        .is_some()
-    {
-        tx.execute(sql(
-            "UPDATE signal_delivery_outbox SET state='done',lease_until=0,updated_at=unixepoch() \
-             WHERE event_id=? AND action=?",
-            vec![task.event_id.into(), task.action.clone().into()],
-        ))
-        .await?;
-        tx.commit().await?;
-        return Ok(None);
-    }
     let now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
     let signal_json = item
         .signal
@@ -209,11 +191,17 @@ pub async fn persist_notice(
         .as_ref()
         .map(serde_json::to_string)
         .transpose()?;
+    let tx = db.begin().await?;
+    // Check the receipt within the write so competing deliveries cannot start
+    // with a stale read snapshot.
     let inserted = tx
         .execute(sql(
             "INSERT INTO notification_history \
          (created_at,kind,title,content,signal_json,entry_trigger_json, \
-          single_bar_json,manual_level_json,read_at) VALUES(?,?,?,?,?,?,?,?,NULL)",
+          single_bar_json,manual_level_json,read_at)
+         SELECT ?,?,?,?,?,?,?,?,NULL WHERE NOT EXISTS(
+             SELECT 1 FROM signal_delivery_receipts WHERE event_id=? AND kind=?
+         )",
             vec![
                 now.clone().into(),
                 item.kind.clone().into(),
@@ -223,32 +211,35 @@ pub async fn persist_notice(
                 entry_json.into(),
                 single_json.into(),
                 manual_json.into(),
+                task.event_id.into(),
+                item.kind.clone().into(),
             ],
         ))
         .await?;
-    let notice_id = inserted.last_insert_id() as i64;
-    tx.execute(sql(
-        "INSERT INTO signal_delivery_receipts(event_id,kind,notification_id) VALUES(?,?,?)",
-        vec![
-            task.event_id.into(),
-            item.kind.clone().into(),
-            notice_id.into(),
-        ],
-    ))
-    .await?;
+    let notice_id = (inserted.rows_affected() != 0).then(|| inserted.last_insert_id() as i64);
+    if let Some(id) = notice_id {
+        tx.execute(sql(
+            "INSERT INTO signal_delivery_receipts(event_id,kind,notification_id) VALUES(?,?,?)",
+            vec![task.event_id.into(), item.kind.clone().into(), id.into()],
+        ))
+        .await?;
+        tx.execute(sql(
+            "UPDATE sync_revisions SET revision=revision+1,updated_at=datetime('now','localtime') \
+             WHERE scope='notifications'",
+            vec![],
+        ))
+        .await?;
+    }
     tx.execute(sql(
         "UPDATE signal_delivery_outbox SET state='done',lease_until=0,updated_at=unixepoch() \
          WHERE event_id=? AND action=?",
         vec![task.event_id.into(), task.action.clone().into()],
     ))
     .await?;
-    tx.execute(sql(
-        "UPDATE sync_revisions SET revision=revision+1,updated_at=datetime('now','localtime') \
-         WHERE scope='notifications'",
-        vec![],
-    ))
-    .await?;
     tx.commit().await?;
+    let Some(notice_id) = notice_id else {
+        return Ok(None);
+    };
     Ok(Some(n_protocol::NotificationHistoryItem {
         id: notice_id as u64,
         created_at: now,
@@ -317,9 +308,9 @@ mod tests {
 
     #[tokio::test]
     async fn history_notice_and_receipt_commit_together_once() {
-        let db = crate::storage::connect(std::path::Path::new(":memory:"))
-            .await
-            .unwrap();
+        let path =
+            std::env::temp_dir().join(format!("ntrend-outbox-{}.sqlite", uuid::Uuid::new_v4()));
+        let db = crate::storage::connect(&path).await.unwrap();
         let task = Delivery {
             event_id: 123,
             action: NOTICE_WARNING.into(),
@@ -356,8 +347,11 @@ mod tests {
         db.execute_unprepared("DROP TRIGGER deny_r4a_receipt")
             .await
             .unwrap();
-        let first = persist_notice(&db, &task, &item).await.unwrap();
-        assert!(first.is_some());
+        let (first, second) = tokio::join!(
+            persist_notice(&db, &task, &item),
+            persist_notice(&db, &task, &item),
+        );
+        assert_ne!(first.unwrap().is_some(), second.unwrap().is_some());
         assert!(persist_notice(&db, &task, &item).await.unwrap().is_none());
         let count = db
             .query_one(sql(
@@ -370,5 +364,7 @@ mod tests {
             .try_get::<i64>("", "n")
             .unwrap();
         assert_eq!(count, 1);
+        db.close().await.unwrap();
+        let _ = std::fs::remove_file(path);
     }
 }

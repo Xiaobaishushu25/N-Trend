@@ -9,6 +9,7 @@ CREATE INDEX IF NOT EXISTS idx_review_jobs_status ON review_jobs(status);
 -- 日历按版本只存一份；review_jobs.calendar_json 仅为旧版本兼容，新任务写入空串。
 CREATE TABLE IF NOT EXISTS review_calendars(version TEXT PRIMARY KEY,json TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS review_job_symbols(job_id TEXT NOT NULL,symbol TEXT NOT NULL,dirty_revision INTEGER NOT NULL,done INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(job_id,symbol));
+CREATE INDEX IF NOT EXISTS idx_review_job_symbols_dirty ON review_job_symbols(symbol,dirty_revision,job_id);
 CREATE TABLE IF NOT EXISTS review_results(
  result_version TEXT PRIMARY KEY,event_id INTEGER NOT NULL,symbol TEXT NOT NULL,family_id INTEGER NOT NULL,
  warning_ts TEXT NOT NULL,entry_ts TEXT,exit_ts TEXT,direction TEXT NOT NULL,level TEXT NOT NULL,grade TEXT NOT NULL,

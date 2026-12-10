@@ -326,6 +326,49 @@ async fn cancelled_order_in_archive_accepts_a_late_fill_after_restart() {
 }
 
 #[tokio::test]
+async fn terminal_quote_filter_preserves_pending_orders_and_late_fill_protection() {
+    let counter = Counter::new();
+    let engine = counter.engine(ExecutionMode::FullAuto, 2);
+    ready(&engine, vec![], vec![]).await;
+    let id = register(&engine, 1000.0, 990.0).await;
+    {
+        let mut state = engine.state.lock().await;
+        assert!(state.quote_candidate_ids().contains(&id));
+    }
+    quote(&engine, 1000.0).await;
+    let open = counter.inserts()[0].clone();
+    {
+        let mut state = engine.state.lock().await;
+        state.abort_entry(&id, "test_cancel");
+        state.conditions.get_mut(&id).unwrap().state = ConditionState::Canceled;
+        assert!(state.quote_candidate_ids().contains(&id));
+        assert!(state.drive_candidates(&HashSet::new()).contains(&id));
+    }
+
+    let canceled = order(&open, "canceled", 0);
+    ready(&engine, vec![canceled.clone()], vec![]).await;
+    {
+        let mut state = engine.state.lock().await;
+        assert!(state.authorized_entries.contains(&id));
+        assert!(!state.quote_candidate_ids().contains(&id));
+        assert!(!state.drive_candidates(&HashSet::new()).contains(&id));
+    }
+    let fill = trade(&open, "late-fill", 1, 1000.0);
+    ready(&engine, vec![canceled], vec![fill]).await;
+    {
+        let mut state = engine.state.lock().await;
+        state.conditions.get_mut(&id).unwrap().state = ConditionState::Canceled;
+        assert!(state.quote_candidate_ids().contains(&id));
+        assert!(state.drive_candidates(&HashSet::new()).contains(&id));
+    }
+    age(&engine).await;
+    quote(&engine, 990.0).await;
+    assert_eq!(counter.inserts().len(), 2);
+    assert_eq!(counter.inserts()[1]["direction"], "sell");
+    assert_eq!(counter.inserts()[1]["volume"], 1);
+}
+
+#[tokio::test]
 async fn ordinary_timeout_keeps_n_pattern_fill_with_earlier_broker_second() {
     let counter = Counter::new();
     let engine = counter.engine(ExecutionMode::FullAuto, 1);

@@ -26,6 +26,8 @@ pub(super) struct Orders {
     pub(super) rejections: OnceLock<Arc<super::execution_safety::Rejections>>,
     #[serde(skip)]
     pub(super) progress: OnceLock<Arc<HashMap<String, super::OrderProgress>>>,
+    #[serde(skip)]
+    funding_rejections: OnceLock<Arc<Vec<String>>>,
 }
 
 impl Deref for Orders {
@@ -45,6 +47,39 @@ impl Orders {
         self.revision = self.revision.wrapping_add(1);
         self.rejections.take();
         self.progress.take();
+        self.funding_rejections.take();
+    }
+
+    pub(super) fn funding_rejections(&self) -> Arc<Vec<String>> {
+        self.funding_rejections
+            .get_or_init(|| {
+                let mut latest = HashMap::<&str, (&String, &ExecutionOrder)>::new();
+                for (reference, order) in self
+                    .records
+                    .iter()
+                    .filter(|(_, order)| order.reason.is_none())
+                {
+                    let old = latest
+                        .entry(&order.condition_id)
+                        .or_insert((reference, order));
+                    if (order.action_at, &order.request.order_ref)
+                        > (old.1.action_at, &old.1.request.order_ref)
+                    {
+                        *old = (reference, order);
+                    }
+                }
+                Arc::new(
+                    latest
+                        .into_values()
+                        .filter_map(|(reference, order)| {
+                            (order.phase == super::OrderPhase::Rejected
+                                && super::insufficient_funds(&order.note))
+                            .then(|| reference.clone())
+                        })
+                        .collect(),
+                )
+            })
+            .clone()
     }
 
     pub(super) fn dirty_references(&self) -> Vec<String> {
