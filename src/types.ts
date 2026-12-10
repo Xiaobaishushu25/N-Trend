@@ -1053,6 +1053,7 @@ export interface TraderAccount {
   balance: number
   available: number
   margin: number
+  curr_margin?: number
   close_profit: number
   position_profit: number
   commission: number
@@ -1071,6 +1072,13 @@ export interface LiveBrokerPosition {
   position_cost: number
   position_profit: number
   margin: number
+  volume_multiple?: number
+}
+
+export interface PositionQuoteSnapshot {
+  price: number
+  timestamp: number
+  valid: boolean
 }
 
 export interface StrategyDefinition {
@@ -1309,6 +1317,7 @@ export interface LiveTraderSnapshot {
   health: CtpHealth | null
   account?: TraderAccount | null
   broker_positions: LiveBrokerPosition[]
+  position_quotes?: Record<string, PositionQuoteSnapshot>
   bridge_online?: boolean
   config?: ExecutionConfig
   managed_positions?: LiveManagedPosition[]
@@ -1723,6 +1732,7 @@ export interface TradeFeeEstimateSummary extends TradeFeeSummary {
 
 export interface LiveTradeStatistics {
   total_trades: number
+  today_closed_count?: number
   win_trades: number
   loss_trades: number
   win_rate_pct: number
@@ -1734,6 +1744,42 @@ export interface LiveTradeStatistics {
   exit_reason_breakdown: Record<string, number>
   total_pnl?: number
   fee_reconciliation?: TradeFeeSummary
+}
+
+export interface OverviewManagedPosition {
+  id: string
+  instrument_id: string
+  symbol?: string
+  direction: string
+  volume: number
+  fill_price: number
+  initial_stop_price?: number
+  current_stop_price?: number
+  target_price?: number
+  risk?: number
+  is_closed?: boolean
+}
+
+export interface TraderOverviewInstance {
+  instance_id: string
+  name: string
+  account_id: string
+  account_kind: 'ctp' | 'paper'
+  trading_environment: 'real' | 'simnow' | 'paper'
+  account_identity: string
+  overview_ready: boolean
+  _stream_id?: string | null
+  _revision?: number | null
+  paused: boolean
+  bridge_online: boolean
+  execution_error?: string | null
+  strategy?: { strategy_id: string; code_version?: string; revision?: string } | null
+  health: CtpHealth | null
+  account: TraderAccount | null
+  broker_positions: LiveBrokerPosition[]
+  managed_positions: OverviewManagedPosition[]
+  position_quotes: Record<string, PositionQuoteSnapshot>
+  statistics: LiveTradeStatistics | null
 }
 
 /** Independent display-only quality; never a win probability or execution score. */

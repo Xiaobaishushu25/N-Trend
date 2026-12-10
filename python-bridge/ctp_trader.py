@@ -622,7 +622,7 @@ class CtpTraderManager(tdapi.CThostFtdcTraderSpi):
             if kind == "positions":
                 self.positions = query["rows"]
                 self.positions_updated_at = time.time()
-                self.emit_event("positions", list(self.positions.values()))
+                self.emit_event("positions", self._positions_payload())
                 if g_md_mgr and g_md_mgr.is_logged_in:
                     pos_symbols = list({p["instrument_id"] for p in self.positions.values() if p.get("position", 0) > 0})
                     if pos_symbols:
@@ -750,10 +750,38 @@ class CtpTraderManager(tdapi.CThostFtdcTraderSpi):
                 "retry_elapsed_seconds": retry_elapsed,
             }
 
+    def _verified_volume_multiple(self, inst_id: str) -> Optional[int]:
+        meta = self.instruments_meta.get(inst_id)
+        if not meta:
+            lower = inst_id.lower()
+            for k, v in list(self.instruments_meta.items()):
+                if k.lower() == lower:
+                    meta = v
+                    break
+        if not meta or meta.get("volume_multiple_verified") is not True:
+            return None
+        mult = meta.get("volume_multiple")
+        if isinstance(mult, bool) or not isinstance(mult, (int, float)):
+            return None
+        parsed = int(mult)
+        return parsed if parsed > 0 else None
+
+    def _positions_payload(self) -> List[Dict[str, Any]]:
+        rows = []
+        for pos in self.positions.values():
+            item = dict(pos)
+            mult = self._verified_volume_multiple(item.get("instrument_id", ""))
+            if mult is not None:
+                item["volume_multiple"] = mult
+            else:
+                item.pop("volume_multiple", None)
+            rows.append(item)
+        return rows
+
     def stream_snapshot(self):
         with self.lock:
             return {"health": self.health_snapshot(), "account": dict(self.account_data),
-                    "broker_positions": list(self.positions.values()), "revision": self._data_revision,
+                    "broker_positions": self._positions_payload(), "revision": self._data_revision,
                     "orders": list(self.orders.values()), "trades": list(self.trades), "last_trade_at": self.last_trade_at}
 
     def stop(self):
@@ -912,12 +940,18 @@ class CtpTraderManager(tdapi.CThostFtdcTraderSpi):
                 inst_id = str(pInstrument.InstrumentID).strip()
                 price_tick = float(getattr(pInstrument, "PriceTick", 0.0) or 0.0)
                 exchange_id = str(getattr(pInstrument, "ExchangeID", "") or guess_exchange_id(inst_id)).strip()
-                vol_mult = int(getattr(pInstrument, "VolumeMultiple", 1) or 1)
+                raw_mult = getattr(pInstrument, "VolumeMultiple", None)
+                try:
+                    parsed_mult = int(raw_mult) if raw_mult is not None else 0
+                except (TypeError, ValueError):
+                    parsed_mult = 0
+                vol_mult = parsed_mult if parsed_mult > 0 else None
                 meta = {
                     "instrument_id": inst_id,
                     "exchange_id": exchange_id,
                     "price_tick": price_tick,
                     "volume_multiple": vol_mult,
+                    "volume_multiple_verified": vol_mult is not None,
                     "updated_at": time.time(),
                 }
                 self.instruments_meta[inst_id] = meta
@@ -1904,7 +1938,7 @@ class CtpHttpHandler(http.server.BaseHTTPRequestHandler):
             return self._send_json(200, g_trader_mgr.account_data)
         elif path == "/positions":
             with g_trader_mgr.lock:
-                return self._send_json(200, list(g_trader_mgr.positions.values()))
+                return self._send_json(200, g_trader_mgr._positions_payload())
         elif path == "/orders":
             with g_trader_mgr.lock:
                 return self._send_json(200, list(g_trader_mgr.orders.values()))

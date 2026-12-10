@@ -184,6 +184,7 @@ pub fn build_router(ctx: Arc<ServerContext>) -> Router {
             get(instances::list).post(instances::create),
         )
         .route("/trader/instances/comparison", get(instances::comparison))
+        .route("/trader/instances/overview", get(instances::overview))
         .route("/trader/instances/market", get(instances::market_health))
         .route(
             "/trader/quote-route/switch",

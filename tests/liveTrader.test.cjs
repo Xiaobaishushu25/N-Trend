@@ -33,7 +33,7 @@ function setup(listenOverride) {
         events.set(name, handler)
         return () => events.delete(name)
       }) }
-      if (name === '../services/api') return { api, onQuotesUpdated: async () => () => {} }
+      if (name === '../services/api') return { api }
       if (name === '../utils/notify') return { notify: { success() {}, error() {} } }
       if (name === '../utils/tradingHours') return { isMarketTradingWindow: () => true }
       if (name === '../utils/conditionPool') return poolModule.exports
@@ -268,22 +268,36 @@ test('a failed snapshot read retains account values but removes ready state', as
   assert.equal(store.bridgeOnline, false)
 })
 
-test('floating profit requires exact, fresh contract quotes and valid synchronized positions', () => {
+test('floating profit requires exact, valid position_quotes, stream liveness, and synchronized positions', () => {
   const { store } = setup()
-  store.applySnapshot({ ...snapshot(), broker_positions: [{ instrument_id: 'pb2611', direction: 'buy',
-    position: 2, today_position: 2, yd_position: 0, open_cost: 1000, position_cost: 1000,
-    position_profit: 5, margin: 10 }] })
-  store.quotes.pb0 = { price: 110, receivedAt: store.now }
+  store.applySnapshot({
+    ...snapshot(),
+    broker_positions: [{
+      instrument_id: 'pb2611', direction: 'buy',
+      position: 2, today_position: 2, yd_position: 0, open_cost: 1000, position_cost: 1000,
+      position_profit: 5, margin: 10,
+    }],
+    position_quotes: { PB0: { price: 110, timestamp: 1000, valid: true } },
+  })
   assert.equal(store.combinedPositions[0].profit_is_estimated, false)
-  store.quotes.pb2611 = { price: 110, receivedAt: store.now }
+  store.positionQuotes = { PB2611: { price: 110, timestamp: 1000, valid: true } }
   assert.equal(store.combinedPositions[0].position_profit, 100)
   assert.equal(store.combinedPositions[0].profit_is_estimated, true)
   store.brokerPositions[0].direction = 'sell'
   assert.equal(store.combinedPositions[0].position_profit, -100)
+  // Same-price updates exceeding 15s do not drop estimation while stream liveness (45s) holds.
+  store.now += 20000
+  assert.equal(store.combinedPositions[0].profit_is_estimated, true)
+  // Server-side invalidation immediately falls back to counter profit.
+  store.positionQuotes.PB2611.valid = false
+  assert.equal(store.combinedPositions[0].position_profit, 5)
+  assert.equal(store.combinedPositions[0].profit_is_estimated, false)
+  store.positionQuotes.PB2611.valid = true
   store.health.sync_pending = true
   assert.equal(store.combinedPositions[0].position_profit, 5)
   store.health.sync_pending = false
-  store.now += 16000
+  // Exceeding 45s stream liveness falls back to counter profit.
+  store.now += 26000
   assert.equal(store.combinedPositions[0].profit_is_estimated, false)
 })
 
@@ -924,4 +938,249 @@ test('chaseRejectionNote includes formatted rejection check and quote timestamps
   assert.ok(note)
   assert.match(note.text, /卖一价 4373 高于追价上限 4355\.159，信号终止（检查于 12-01 13:30:03）/)
   assert.match(note.tooltip, /触价检查。计划入场价 4350，允许偏离 5\.159 点，本次超出 17\.841 点。 检查时间 12-01 13:30:03，盘口行情 12-01 13:30:01。/)
+})
+
+test('positionQuotes survive unrelated deltas, reset on flat/switch, and aggregate broker coverage only', async () => {
+  const { store, api } = setup()
+  store.instancesSupported = true
+  api.traderInstanceRequest = async (_op, id) => ({
+    ...snapshot(),
+    instance_id: id,
+    _stream_id: 's1',
+    _revision: 1,
+    broker_positions: [
+      {
+        instrument_id: 'pb2611', direction: 'buy', position: 2, today_position: 2, yd_position: 0,
+        open_cost: 1000, position_cost: 1000, position_profit: 10, margin: 10, volume_multiple: 10,
+      },
+      {
+        instrument_id: 'zz2609', direction: 'sell', position: 1, today_position: 1, yd_position: 0,
+        open_cost: 500, position_cost: 500, position_profit: -25, margin: 10,
+      },
+    ],
+    managed_positions: [
+      {
+        id: 'managed-only', instrument_id: 'pb2611', direction: 'down', volume: 1,
+        fill_price: 100, is_closed: false,
+      },
+    ],
+    position_quotes: {
+      PB2611: { price: 110, timestamp: 1797000000, valid: true },
+      ZZ2609: { price: 480, timestamp: 1797000000, valid: true },
+    },
+  })
+
+  await store.selectInstance('p3')
+  // refresh() sets lastPushAt baseline from the REST snapshot immediately.
+  assert.ok(store.lastPushAt > 0)
+  // Verified volume_multiple (10) overrides DEFAULT_MULTIPLIERS.PB (5): (110*10*2 - 1000) = 1200.
+  // Unknown product ZZ2609 without verified volume_multiple falls back to broker position_profit (-25).
+  assert.equal(store.combinedPositions[0].position_profit, 1200)
+  assert.equal(store.combinedPositions[0].profit_is_estimated, true)
+  assert.equal(store.combinedPositions[1].position_profit, -25)
+  assert.equal(store.combinedPositions[1].profit_is_estimated, false)
+  // Unmatched managed row is excluded from both numerator and denominator.
+  assert.deepEqual({ ...store.estimatedPositionSummary }, {
+    totalProfit: 1200,
+    estimatedCount: 1,
+    brokerCount: 2,
+  })
+
+  // Unrelated diagnostic delta preserves positionQuotes.
+  store.applyInstanceDelta({
+    instance_id: 'p3',
+    delta: {
+      stream_id: 's1',
+      base_revision: 1,
+      revision: 2,
+      changes: { execution_error: null },
+    },
+  })
+  assert.equal(store.positionQuotes.PB2611.price, 110)
+  assert.equal(store.estimatedPositionSummary.totalProfit, 1200)
+
+  // Closing the last position clears position_quotes and summary resets to null / 0.
+  store.applyInstanceDelta({
+    instance_id: 'p3',
+    delta: {
+      stream_id: 's1',
+      base_revision: 2,
+      revision: 3,
+      changes: { broker_positions: [], managed_positions: [], position_quotes: {} },
+    },
+  })
+  assert.deepEqual({ ...store.positionQuotes }, {})
+  assert.deepEqual({ ...store.estimatedPositionSummary }, {
+    totalProfit: null,
+    estimatedCount: 0,
+    brokerCount: 0,
+  })
+})
+
+test('overview isolates real from simnow/paper by default, deduplicates accounts, tracks cursor gaps, and handles paper/multi-lot', async () => {
+  const saved = new Map()
+  const timeModule = { exports: {}, Date, Intl, require: () => ({ calcTradeRecordPnlAmount: () => 0 }) }
+  vm.runInNewContext(ts.transpileModule(fs.readFileSync('src/utils/tradeTime.ts', 'utf8'), {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+  }).outputText, timeModule)
+  const poolModule = { exports: {} }
+  vm.runInNewContext(ts.transpileModule(fs.readFileSync('src/utils/conditionPool.ts', 'utf8'), {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+  }).outputText, poolModule)
+  const events = new Map()
+  let overviewCalls = []
+  let resolveInflightOverview = null
+  const api = {
+    getTraderSnapshot: async () => snapshot(),
+    traderInstanceRequest: async (op, _id, payload) => {
+      if (op === 'list') {
+        return {
+          default_instance_id: 'default',
+          instances: [
+            { instance: { id: 'default', name: '实盘主策略' }, account: { id: 'a1', kind: 'ctp', broker_id: '8000', user_id: '1001' }, paused: false },
+            { instance: { id: 'p3-sim', name: 'P3 SimNow' }, account: { id: 'a2', kind: 'ctp', broker_id: '9999', user_id: '2002' }, paused: false },
+            { instance: { id: 'paper-1', name: '本地模拟' }, account: { id: 'a3', kind: 'paper' }, paused: false },
+          ],
+        }
+      }
+      if (op === 'overview') {
+        overviewCalls.push(payload?.ids || [])
+        if (resolveInflightOverview) {
+          return await new Promise((resolve) => { resolveInflightOverview = resolve })
+        }
+        return {
+          instances: [
+            {
+              instance_id: 'default', name: '实盘主策略', account_id: 'a1', account_kind: 'ctp',
+              trading_environment: 'real', account_identity: 'ctp:8000:1001',
+              overview_ready: true, _stream_id: 'st-real', _revision: 10, paused: false, bridge_online: true,
+              health: { ready: true, sync_pending: false },
+              account: { balance: 100000, available: 80000, margin: 20000, position_profit: 100, updated_at: 1000 },
+              broker_positions: [
+                { instrument_id: 'pb2611', direction: 'buy', position: 2, today_position: 2, yd_position: 0, open_cost: 1000, position_cost: 1000, position_profit: 10, margin: 500, volume_multiple: 5 },
+              ],
+              managed_positions: [
+                { id: 'm1', instrument_id: 'pb2611', direction: 'up', volume: 1, fill_price: 100, is_closed: false },
+                { id: 'm2', instrument_id: 'pb2611', direction: 'up', volume: 1, fill_price: 100, is_closed: false },
+              ],
+              position_quotes: { PB2611: { price: 115, timestamp: 1000, valid: true } },
+              statistics: { total_trades: 8, today_closed_count: 3 },
+            },
+            {
+              instance_id: 'p3-sim', name: 'P3 SimNow', account_id: 'a2', account_kind: 'ctp',
+              trading_environment: 'simnow', account_identity: 'ctp:9999:2002',
+              overview_ready: true, _stream_id: 'st-sim', _revision: 5, paused: false, bridge_online: true,
+              health: { ready: true, sync_pending: false },
+              account: { balance: 50000, available: 45000, margin: 5000, position_profit: 20, updated_at: 1000 },
+              broker_positions: [], managed_positions: [], position_quotes: {},
+              statistics: { total_trades: 2, today_closed_count: 1 },
+            },
+            {
+              instance_id: 'paper-1', name: '本地模拟', account_id: 'a3', account_kind: 'paper',
+              trading_environment: 'paper', account_identity: 'paper:a3',
+              overview_ready: true, _stream_id: 'st-paper', _revision: 3, paused: false, bridge_online: true,
+              health: { ready: true, sync_pending: false },
+              account: { balance: 20000, available: 18000, curr_margin: 2000, position_profit: 330, updated_at: 1000 },
+              broker_positions: [
+                { instrument_id: 'pb2611', direction: 'buy', position: 1, today_position: 1, yd_position: 0, open_cost: 100, position_cost: 0, position_profit: 330, margin: 2000 },
+              ],
+              managed_positions: [], position_quotes: {},
+              statistics: { total_trades: 4, today_closed_count: 2 },
+            },
+          ].filter((row) => !payload?.ids?.length || payload.ids.includes(row.instance_id)),
+        }
+      }
+      return snapshot()
+    },
+  }
+  const context = {
+    exports: {}, Date, console, setTimeout, clearTimeout,
+    localStorage: { getItem: (k) => saved.get(k) ?? null, setItem: (k, v) => saved.set(k, v) },
+    setInterval: () => 1, clearInterval: () => {},
+    require(name) {
+      if (name === 'pinia') return { defineStore: (_, options) => () => {
+        const store = options.state()
+        for (const [key, action] of Object.entries(options.actions)) store[key] = action.bind(store)
+        for (const [key, getter] of Object.entries(options.getters)) {
+          Object.defineProperty(store, key, { get: () => getter.call(store, store) })
+        }
+        return store
+      } }
+      if (name === '@tauri-apps/api/event') return { listen: async (n, h) => { events.set(n, h); return () => events.delete(n) } }
+      if (name === '../services/api') return { api }
+      if (name === '../utils/notify') return { notify: { success() {}, error() {} } }
+      if (name === '../utils/tradingHours') return { isMarketTradingWindow: () => true }
+      if (name === '../utils/conditionPool') return poolModule.exports
+      if (name === '../utils/tradeTime') return timeModule.exports
+      if (name === '../utils/multipliers') return { DEFAULT_MULTIPLIERS: { PB: 5 }, getSymbolPrefix: (s) => s.match(/^[a-z]+/i)?.[0].toUpperCase() }
+      throw Error(`Unexpected module ${name}`)
+    },
+  }
+  vm.runInNewContext(ts.transpileModule(fs.readFileSync('src/stores/liveTrader.ts', 'utf8'), {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+  }).outputText, context)
+  const store = context.exports.useLiveTraderStore()
+  await store.startRealtime()
+  await store.setActiveTab('overview')
+
+  // Default selects ONLY real ('default'), never SimNow or Paper.
+  assert.deepEqual([...store.overviewSelectedIds], ['default'])
+  assert.equal(store.overviewSummary.hasMixedSim, false)
+  assert.equal(store.overviewSummary.balance, 100000)
+  assert.equal(store.overviewSummary.todayClosedCount, 3)
+  assert.equal(store.overviewSummary.estimatedTotal, 150) // (115*5*2 - 1000) = 150
+  assert.equal(store.overviewRows[0].positions[0].matched_managed_count, 2)
+
+  // Non-overview delta advances revision without dropping quotes or forcing resync.
+  await events.get('trader.instance.delta')({ payload: {
+    instance_id: 'default',
+    delta: { stream_id: 'st-real', base_revision: 10, revision: 11, changes: { conditions: [] } },
+  } })
+  assert.equal(store.overviewCursors.default.revision, 11)
+  assert.equal(store.overviewCursors.default.needsResync, false)
+
+  // Heartbeat with matching revision updates account.updated_at cleanly.
+  await events.get('trader.instance.heartbeat')({ payload: {
+    instance_id: 'default',
+    heartbeat: { stream_id: 'st-real', revision: 11, account_updated_at: 1015 },
+  } })
+  assert.equal(store.overviewById.default.account.updated_at, 1015)
+
+  // Adding SimNow and Paper marks mixed simulation funds and tracks Paper ledger separately.
+  store.setOverviewSelectedIds(['default', 'p3-sim', 'paper-1'])
+  await new Promise((r) => setTimeout(r, 10))
+  assert.equal(store.overviewSummary.hasMixedSim, true)
+  assert.equal(store.overviewSummary.balance, 170000)
+  assert.equal(store.overviewSummary.margin, 27000)
+  assert.equal(store.overviewSummary.brokerCount, 1) // paper excluded from 1Hz execution coverage
+  assert.equal(store.overviewSummary.paperLedgerTotal, 330)
+  assert.equal(store.overviewSummary.todayClosedCount, 6)
+
+  // Preset 'real' strips SimNow & Paper and persists selection.
+  store.selectOverviewPreset('real')
+  assert.deepEqual([...store.overviewSelectedIds], ['default'])
+  assert.equal(saved.get('ntrend_overview_instance_ids'), '["default"]')
+
+  // Stream disconnect marks bridge_online false, retains last row numbers, excludes from valid totals.
+  await events.get('trader-stream-disconnected')({})
+  assert.equal(store.overviewById.default.account.balance, 100000)
+  assert.equal(store.overviewSummary.validAccountCount, 0)
+  assert.equal(store.overviewSummary.balance, null)
+
+  // Revision gap triggers needsResync.
+  await events.get('trader.instance.delta')({ payload: {
+    instance_id: 'default',
+    delta: { stream_id: 'st-real', base_revision: 99, revision: 100, changes: { bridge_online: true } },
+  } })
+  assert.equal(store.overviewCursors.default.needsResync, true)
+
+  // Defensive whole-account dedup: duplicate account_identity picks freshest without doubling funds.
+  store.overviewSelectedIds = ['default', 'dup-real']
+  store.overviewById['dup-real'] = { ...store.overviewById.default, instance_id: 'dup-real' }
+  store.overviewById.default = { ...store.overviewById.default, bridge_online: true }
+  store.overviewCursors.default = { streamId: 'st-real', revision: 11, lastStreamAt: Date.now(), needsResync: false, pushGeneration: 1 }
+  store.overviewCursors['dup-real'] = { streamId: 'st-dup', revision: 1, lastStreamAt: Date.now(), needsResync: false, pushGeneration: 0 }
+  assert.equal(store.overviewSummary.dedupedAccounts, true)
+  assert.equal(store.overviewSummary.totalAccountCount, 1)
+  assert.equal(store.overviewSummary.balance, 100000)
 })

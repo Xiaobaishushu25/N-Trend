@@ -608,6 +608,160 @@ impl InstanceManager {
         json!({"default_instance_id":DEFAULT_INSTANCE,"instances":rows,"modules":self.registry.catalog()})
     }
 
+    /// Lightweight per-instance overview read strictly from each runtime's
+    /// latest published `SharedTraderSnapshot` without cloning history or conditions.
+    pub async fn overview(&self, ids: Option<&[String]>) -> Value {
+        let filter: Option<std::collections::HashSet<&str>> = ids
+            .filter(|list| !list.is_empty())
+            .map(|list| list.iter().map(String::as_str).collect());
+        let (instances, accounts) = {
+            let c = self.catalog.lock().await;
+            (c.instances.clone(), c.accounts.clone())
+        };
+        let mut rows = Vec::new();
+        for r in self.all().await {
+            if let Some(filter) = &filter {
+                if !filter.contains(r.definition.id.as_str()) {
+                    continue;
+                }
+            }
+            let def = instances
+                .get(&r.definition.id)
+                .cloned()
+                .unwrap_or_else(|| r.definition.clone());
+            let acc = accounts
+                .get(&def.account_id)
+                .cloned()
+                .unwrap_or_else(|| r.account.clone());
+            let published = r.published.read().await.clone();
+            let account_kind = match acc.kind {
+                AccountKind::Ctp { .. } => "ctp",
+                AccountKind::Paper { .. } => "paper",
+            };
+            let trading_environment = match &acc.kind {
+                AccountKind::Paper { .. } => "paper",
+                AccountKind::Ctp { broker_id, .. } => {
+                    let b = published
+                        .get("health")
+                        .and_then(|h| h["broker_id"].as_str())
+                        .unwrap_or(broker_id.as_str());
+                    if b == "9999" {
+                        "simnow"
+                    } else {
+                        "real"
+                    }
+                }
+            };
+            let account_identity = match &acc.kind {
+                AccountKind::Paper { .. } => format!("paper:{}", acc.id),
+                AccountKind::Ctp {
+                    broker_id, user_id, ..
+                } => {
+                    let b = published
+                        .get("health")
+                        .and_then(|h| h["broker_id"].as_str())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(broker_id.as_str());
+                    let u = published
+                        .get("health")
+                        .and_then(|h| h["user_id"].as_str())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(user_id.as_str());
+                    if !u.is_empty() {
+                        format!("ctp:{b}:{u}")
+                    } else {
+                        format!("account:{}", acc.id)
+                    }
+                }
+            };
+            if published.is_empty() {
+                let err = r
+                    .error
+                    .read()
+                    .await
+                    .clone()
+                    .or(r.runtime_error.read().await.clone())
+                    .or(r.engine.execution_error().await);
+                rows.push(json!({
+                    "instance_id": def.id,
+                    "name": def.name,
+                    "account_id": acc.id,
+                    "account_kind": account_kind,
+                    "trading_environment": trading_environment,
+                    "account_identity": account_identity,
+                    "paused": r.engine.paused().await,
+                    "overview_ready": false,
+                    "bridge_online": false,
+                    "execution_error": err,
+                    "health": Value::Null,
+                    "account": Value::Null,
+                    "broker_positions": [],
+                    "managed_positions": [],
+                    "position_quotes": {},
+                    "statistics": Value::Null,
+                }));
+                continue;
+            }
+            let active_managed: Vec<Value> = published
+                .get("managed_positions")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter(|p| {
+                    !p["is_closed"].as_bool().unwrap_or(false)
+                        && p["volume"].as_i64().unwrap_or(0) > 0
+                })
+                .map(|p| {
+                    json!({
+                        "id": p["id"],
+                        "instrument_id": p["instrument_id"],
+                        "symbol": p["symbol"],
+                        "direction": p["direction"],
+                        "volume": p["volume"],
+                        "fill_price": p["fill_price"],
+                        "initial_stop_price": p["initial_stop_price"],
+                        "current_stop_price": p["current_stop_price"],
+                        "target_price": p["target_price"],
+                        "risk": p["risk"],
+                        "is_closed": false,
+                    })
+                })
+                .collect();
+            let strategy = published
+                .get("strategy")
+                .map(|s| {
+                    json!({
+                        "strategy_id": s["strategy_id"],
+                        "code_version": s["code_version"],
+                        "revision": s["revision"],
+                    })
+                })
+                .unwrap_or(Value::Null);
+            rows.push(json!({
+                "instance_id": def.id,
+                "name": def.name,
+                "account_id": acc.id,
+                "account_kind": account_kind,
+                "trading_environment": trading_environment,
+                "account_identity": account_identity,
+                "overview_ready": true,
+                "_stream_id": published.get("_stream_id").cloned().unwrap_or(Value::Null),
+                "_revision": published.get("_revision").cloned().unwrap_or(Value::Null),
+                "paused": published.get("paused").cloned().unwrap_or(Value::Bool(false)),
+                "bridge_online": published.get("bridge_online").cloned().unwrap_or(Value::Bool(true)),
+                "execution_error": published.get("execution_error").cloned().unwrap_or(Value::Null),
+                "strategy": strategy,
+                "health": published.get("health").cloned().unwrap_or(Value::Null),
+                "account": published.get("account").cloned().unwrap_or(Value::Null),
+                "broker_positions": published.get("broker_positions").cloned().unwrap_or_else(|| json!([])),
+                "managed_positions": active_managed,
+                "position_quotes": published.get("position_quotes").cloned().unwrap_or_else(|| json!({})),
+                "statistics": published.get("statistics").cloned().unwrap_or(Value::Null),
+            }));
+        }
+        json!({ "instances": rows })
+    }
+
     /// Apply a server-wide fee schedule to every instance that has a frozen fee
     /// table. Instances without one are skipped; per-instance failures are
     /// reported instead of aborting the whole update.

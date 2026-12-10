@@ -1244,3 +1244,157 @@ async fn snapshot_fields_reuses_comparison_and_calendar_arcs_across_unchanged_pu
         third.get("strategy_comparison").unwrap(),
     ));
 }
+
+#[tokio::test]
+async fn snapshot_fields_tracks_position_quotes_validity_and_clears_when_flat() {
+    let counter = Counter::new();
+    let e = setup(&counter, "fixed_v1", "protect_only_v1", registry()).await;
+    let mut cache = execution_snapshot::ExecutionSnapshotCache::default();
+
+    let initial = e.snapshot_fields(&mut cache, false).await.unwrap();
+    assert_eq!(initial.get("position_quotes").unwrap(), &json!({}));
+
+    let now = chrono::Utc::now().timestamp();
+    {
+        let mut s = e.state.lock().await;
+        s.broker_positions.push(TraderPosition {
+            instrument_id: "pb2611".into(),
+            direction: "buy".into(),
+            position: 2,
+            yd_position: 0,
+            today_position: 2,
+            open_cost: 160000.0,
+            position_profit: 0.0,
+            margin: 16000.0,
+        });
+        s.quotes.insert(
+            "PB2611".into(),
+            ExecutionQuote {
+                instrument_id: "PB2611".into(),
+                exchange_id: "SHFE".into(),
+                underlying_symbol: "PB".into(),
+                last: 16125.0,
+                bid: 16120.0,
+                ask: 16130.0,
+                tick: 5.0,
+                lower: 15000.0,
+                upper: 17000.0,
+                timestamp: now,
+            },
+        );
+    }
+
+    let active = e.snapshot_fields(&mut cache, false).await.unwrap();
+    let second = e.snapshot_fields(&mut cache, false).await.unwrap();
+    assert_eq!(
+        active.get("position_quotes").unwrap(),
+        &json!({ "PB2611": { "price": 16125.0, "timestamp": now, "valid": true } })
+    );
+    assert!(std::ptr::eq(
+        active.get("position_quotes").unwrap(),
+        second.get("position_quotes").unwrap(),
+    ));
+
+    // Market error immediately invalidates the quote validity flag.
+    e.state.lock().await.market_error = Some("feed down".into());
+    let disconnected = e.snapshot_fields(&mut cache, false).await.unwrap();
+    assert_eq!(
+        disconnected.get("position_quotes").unwrap()["PB2611"]["valid"],
+        json!(false)
+    );
+
+    // Clearing market error with an expired timestamp stays invalid.
+    {
+        let mut s = e.state.lock().await;
+        s.market_error = None;
+        s.quotes.get_mut("PB2611").unwrap().timestamp = now - EXECUTION_QUOTE_MAX_AGE_SECONDS - 1;
+    }
+    let stale = e.snapshot_fields(&mut cache, false).await.unwrap();
+    assert_eq!(
+        stale.get("position_quotes").unwrap()["PB2611"]["valid"],
+        json!(false)
+    );
+
+    // Closing the last position clears position_quotes back to empty.
+    e.state.lock().await.broker_positions.clear();
+    let flat = e.snapshot_fields(&mut cache, false).await.unwrap();
+    assert_eq!(flat.get("position_quotes").unwrap(), &json!({}));
+
+    // Verify statistics.today_closed_count counts today's Shanghai closes only.
+    let today_exit = crate::trader::candidates::label(now);
+    let yesterday_exit = crate::trader::candidates::label(now - 86400);
+    {
+        let mut s = e.state.lock().await;
+        s.history.push(TradeRecord {
+            origin: Default::default(),
+            signal_evidence: None,
+            id: "t-today".into(),
+            condition_order_id: "c1".into(),
+            symbol: "PB".into(),
+            instrument_id: "pb2611".into(),
+            direction: "up".into(),
+            tier: PositionTier::Small,
+            volume: 1,
+            fill_price: 16000.0,
+            exit_price: 16050.0,
+            risk: 50.0,
+            initial_stop_price: 15950.0,
+            target_price: 16050.0,
+            open_ts: today_exit.clone(),
+            exit_ts: today_exit,
+            exit_reason: "target".into(),
+            realized_pnl_pts: 50.0,
+            realized_pnl_amount: 250.0,
+            r_multiple: 1.0,
+            max_mfe_r: 1.0,
+            max_mae_r: 0.0,
+            bars_held: 1,
+            event_id: None,
+            planned_entry_price: None,
+            score: None,
+            warning_bar_ts: None,
+            trigger_ts: None,
+            order_insert_ts: None,
+            user_note: None,
+            is_manual: false,
+            execution_assessment: None,
+        });
+        s.history.push(TradeRecord {
+            origin: Default::default(),
+            signal_evidence: None,
+            id: "t-yday".into(),
+            condition_order_id: "c2".into(),
+            symbol: "PB".into(),
+            instrument_id: "pb2611".into(),
+            direction: "up".into(),
+            tier: PositionTier::Small,
+            volume: 1,
+            fill_price: 16000.0,
+            exit_price: 16050.0,
+            risk: 50.0,
+            initial_stop_price: 15950.0,
+            target_price: 16050.0,
+            open_ts: yesterday_exit.clone(),
+            exit_ts: yesterday_exit,
+            exit_reason: "target".into(),
+            realized_pnl_pts: 50.0,
+            realized_pnl_amount: 250.0,
+            r_multiple: 1.0,
+            max_mfe_r: 1.0,
+            max_mae_r: 0.0,
+            bars_held: 1,
+            event_id: None,
+            planned_entry_price: None,
+            score: None,
+            warning_bar_ts: None,
+            trigger_ts: None,
+            order_insert_ts: None,
+            user_note: None,
+            is_manual: false,
+            execution_assessment: None,
+        });
+    }
+    let with_stats = e.snapshot_fields(&mut cache, false).await.unwrap();
+    assert_eq!(with_stats.get("statistics").unwrap()["total_trades"], json!(2));
+    assert_eq!(with_stats.get("statistics").unwrap()["today_closed_count"], json!(1));
+}

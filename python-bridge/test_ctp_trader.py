@@ -703,6 +703,57 @@ class MarketDataTests(unittest.TestCase):
             server.shutdown()
             server.server_close()
 
+    def test_volume_multiple_only_forwarded_when_verified_positive(self):
+        mgr = bridge.CtpTraderManager({"BrokerID": "9999", "UserID": "u1"})
+        mgr.positions = {
+            "pb2611_buy": {
+                "instrument_id": "pb2611", "direction": "buy", "position": 2,
+                "yd_position": 0, "today_position": 2,
+                "open_cost": 160000.0, "position_cost": 160000.0,
+                "position_profit": 100.0, "margin": 16000.0,
+            },
+            "rb2610_sell": {
+                "instrument_id": "rb2610", "direction": "sell", "position": 1,
+                "yd_position": 0, "today_position": 1,
+                "open_cost": 35000.0, "position_cost": 35000.0,
+                "position_profit": -50.0, "margin": 3500.0,
+            },
+        }
+        # Legacy disk cache entry without verification must not emit fabricated 1.
+        mgr.instruments_meta["pb2611"] = {"instrument_id": "pb2611", "volume_multiple": 1}
+        snap = mgr.stream_snapshot()
+        by_inst = {row["instrument_id"]: row for row in snap["broker_positions"]}
+        self.assertNotIn("volume_multiple", by_inst["pb2611"])
+        self.assertNotIn("volume_multiple", by_inst["rb2610"])
+
+        # Zero or missing VolumeMultiple from OnRspQryInstrument must not fabricate 1.
+        mgr._inflight = {"id": 11, "kind": "instrument:rb2610", "started": time.monotonic(), "rows": {}, "error": None, "revision": 0}
+        mgr.OnRspQryInstrument(
+            types.SimpleNamespace(InstrumentID="rb2610", PriceTick=1.0, ExchangeID="SHFE", VolumeMultiple=0),
+            None, 11, True,
+        )
+        self.assertIsNone(mgr.instruments_meta["rb2610"]["volume_multiple"])
+        self.assertFalse(mgr.instruments_meta["rb2610"]["volume_multiple_verified"])
+        snap = mgr.stream_snapshot()
+        by_inst = {row["instrument_id"]: row for row in snap["broker_positions"]}
+        self.assertNotIn("volume_multiple", by_inst["rb2610"])
+
+        # Real positive VolumeMultiple (including genuine 1 or 5) is verified and forwarded.
+        mgr._inflight = {"id": 12, "kind": "instrument:pb2611", "started": time.monotonic(), "rows": {}, "error": None, "revision": 0}
+        mgr.OnRspQryInstrument(
+            types.SimpleNamespace(InstrumentID="pb2611", PriceTick=5.0, ExchangeID="SHFE", VolumeMultiple=5),
+            None, 12, True,
+        )
+        mgr._inflight = {"id": 13, "kind": "instrument:rb2610", "started": time.monotonic(), "rows": {}, "error": None, "revision": 0}
+        mgr.OnRspQryInstrument(
+            types.SimpleNamespace(InstrumentID="rb2610", PriceTick=1.0, ExchangeID="SHFE", VolumeMultiple=1),
+            None, 13, True,
+        )
+        snap = mgr.stream_snapshot()
+        by_inst = {row["instrument_id"]: row for row in snap["broker_positions"]}
+        self.assertEqual(by_inst["pb2611"]["volume_multiple"], 5)
+        self.assertEqual(by_inst["rb2610"]["volume_multiple"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

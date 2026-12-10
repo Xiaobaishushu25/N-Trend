@@ -1367,6 +1367,25 @@ impl RemoteApiClient {
         }
         let (method, path) = match operation {
             "list" => (Method::GET, "trader/instances".into()),
+            "overview" => {
+                let mut url = "trader/instances/overview".to_owned();
+                if let Some(ids) = payload["ids"].as_array() {
+                    let list: Vec<&str> = ids
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .filter(|s| {
+                            !s.is_empty()
+                                && s.len() <= 80
+                                && s.bytes()
+                                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+                        })
+                        .collect();
+                    if !list.is_empty() {
+                        url = format!("{url}?ids={}", list.join(","));
+                    }
+                }
+                (Method::GET, url)
+            }
             "create" => (Method::POST, "trader/instances".into()),
             "snapshot" => (Method::GET, format!("trader/instances/{id}/snapshot")),
             "connection" => (Method::GET, format!("trader/instances/{id}/connection")),

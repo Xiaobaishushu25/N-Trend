@@ -55,6 +55,30 @@ pub async fn list(
 ) -> Json<ApiResponse<Value>> {
     response(async { Ok(manager(&ctx)?.list().await) }.await)
 }
+#[derive(Deserialize)]
+pub struct OverviewQuery {
+    #[serde(default)]
+    ids: Option<String>,
+}
+pub async fn overview(
+    State(ctx): State<Arc<ServerContext>>,
+    _: AuthDevice,
+    Query(query): Query<OverviewQuery>,
+) -> Json<ApiResponse<Value>> {
+    response(
+        async {
+            let ids = query.ids.as_deref().map(|raw| {
+                raw.split(',')
+                    .map(str::trim)
+                    .filter(|id| !id.is_empty())
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>()
+            });
+            Ok(manager(&ctx)?.overview(ids.as_deref()).await)
+        }
+        .await,
+    )
+}
 /// 实例级行情健康：配置的行情源 + 实际是否在持续收到行情。
 pub async fn market_health(
     State(ctx): State<Arc<ServerContext>>,
@@ -961,5 +985,60 @@ mod tests {
         )
         .await;
         assert!(!catalog.to_string().contains("fixture-password"));
+
+        // Overview before publisher emits returns overview_ready=false without touching raw snapshot.
+        let (_, empty_ov) = call(
+            &router,
+            "GET",
+            "/api/v2/trader/instances/overview",
+            Some("read-test"),
+            Value::Null,
+        )
+        .await;
+        assert_eq!(empty_ov["success"], true);
+        let rows = empty_ov["data"]["instances"].as_array().unwrap();
+        assert_eq!(rows.len(), 3);
+        assert!(rows.iter().all(|row| row["overview_ready"] == false && row["account"].is_null()));
+
+        // Populate r.published for the paper instance and verify strict whitelist projection & ids filter.
+        let mut pub_snap = n_protocol::trader_stream::SharedTraderSnapshot::default();
+        pub_snap.insert("_stream_id", json!("stream-paper-1"));
+        pub_snap.insert("_revision", json!(7));
+        pub_snap.insert("paused", json!(false));
+        pub_snap.insert("bridge_online", json!(true));
+        pub_snap.insert("health", json!({ "ready": true, "sync_pending": false, "account_updated_at": 100.0 }));
+        pub_snap.insert("account", json!({ "balance": 200000.0, "available": 180000.0, "margin": 20000.0, "position_profit": 350.0, "updated_at": 100.0 }));
+        pub_snap.insert("broker_positions", json!([{ "instrument_id": "pb2611", "direction": "buy", "position": 2 }]));
+        pub_snap.insert("managed_positions", json!([
+            { "id": "active-1", "instrument_id": "pb2611", "direction": "up", "volume": 2, "fill_price": 16000.0, "is_closed": false },
+            { "id": "closed-1", "instrument_id": "pb2611", "direction": "up", "volume": 0, "fill_price": 15900.0, "is_closed": true }
+        ]));
+        pub_snap.insert("position_quotes", json!({ "PB2611": { "price": 16050.0, "timestamp": 100, "valid": true } }));
+        pub_snap.insert("statistics", json!({ "total_trades": 5, "today_closed_count": 2 }));
+        pub_snap.insert("history", json!([{ "id": "should-not-appear" }]));
+        pub_snap.insert("conditions", json!([{ "id": "cond-should-not-appear" }]));
+        *ctx.instances.get().unwrap().get(id).await.unwrap().published.write().await = pub_snap;
+
+        let (_, filtered_ov) = call(
+            &router,
+            "GET",
+            &format!("/api/v2/trader/instances/overview?ids={id}"),
+            Some("read-test"),
+            Value::Null,
+        )
+        .await;
+        let filtered_rows = filtered_ov["data"]["instances"].as_array().unwrap();
+        assert_eq!(filtered_rows.len(), 1);
+        let row = &filtered_rows[0];
+        assert_eq!(row["overview_ready"], true);
+        assert_eq!(row["_stream_id"], "stream-paper-1");
+        assert_eq!(row["_revision"], 7);
+        assert_eq!(row["trading_environment"], "paper");
+        assert_eq!(row["statistics"]["today_closed_count"], 2);
+        assert_eq!(row["managed_positions"].as_array().unwrap().len(), 1);
+        assert_eq!(row["managed_positions"][0]["id"], "active-1");
+        assert!(row.get("history").is_none());
+        assert!(row.get("conditions").is_none());
+        assert!(row.get("strategy_diagnostics").is_none());
     }
 }

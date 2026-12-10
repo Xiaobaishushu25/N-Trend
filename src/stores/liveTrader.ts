@@ -1,5 +1,5 @@
 import { defineStore } from 'pinia'
-import { api, onQuotesUpdated } from '../services/api'
+import { api } from '../services/api'
 import { listen, type UnlistenFn } from '@tauri-apps/api/event'
 import { DEFAULT_MULTIPLIERS, getSymbolPrefix } from '../utils/multipliers'
 import { notify } from '../utils/notify'
@@ -12,13 +12,17 @@ import type {
   ExecutionConfig,
   TraderAccount,
   LiveBrokerPosition,
+  PositionQuoteSnapshot,
   LiveConditionOrder,
   LiveManagedPosition,
+  OverviewManagedPosition,
+  TraderOverviewInstance,
   PositionCloseProgress,
   LiveTradeRecord,
   LiveTradeStatistics,
   ExecutionOrder,
   TraderInstanceCatalog,
+  TraderInstanceRow,
   SimnowLoginInput,
   StrategyDefinition,
   StrategyDiagnostics,
@@ -26,7 +30,150 @@ import type {
   TradeFeeSummary,
 } from '../types'
 
-export type LiveTraderTab = 'positions' | 'conditions' | 'history' | 'comparison' | 'orders'
+export type LiveTraderTab = 'overview' | 'positions' | 'conditions' | 'history' | 'comparison' | 'orders'
+
+export interface CombinedPositionRow<M extends LiveManagedPosition | OverviewManagedPosition = LiveManagedPosition> {
+  instrument_id: string
+  direction: string
+  position: number
+  today_position: number
+  yd_position: number
+  open_cost: number
+  avg_price: number
+  position_profit: number
+  profit_is_estimated: boolean
+  profit_source: 'estimated' | 'counter' | 'paper' | 'none'
+  margin: number
+  is_broker: boolean
+  matched_managed_count: number
+  managed?: M
+}
+
+const OVERVIEW_STORAGE_KEY = 'ntrend_overview_instance_ids'
+const OVERVIEW_DELTA_KEYS = [
+  'health',
+  'account',
+  'broker_positions',
+  'managed_positions',
+  'position_quotes',
+  'statistics',
+  'bridge_online',
+  'paused',
+  'execution_error',
+  'strategy',
+] as const
+
+export function inferInstanceEnvironment(row: TraderInstanceRow): 'real' | 'simnow' | 'paper' {
+  if (row.account.kind === 'paper') return 'paper'
+  if (row.account.broker_id === '9999') return 'simnow'
+  return 'real'
+}
+
+function buildCombinedPositions<M extends LiveManagedPosition | OverviewManagedPosition>(params: {
+  tradingEnvironment?: 'real' | 'simnow' | 'paper'
+  isReady: boolean
+  syncPending: boolean
+  streamAlive: boolean
+  brokerPositions: LiveBrokerPosition[]
+  managedPositions: M[]
+  positionQuotes: Record<string, PositionQuoteSnapshot>
+}): {
+  rows: CombinedPositionRow<M>[]
+  estimatedTotal: number | null
+  estimatedCount: number
+  brokerCount: number
+  paperLedgerTotal: number | null
+} {
+  const rows: CombinedPositionRow<M>[] = []
+  const isPaper = params.tradingEnvironment === 'paper'
+
+  for (const bp of params.brokerPositions) {
+    if (bp.position <= 0) continue
+    const matched = params.managedPositions.filter(
+      (m) => m.instrument_id.toLowerCase() === bp.instrument_id.toLowerCase() && !m.is_closed
+        && (m.direction === 'up' ? 'buy' : 'sell') === bp.direction,
+    )
+    const inst = bp.instrument_id.toLowerCase()
+    const verifiedMult = bp.volume_multiple != null && Number.isFinite(bp.volume_multiple) && bp.volume_multiple > 0
+      ? bp.volume_multiple
+      : undefined
+    const mult = verifiedMult ?? DEFAULT_MULTIPLIERS[getSymbolPrefix(inst)]
+    const avgPrice = mult && bp.position > 0 && bp.open_cost > 0 ? bp.open_cost / (bp.position * mult) : 0
+    // Never substitute a continuous/main contract for the actual held contract.
+    const pq = params.positionQuotes[bp.instrument_id.trim().toUpperCase()]
+    const canEstimate = Boolean(
+      !isPaper
+      && params.isReady
+      && !params.syncPending
+      && params.streamAlive
+      && mult && mult > 0
+      && bp.position_cost > 0
+      && pq?.valid === true
+      && Number.isFinite(pq.price)
+      && pq.price > 0,
+    )
+    const estimatedProfit = canEstimate
+      ? (bp.direction === 'buy' ? 1 : -1) * (pq!.price * mult! * bp.position - bp.position_cost)
+      : bp.position_profit
+    rows.push({
+      instrument_id: bp.instrument_id,
+      direction: bp.direction,
+      position: bp.position,
+      today_position: bp.today_position,
+      yd_position: bp.yd_position,
+      open_cost: bp.open_cost,
+      avg_price: avgPrice,
+      position_profit: estimatedProfit,
+      profit_is_estimated: canEstimate,
+      profit_source: isPaper ? 'paper' : canEstimate ? 'estimated' : 'counter',
+      margin: bp.margin,
+      is_broker: true,
+      matched_managed_count: matched.length,
+      managed: matched[0],
+    })
+  }
+
+  for (const mp of params.managedPositions) {
+    if (mp.is_closed) continue
+    const direction = mp.direction === 'up' ? 'buy' : 'sell'
+    const exists = rows.some(
+      (item) => item.instrument_id.toLowerCase() === mp.instrument_id.toLowerCase() && item.direction === direction,
+    )
+    if (!exists) {
+      rows.push({
+        instrument_id: mp.instrument_id,
+        direction,
+        position: mp.volume,
+        today_position: mp.volume,
+        yd_position: 0,
+        open_cost: mp.fill_price * mp.volume,
+        avg_price: mp.fill_price,
+        position_profit: 0,
+        profit_is_estimated: false,
+        profit_source: 'none',
+        margin: 0,
+        is_broker: false,
+        matched_managed_count: 1,
+        managed: mp,
+      })
+    }
+  }
+
+  const brokerRows = rows.filter((p) => p.is_broker && p.position > 0)
+  const estimatedRows = brokerRows.filter((p) => p.profit_is_estimated)
+  const paperRows = brokerRows.filter((p) => p.profit_source === 'paper')
+  return {
+    rows,
+    estimatedTotal: estimatedRows.length > 0
+      ? estimatedRows.reduce((sum, p) => sum + p.position_profit, 0)
+      : null,
+    estimatedCount: estimatedRows.length,
+    brokerCount: isPaper ? 0 : brokerRows.length,
+    paperLedgerTotal: paperRows.length > 0
+      ? paperRows.reduce((sum, p) => sum + p.position_profit, 0)
+      : null,
+  }
+}
 
 interface V3EvidenceMetrics { score: number | null; b1: number | null }
 
@@ -161,7 +308,22 @@ export const useLiveTraderStore = defineStore('liveTrader', {
     marketHealthUnsupported: false,
     lastMarketFetchAt: 0,
     marketWasTrading: null as boolean | null,
-    quotes: {} as Record<string, { price: number; receivedAt: number }>,
+    positionQuotes: {} as Record<string, PositionQuoteSnapshot>,
+    overviewSelectedIds: [] as string[],
+    overviewSelectionInitialized: false,
+    overviewById: {} as Record<string, TraderOverviewInstance>,
+    overviewCursors: {} as Record<string, {
+      streamId: string
+      revision: number
+      lastStreamAt: number
+      needsResync: boolean
+      pushGeneration: number
+    }>,
+    overviewLoading: false,
+    overviewError: '',
+    overviewSeq: 0,
+    overviewResyncTimer: null as ReturnType<typeof setTimeout> | null,
+    lastOverviewRecoveryAt: 0,
   }),
 
   getters: {
@@ -174,92 +336,184 @@ export const useLiveTraderStore = defineStore('liveTrader', {
     activePositions(): LiveManagedPosition[] {
       return this.managedPositions.filter((p) => !p.is_closed)
     },
-    combinedPositions(): Array<{
-      instrument_id: string
-      direction: string
-      position: number
-      today_position: number
-      yd_position: number
-      open_cost: number
-      avg_price: number
-      position_profit: number
-      profit_is_estimated: boolean
-      margin: number
-      is_broker: boolean
-      managed?: LiveManagedPosition
-    }> {
-      const list: Array<{
-        instrument_id: string
-        direction: string
-        position: number
-        today_position: number
-        yd_position: number
-        open_cost: number
-        avg_price: number
-        position_profit: number
-        profit_is_estimated: boolean
-        margin: number
-        is_broker: boolean
-        managed?: LiveManagedPosition
-      }> = []
-
-      for (const bp of this.brokerPositions) {
-        if (bp.position <= 0) continue
-        const managed = this.managedPositions.find(
-          (m) => m.instrument_id.toLowerCase() === bp.instrument_id.toLowerCase() && !m.is_closed
-            && (m.direction === 'up' ? 'buy' : 'sell') === bp.direction,
-        )
-        const inst = bp.instrument_id.toLowerCase()
-        const mult = DEFAULT_MULTIPLIERS[getSymbolPrefix(inst)]
-        const avgPrice = mult && bp.position > 0 && bp.open_cost > 0 ? bp.open_cost / (bp.position * mult) : 0
-        // Never substitute a continuous/main contract for the actual held contract.
-        const quote = this.quotes[inst]
-        const canEstimate = Boolean(this.isReady && !this.health?.sync_pending && mult && quote
-          && this.now - quote.receivedAt < 15000 && bp.position_cost > 0)
-        const estimatedProfit = canEstimate
-          ? (bp.direction === 'buy' ? 1 : -1) * (quote.price * mult * bp.position - bp.position_cost)
-          : bp.position_profit
-        list.push({
-          instrument_id: bp.instrument_id,
-          direction: bp.direction,
-          position: bp.position,
-          today_position: bp.today_position,
-          yd_position: bp.yd_position,
-          open_cost: bp.open_cost,
-          avg_price: avgPrice,
-          position_profit: estimatedProfit,
-          profit_is_estimated: canEstimate,
-          margin: bp.margin,
-          is_broker: true,
-          managed,
-        })
+    combinedPositions(): CombinedPositionRow[] {
+      const streamAlive = Boolean(
+        this.bridgeOnline
+        && this.lastPushAt > 0
+        && this.now - this.lastPushAt <= 45000,
+      )
+      return buildCombinedPositions({
+        tradingEnvironment: this.tradingEnvironment,
+        isReady: this.isReady,
+        syncPending: Boolean(this.health?.sync_pending),
+        streamAlive,
+        brokerPositions: this.brokerPositions,
+        managedPositions: this.managedPositions,
+        positionQuotes: this.positionQuotes,
+      }).rows
+    },
+    estimatedPositionSummary(): {
+      totalProfit: number | null
+      estimatedCount: number
+      brokerCount: number
+    } {
+      const brokerRows = this.combinedPositions.filter((p) => p.is_broker && p.position > 0)
+      const estimatedRows = brokerRows.filter((p) => p.profit_is_estimated)
+      return {
+        totalProfit: estimatedRows.length > 0
+          ? estimatedRows.reduce((sum, p) => sum + p.position_profit, 0)
+          : null,
+        estimatedCount: estimatedRows.length,
+        brokerCount: brokerRows.length,
       }
-
-      for (const mp of this.managedPositions) {
-        if (mp.is_closed) continue
-        const direction = mp.direction === 'up' ? 'buy' : 'sell'
-        const exists = list.some(
-          (item) => item.instrument_id.toLowerCase() === mp.instrument_id.toLowerCase() && item.direction === direction,
-        )
-        if (!exists) {
-          list.push({
-            instrument_id: mp.instrument_id,
-            direction,
-            position: mp.volume,
-            today_position: mp.volume,
-            yd_position: 0,
-            open_cost: mp.fill_price * mp.volume,
-            avg_price: mp.fill_price,
-            position_profit: 0,
-            profit_is_estimated: false,
-            margin: 0,
-            is_broker: false,
-            managed: mp,
+    },
+    overviewRows(): Array<{
+      instance: TraderOverviewInstance
+      streamAlive: boolean
+      fundsValid: boolean
+      positions: CombinedPositionRow<OverviewManagedPosition>[]
+      estimatedTotal: number | null
+      estimatedCount: number
+      brokerCount: number
+      paperLedgerTotal: number | null
+      lastStreamAt: number
+      needsResync: boolean
+    }> {
+      return this.overviewSelectedIds
+        .map((id) => this.overviewById[id])
+        .filter((row): row is TraderOverviewInstance => Boolean(row))
+        .map((row) => {
+          const cursor = this.overviewCursors[row.instance_id]
+          const lastStreamAt = cursor?.lastStreamAt ?? 0
+          const streamAlive = Boolean(
+            row.overview_ready
+            && row.bridge_online
+            && lastStreamAt > 0
+            && this.now - lastStreamAt <= 45000,
+          )
+          const fundsValid = Boolean(
+            streamAlive
+            && row.account != null
+            && (row.trading_environment === 'paper' || row.health?.ready),
+          )
+          const computed = buildCombinedPositions({
+            tradingEnvironment: row.trading_environment,
+            isReady: Boolean(row.trading_environment === 'paper' || row.health?.ready),
+            syncPending: Boolean(row.health?.sync_pending),
+            streamAlive,
+            brokerPositions: row.broker_positions || [],
+            managedPositions: row.managed_positions || [],
+            positionQuotes: row.position_quotes || {},
           })
+          return {
+            instance: row,
+            streamAlive,
+            fundsValid,
+            positions: computed.rows,
+            estimatedTotal: computed.estimatedTotal,
+            estimatedCount: computed.estimatedCount,
+            brokerCount: computed.brokerCount,
+            paperLedgerTotal: computed.paperLedgerTotal,
+            lastStreamAt,
+            needsResync: Boolean(cursor?.needsResync || !row.overview_ready),
+          }
+        })
+    },
+    overviewSummary(): {
+      selectedCount: number
+      totalAccountCount: number
+      validAccountCount: number
+      dedupedAccounts: boolean
+      hasReal: boolean
+      hasSimnow: boolean
+      hasPaper: boolean
+      hasMixedSim: boolean
+      balance: number | null
+      available: number | null
+      margin: number | null
+      brokerPositionProfit: number | null
+      estimatedTotal: number | null
+      estimatedCount: number
+      brokerCount: number
+      paperLedgerTotal: number | null
+      todayClosedCount: number
+    } {
+      const rows = this.overviewRows
+      const byAccount = new Map<string, typeof rows[number]>()
+      const score = (entry: typeof rows[number]) =>
+        (entry.fundsValid ? 4 : 0)
+        + (entry.instance.overview_ready ? 2 : 0)
+        + (entry.instance.bridge_online ? 1 : 0)
+      for (const entry of rows) {
+        const key = entry.instance.account_identity || entry.instance.instance_id
+        const existing = byAccount.get(key)
+        if (!existing) {
+          byAccount.set(key, entry)
+          continue
+        }
+        const curScore = score(entry)
+        const oldScore = score(existing)
+        const curTs = entry.instance.account?.updated_at ?? 0
+        const oldTs = existing.instance.account?.updated_at ?? 0
+        if (curScore > oldScore || (curScore === oldScore && curTs > oldTs)) {
+          byAccount.set(key, entry)
         }
       }
+      const uniqueAccounts = [...byAccount.values()]
+      const validAccounts = uniqueAccounts.filter((entry) => entry.fundsValid && entry.instance.account)
+      let balance = 0
+      let available = 0
+      let margin = 0
+      let brokerPositionProfit = 0
+      for (const entry of validAccounts) {
+        const acc = entry.instance.account!
+        balance += acc.balance || 0
+        available += acc.available || 0
+        margin += acc.margin ?? acc.curr_margin ?? 0
+        brokerPositionProfit += acc.position_profit || 0
+      }
 
-      return list
+      let estimatedSum = 0
+      let estimatedCount = 0
+      let brokerCount = 0
+      let paperSum = 0
+      let hasPaperLedger = false
+      for (const entry of uniqueAccounts) {
+        if (entry.instance.trading_environment === 'paper') {
+          if (entry.paperLedgerTotal != null) {
+            paperSum += entry.paperLedgerTotal
+            hasPaperLedger = true
+          }
+          continue
+        }
+        brokerCount += entry.brokerCount
+        estimatedCount += entry.estimatedCount
+        if (entry.estimatedTotal != null) estimatedSum += entry.estimatedTotal
+      }
+
+      const hasReal = rows.some((r) => r.instance.trading_environment === 'real')
+      const hasSimnow = rows.some((r) => r.instance.trading_environment === 'simnow')
+      const hasPaper = rows.some((r) => r.instance.trading_environment === 'paper')
+
+      return {
+        selectedCount: rows.length,
+        totalAccountCount: uniqueAccounts.length,
+        validAccountCount: validAccounts.length,
+        dedupedAccounts: uniqueAccounts.length < rows.length,
+        hasReal,
+        hasSimnow,
+        hasPaper,
+        hasMixedSim: hasReal && (hasSimnow || hasPaper),
+        balance: validAccounts.length > 0 ? balance : null,
+        available: validAccounts.length > 0 ? available : null,
+        margin: validAccounts.length > 0 ? margin : null,
+        brokerPositionProfit: validAccounts.length > 0 ? brokerPositionProfit : null,
+        estimatedTotal: estimatedCount > 0 ? estimatedSum : null,
+        estimatedCount,
+        brokerCount,
+        paperLedgerTotal: hasPaperLedger ? paperSum : null,
+        todayClosedCount: rows.reduce((sum, r) => sum + (r.instance.statistics?.today_closed_count ?? 0), 0),
+      }
     },
     activeConditions(): LiveConditionOrder[] {
       const activeStates = new Set([
@@ -491,6 +745,7 @@ export const useLiveTraderStore = defineStore('liveTrader', {
         if (!catalog || !Array.isArray(catalog.instances)) throw new Error('服务端返回的账户列表格式不正确')
         this.instanceCatalog = catalog
         this.instancesSupported = true
+        this.initOverviewSelection()
       } catch (e: any) {
         const message = typeof e === 'string' ? e : e?.message || String(e)
         if (/\b404\b/.test(message)) {
@@ -549,7 +804,7 @@ export const useLiveTraderStore = defineStore('liveTrader', {
       this.brokerPositions = []; this.managedPositions = []; this.conditions = []; this.history = []
       this.closeProgress = []; this.closeRequest = null
       this.statistics = null; this.strategyStatistics = null; this.executionQualitySummary = null
-      this.executionIncidents = []; this.strategyComparison = null; this.quotes = {}
+      this.executionIncidents = []; this.strategyComparison = null; this.positionQuotes = {}
       this.currentStrategy = null; this.strategyDiagnostics = null; this.strategyRevisions = []
       this.executionOrdersSeq++; this.executionOrders = []; this.executionOrdersTotal = 0
       this.executionOrdersPage = 1; this.executionOrdersError = ''; this.executionOrdersLoading = false
@@ -572,7 +827,7 @@ export const useLiveTraderStore = defineStore('liveTrader', {
       const result = await api.traderInstanceRequest('login', id, credentials)
       if (id === this.selectedInstanceId) {
         this.health = null; this.account = null; this.bridgeOnline = false
-        this.brokerPositions = []; this.errorMsg = null
+        this.brokerPositions = []; this.positionQuotes = {}; this.errorMsg = null
         this.closeProgress = []; this.closeRequest = null
         this.instanceGeneration++; this.pushRevision++
         this.refreshing = false
@@ -622,7 +877,7 @@ export const useLiveTraderStore = defineStore('liveTrader', {
       const baseline: LiveTraderSnapshot = {
         instance_id: this.selectedInstanceId, source: 'server', health: this.health, account: this.account,
         trading_environment: this.tradingEnvironment,
-        broker_positions: this.brokerPositions, config: this.config || undefined,
+        broker_positions: this.brokerPositions, position_quotes: this.positionQuotes, config: this.config || undefined,
         managed_positions: this.managedPositions, conditions, history: this.history,
         close_progress: this.closeProgress,
         statistics: this.statistics, strategy_statistics: this.strategyStatistics,
@@ -642,7 +897,7 @@ export const useLiveTraderStore = defineStore('liveTrader', {
       if (snapshot._stream_id && snapshot._stream_id === this.instanceStreamId && (snapshot._revision ?? 0) < this.instanceRevision) return
       if (snapshot._stream_id) { this.instanceStreamId = snapshot._stream_id; this.instanceRevision = snapshot._revision ?? 0 }
       if (snapshot.source && snapshot.source !== this.snapshotSource) {
-        this.quotes = {}
+        this.positionQuotes = {}
         this.closeProgress = []
         this.strategyStatistics = null
         this.executionQualitySummary = null
@@ -662,6 +917,10 @@ export const useLiveTraderStore = defineStore('liveTrader', {
       this.bridgeOnline = snapshot.bridge_online !== false
       if (snapshot.account !== undefined) this.account = snapshot.account
       this.brokerPositions = snapshot.broker_positions || []
+      if (snapshot.position_quotes !== undefined) this.positionQuotes = snapshot.position_quotes || {}
+      if (snapshot.source !== 'local' && snapshot.bridge_online !== false) {
+        this.lastPushAt = Date.now()
+      }
       if (snapshot.config) this.config = snapshot.config
       if (snapshot.managed_positions) this.managedPositions = snapshot.managed_positions
       if (snapshot.close_progress !== undefined) this.closeProgress = snapshot.close_progress
@@ -715,7 +974,10 @@ export const useLiveTraderStore = defineStore('liveTrader', {
         if (revision !== this.pushRevision) return // A newer push supersedes this HTTP response.
         if (res?.success === false) throw new Error(res.error || '交易快照尚未就绪')
         const snapshot = res?.data !== undefined ? res.data : res
-        if (snapshot) this.applySnapshot(snapshot)
+        if (snapshot) {
+          this.now = Date.now()
+          this.applySnapshot(snapshot)
+        }
       } catch (e: any) {
         if (revision !== this.pushRevision || generation !== this.instanceGeneration) return
         this.errorMsg = typeof e === 'string' ? e : e?.message || '获取交易快照失败'
@@ -736,25 +998,45 @@ export const useLiveTraderStore = defineStore('liveTrader', {
       }
       try {
         await add(listen<LiveTraderSnapshot>('trader-updated', ({ payload }) => {
+          if (this.activeTab === 'overview' && this.overviewSelectedIds.includes('default')) {
+            this.applyOverviewDefaultSnapshot(payload)
+          }
           if (this.selectedInstanceId !== 'default') return
           this.pushRevision++
           this.lastPushAt = Date.now()
           this.applySnapshot(payload)
         }))
-        await add(listen<Parameters<typeof this.applyInstanceDelta>[0]>('trader.instance.delta', ({ payload }) => this.applyInstanceDelta(payload)))
-        await add(listen<{ instance_id: string; heartbeat: { stream_id: string; revision: number } }>('trader.instance.heartbeat', ({ payload }) => {
+        await add(listen<Parameters<typeof this.applyInstanceDelta>[0]>('trader.instance.delta', ({ payload }) => {
+          this.applyOverviewDelta(payload)
+          this.applyInstanceDelta(payload)
+        }))
+        await add(listen<{
+          instance_id: string
+          heartbeat: { stream_id: string; revision: number; health?: CtpHealth | null; account_updated_at?: number | null }
+        }>('trader.instance.heartbeat', ({ payload }) => {
+          this.applyOverviewHeartbeat(payload.instance_id, payload.heartbeat)
           if (payload.instance_id !== this.selectedInstanceId) return
           if (payload.heartbeat.stream_id !== this.instanceStreamId || payload.heartbeat.revision !== this.instanceRevision) { void this.refresh(); return }
           this.lastPushAt = Date.now()
         }))
         await add(listen('trader-heartbeat', () => {
+          if (this.activeTab === 'overview' && this.overviewSelectedIds.includes('default')) {
+            const cur = this.overviewCursors.default
+            if (cur && this.overviewById.default?.overview_ready) cur.lastStreamAt = Date.now()
+          }
           if (this.selectedInstanceId !== 'default') return
           this.lastPushAt = Date.now()
           if ((!this.bridgeOnline || this.errorMsg || !this.account) && isMarketTradingWindow(new Date(this.now))) {
             void this.refresh()
           }
         }))
-        await add(listen('trader-resync-needed', () => { void this.refresh() }))
+        await add(listen('trader-resync-needed', () => {
+          if (this.activeTab === 'overview' && this.overviewSelectedIds.includes('default')) {
+            const cur = this.overviewCursors.default
+            if (cur) { cur.needsResync = true; this.scheduleOverviewResync() }
+          }
+          void this.refresh()
+        }))
         await add(listen<string>('connection-status-changed', ({ payload }) => {
           if (payload === 'connected') {
             // 重连后服务端可能已升级：重新探测行情观测接口。
@@ -762,11 +1044,15 @@ export const useLiveTraderStore = defineStore('liveTrader', {
             this.lastMarketFetchAt = 0
             void this.loadInstances()
             void this.loadMarketHealth()
+            if (this.activeTab === 'overview' && this.overviewSelectedIds.length > 0) {
+              void this.loadOverview(this.overviewSelectedIds)
+            }
           }
           if (payload !== 'connected' && this.snapshotSource !== 'local') {
             this.lastPushAt = 0
             this.bridgeOnline = false
             if (this.health) this.health = { ...this.health, ready: false, healthy: false }
+            this.markOverviewDisconnected()
           }
         }))
         // Native transport reconstructs versioned trader deltas before emitting.
@@ -775,13 +1061,7 @@ export const useLiveTraderStore = defineStore('liveTrader', {
           this.lastPushAt = 0
           this.bridgeOnline = false
           if (this.health) this.health = { ...this.health, ready: false, healthy: false }
-        }))
-        await add(onQuotesUpdated((quotes) => {
-          for (const quote of quotes) {
-            if (quote.latest != null && Number.isFinite(quote.latest) && quote.latest > 0) {
-              this.quotes[quote.code.toLowerCase()] = { price: quote.latest, receivedAt: Date.now() }
-            }
-          }
+          this.markOverviewDisconnected()
         }))
       } catch {
         // Browser preview or unavailable native events: use cache-only recovery reads.
@@ -812,6 +1092,22 @@ export const useLiveTraderStore = defineStore('liveTrader', {
           this.lastRecoveryAt = this.now
           void this.refresh()
         }
+        if (this.activeTab === 'overview' && this.overviewSelectedIds.length > 0 && !this.overviewLoading) {
+          const staleOrPending = this.overviewSelectedIds.filter((id) => {
+            const entry = this.overviewById[id]
+            const cur = this.overviewCursors[id]
+            if (!entry || !entry.overview_ready || cur?.needsResync) return true
+            if (!entry.bridge_online || !cur || cur.lastStreamAt === 0) return true
+            return this.now - cur.lastStreamAt > staleTimeout
+          })
+          const ovInterval = staleOrPending.some((id) => this.overviewCursors[id]?.needsResync || !this.overviewById[id]?.overview_ready)
+            ? 5000
+            : 15000
+          if (staleOrPending.length > 0 && this.now - this.lastOverviewRecoveryAt > ovInterval) {
+            this.lastOverviewRecoveryAt = this.now
+            void this.loadOverview(staleOrPending)
+          }
+        }
       }, 1000)
     },
 
@@ -821,7 +1117,375 @@ export const useLiveTraderStore = defineStore('liveTrader', {
       this.executionOrdersLoading = false
       if (this.pollTimer) clearInterval(this.pollTimer)
       this.pollTimer = null
+      if (this.overviewResyncTimer) clearTimeout(this.overviewResyncTimer)
+      this.overviewResyncTimer = null
       this.realtimeListeners.splice(0).forEach((unlisten) => unlisten())
+    },
+
+    initOverviewSelection() {
+      const catalogRows = this.instanceCatalog?.instances || []
+      const validIds = new Set(catalogRows.map((r) => r.instance.id))
+      if (!this.overviewSelectionInitialized) {
+        let saved: string[] | null = null
+        try {
+          const raw = typeof localStorage !== 'undefined' && typeof localStorage.getItem === 'function'
+            ? localStorage.getItem(OVERVIEW_STORAGE_KEY)
+            : null
+          if (raw != null) {
+            const parsed = JSON.parse(raw)
+            if (Array.isArray(parsed)) {
+              saved = parsed.filter((id): id is string => typeof id === 'string' && validIds.has(id))
+            }
+          }
+        } catch {
+          saved = null
+        }
+        if (saved != null) {
+          this.overviewSelectedIds = saved
+        } else {
+          const realIds = catalogRows.filter((r) => inferInstanceEnvironment(r) === 'real').map((r) => r.instance.id)
+          if (realIds.length > 0) {
+            this.overviewSelectedIds = realIds
+          } else {
+            const simnowIds = catalogRows.filter((r) => inferInstanceEnvironment(r) === 'simnow').map((r) => r.instance.id)
+            this.overviewSelectedIds = simnowIds.length > 0
+              ? simnowIds
+              : catalogRows.map((r) => r.instance.id)
+          }
+        }
+        this.overviewSelectionInitialized = true
+      } else if (catalogRows.length > 0) {
+        const filtered = this.overviewSelectedIds.filter((id) => validIds.has(id))
+        if (filtered.length !== this.overviewSelectedIds.length) {
+          this.setOverviewSelectedIds(filtered)
+        }
+      }
+    },
+
+    setOverviewSelectedIds(ids: string[]) {
+      const catalogRows = this.instanceCatalog?.instances
+      const validIds = catalogRows ? new Set(catalogRows.map((r) => r.instance.id)) : null
+      const next: string[] = []
+      for (const id of ids) {
+        if (typeof id !== 'string' || !id || next.includes(id)) continue
+        if (validIds && !validIds.has(id)) continue
+        next.push(id)
+      }
+      const nextSet = new Set(next)
+      const added = next.filter((id) => !this.overviewById[id])
+      for (const existingId of Object.keys(this.overviewById)) {
+        if (!nextSet.has(existingId)) {
+          delete this.overviewById[existingId]
+          delete this.overviewCursors[existingId]
+        }
+      }
+      this.overviewSelectedIds = next
+      this.overviewSelectionInitialized = true
+      try {
+        if (typeof localStorage !== 'undefined' && typeof localStorage.setItem === 'function') {
+          localStorage.setItem(OVERVIEW_STORAGE_KEY, JSON.stringify(next))
+        }
+      } catch {
+        // Ignore storage write errors in restricted environments.
+      }
+      if (this.activeTab === 'overview' && added.length > 0) {
+        void this.loadOverview(added)
+      }
+    },
+
+    toggleOverviewInstance(id: string) {
+      if (this.overviewSelectedIds.includes(id)) {
+        this.setOverviewSelectedIds(this.overviewSelectedIds.filter((item) => item !== id))
+      } else {
+        this.setOverviewSelectedIds([...this.overviewSelectedIds, id])
+      }
+    },
+
+    selectOverviewPreset(preset: 'real' | 'all' | 'clear') {
+      if (preset === 'clear') {
+        this.setOverviewSelectedIds([])
+        return
+      }
+      const rows = this.instanceCatalog?.instances || []
+      const ids = preset === 'real'
+        ? rows.filter((r) => inferInstanceEnvironment(r) === 'real').map((r) => r.instance.id)
+        : rows.map((r) => r.instance.id)
+      this.setOverviewSelectedIds(ids)
+    },
+
+    async setActiveTab(tab: LiveTraderTab) {
+      this.activeTab = tab
+      if (tab === 'overview') {
+        if (!this.instanceCatalog) {
+          await this.loadInstances()
+        } else if (!this.overviewSelectionInitialized) {
+          this.initOverviewSelection()
+        }
+        await this.loadOverview(this.overviewSelectedIds)
+      }
+    },
+
+    async loadOverview(ids?: string[]) {
+      if (typeof api.traderInstanceRequest !== 'function') return
+      const targetIds = (ids ?? this.overviewSelectedIds).filter((id) => this.overviewSelectedIds.includes(id))
+      if (targetIds.length === 0) {
+        this.overviewLoading = false
+        this.overviewError = ''
+        return
+      }
+      const seq = ++this.overviewSeq
+      const startPushGen = new Map(
+        targetIds.map((id) => [id, this.overviewCursors[id]?.pushGeneration ?? 0]),
+      )
+      this.overviewLoading = true
+      this.overviewError = ''
+      try {
+        const res = await api.traderInstanceRequest<{ instances: TraderOverviewInstance[] }>(
+          'overview',
+          undefined,
+          { ids: targetIds },
+        )
+        const rows = Array.isArray(res?.instances) ? res.instances : []
+        const now = Date.now()
+        this.now = Math.max(this.now, now)
+        for (const row of rows) {
+          const id = row.instance_id
+          if (!this.overviewSelectedIds.includes(id)) continue
+          const cur = this.overviewCursors[id]
+          const startGen = startPushGen.get(id) ?? 0
+          if (
+            cur
+            && cur.pushGeneration !== startGen
+            && row._stream_id
+            && cur.streamId === row._stream_id
+            && cur.revision >= (row._revision ?? 0)
+          ) {
+            continue
+          }
+          const activeManaged = Array.isArray(row.managed_positions)
+            ? row.managed_positions.filter((p) => !p.is_closed && p.volume > 0)
+            : []
+          this.overviewById[id] = {
+            ...row,
+            managed_positions: activeManaged,
+            broker_positions: row.broker_positions || [],
+            position_quotes: row.position_quotes || {},
+          }
+          this.overviewCursors[id] = {
+            streamId: row._stream_id || '',
+            revision: row._revision ?? 0,
+            lastStreamAt: row.overview_ready && row.bridge_online ? now : 0,
+            needsResync: !row.overview_ready,
+            pushGeneration: cur?.pushGeneration ?? 0,
+          }
+        }
+      } catch (e: any) {
+        if (seq === this.overviewSeq) {
+          this.overviewError = typeof e === 'string' ? e : e?.message || '账户总览加载失败'
+        }
+      } finally {
+        if (seq === this.overviewSeq) this.overviewLoading = false
+      }
+    },
+
+    scheduleOverviewResync() {
+      if (this.overviewResyncTimer || this.activeTab !== 'overview') return
+      this.overviewResyncTimer = setTimeout(() => {
+        this.overviewResyncTimer = null
+        if (this.activeTab !== 'overview') return
+        const ids = this.overviewSelectedIds.filter((id) => this.overviewCursors[id]?.needsResync)
+        if (ids.length > 0) void this.loadOverview(ids)
+      }, 50)
+    },
+
+    markOverviewDisconnected() {
+      for (const id of Object.keys(this.overviewCursors)) {
+        this.overviewCursors[id].lastStreamAt = 0
+        if (this.overviewById[id]) {
+          this.overviewById[id] = { ...this.overviewById[id], bridge_online: false }
+        }
+      }
+    },
+
+    applyOverviewDelta(payload: {
+      instance_id: string
+      delta: {
+        stream_id: string
+        base_revision: number
+        revision: number
+        changes: Partial<LiveTraderSnapshot>
+      }
+    }) {
+      if (this.activeTab !== 'overview') return
+      const id = payload.instance_id
+      if (!this.overviewSelectedIds.includes(id)) return
+      const delta = payload.delta
+      const cur = this.overviewCursors[id]
+      const entry = this.overviewById[id]
+      if (
+        !cur
+        || !entry
+        || !entry.overview_ready
+        || cur.streamId !== delta.stream_id
+        || delta.base_revision !== cur.revision
+        || delta.revision !== delta.base_revision + 1
+      ) {
+        this.overviewCursors[id] = {
+          streamId: cur?.streamId || '',
+          revision: cur?.revision ?? 0,
+          lastStreamAt: cur?.lastStreamAt ?? 0,
+          needsResync: true,
+          pushGeneration: (cur?.pushGeneration ?? 0) + 1,
+        }
+        this.scheduleOverviewResync()
+        return
+      }
+      cur.revision = delta.revision
+      cur.lastStreamAt = Date.now()
+      cur.needsResync = false
+      cur.pushGeneration++
+      const changes = delta.changes || {}
+      if (!OVERVIEW_DELTA_KEYS.some((key) => key in changes)) return
+      const next: TraderOverviewInstance = { ...entry }
+      if ('health' in changes) next.health = changes.health ?? null
+      if ('account' in changes) next.account = changes.account ?? null
+      if ('broker_positions' in changes) next.broker_positions = changes.broker_positions || []
+      if ('position_quotes' in changes) next.position_quotes = changes.position_quotes || {}
+      if ('statistics' in changes) next.statistics = changes.statistics ?? null
+      if ('bridge_online' in changes) next.bridge_online = changes.bridge_online !== false
+      if ('paused' in changes && changes.paused !== undefined) next.paused = Boolean(changes.paused)
+      if ('execution_error' in changes) next.execution_error = changes.execution_error ?? null
+      if ('strategy' in changes) {
+        next.strategy = changes.strategy
+          ? {
+              strategy_id: changes.strategy.strategy_id,
+              code_version: changes.strategy.code_version,
+              revision: changes.strategy.revision,
+            }
+          : null
+      }
+      if ('managed_positions' in changes) {
+        next.managed_positions = (changes.managed_positions || [])
+          .filter((p) => !p.is_closed && p.volume > 0)
+          .map((p) => ({
+            id: p.id,
+            instrument_id: p.instrument_id,
+            symbol: p.symbol,
+            direction: p.direction,
+            volume: p.volume,
+            fill_price: p.fill_price,
+            initial_stop_price: p.initial_stop_price,
+            current_stop_price: p.current_stop_price,
+            target_price: p.target_price,
+            risk: p.risk,
+            is_closed: false,
+          }))
+      }
+      this.overviewById[id] = next
+    },
+
+    applyOverviewHeartbeat(
+      id: string,
+      heartbeat: {
+        stream_id: string
+        revision: number
+        health?: CtpHealth | null
+        account_updated_at?: number | null
+      },
+    ) {
+      if (this.activeTab !== 'overview' || !this.overviewSelectedIds.includes(id)) return
+      const cur = this.overviewCursors[id]
+      const entry = this.overviewById[id]
+      if (!cur || !entry || !entry.overview_ready || cur.streamId !== heartbeat.stream_id || heartbeat.revision !== cur.revision) {
+        this.overviewCursors[id] = {
+          streamId: cur?.streamId || '',
+          revision: cur?.revision ?? 0,
+          lastStreamAt: cur?.lastStreamAt ?? 0,
+          needsResync: true,
+          pushGeneration: (cur?.pushGeneration ?? 0) + 1,
+        }
+        this.scheduleOverviewResync()
+        return
+      }
+      cur.lastStreamAt = Date.now()
+      if (heartbeat.health !== undefined || heartbeat.account_updated_at != null) {
+        const next: TraderOverviewInstance = { ...entry }
+        if (heartbeat.health !== undefined) next.health = heartbeat.health
+        if (heartbeat.account_updated_at != null && next.account) {
+          next.account = { ...next.account, updated_at: heartbeat.account_updated_at }
+        }
+        this.overviewById[id] = next
+      }
+    },
+
+    applyOverviewDefaultSnapshot(payload: LiveTraderSnapshot) {
+      if (payload.source === 'local') return
+      const existing = this.overviewById.default
+      const catalogRow = this.instanceCatalog?.instances.find((r) => r.instance.id === 'default')
+      const now = Date.now()
+      const cur = this.overviewCursors.default
+      if (
+        cur
+        && payload._stream_id
+        && payload._stream_id === cur.streamId
+        && (payload._revision ?? 0) < cur.revision
+      ) {
+        return
+      }
+      const next: TraderOverviewInstance = {
+        instance_id: 'default',
+        name: existing?.name || catalogRow?.instance.name || '现有 N 字形策略',
+        account_id: payload.account_id || existing?.account_id || catalogRow?.account.id || 'default',
+        account_kind: payload.account_kind || existing?.account_kind || catalogRow?.account.kind || 'ctp',
+        trading_environment: payload.trading_environment
+          || existing?.trading_environment
+          || (catalogRow ? inferInstanceEnvironment(catalogRow) : 'real'),
+        account_identity: existing?.account_identity
+          || (catalogRow?.account.kind === 'paper'
+            ? `paper:${catalogRow.account.id}`
+            : `ctp:${payload.health?.broker_id || catalogRow?.account.broker_id || ''}:${payload.health?.user_id || catalogRow?.account.user_id || ''}`),
+        overview_ready: true,
+        _stream_id: payload._stream_id ?? null,
+        _revision: payload._revision ?? null,
+        paused: payload.paused ?? existing?.paused ?? catalogRow?.paused ?? false,
+        bridge_online: payload.bridge_online !== false,
+        execution_error: payload.execution_error ?? payload.health?.sync_error ?? null,
+        strategy: payload.strategy
+          ? {
+              strategy_id: payload.strategy.strategy_id,
+              code_version: payload.strategy.code_version,
+              revision: payload.strategy.revision,
+            }
+          : existing?.strategy ?? null,
+        health: payload.health ?? existing?.health ?? null,
+        account: payload.account !== undefined ? payload.account : existing?.account ?? null,
+        broker_positions: payload.broker_positions || [],
+        managed_positions: (payload.managed_positions || [])
+          .filter((p) => !p.is_closed && p.volume > 0)
+          .map((p) => ({
+            id: p.id,
+            instrument_id: p.instrument_id,
+            symbol: p.symbol,
+            direction: p.direction,
+            volume: p.volume,
+            fill_price: p.fill_price,
+            initial_stop_price: p.initial_stop_price,
+            current_stop_price: p.current_stop_price,
+            target_price: p.target_price,
+            risk: p.risk,
+            is_closed: false,
+          })),
+        position_quotes: payload.position_quotes || {},
+        statistics: payload.statistics !== undefined ? payload.statistics : existing?.statistics ?? null,
+      }
+      this.overviewById.default = next
+      this.overviewCursors.default = {
+        streamId: payload._stream_id || '',
+        revision: payload._revision ?? 0,
+        lastStreamAt: next.bridge_online ? now : 0,
+        needsResync: false,
+        pushGeneration: (cur?.pushGeneration ?? 0) + 1,
+      }
     },
 
     async confirmCondition(id: string) {

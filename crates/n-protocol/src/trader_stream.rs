@@ -236,6 +236,9 @@ pub struct TraderPublisher {
 }
 
 fn semantic_field_eq(key: &str, left: &Value, right: &Value) -> bool {
+    if key == "position_quotes" {
+        return position_quotes_eq(left, right);
+    }
     if key == "strategy_diagnostics" {
         // Calendar countdowns change every second. They must not retransmit the
         // entire strategy archive; status/coverage transitions still publish.
@@ -274,6 +277,20 @@ fn calendar_health_eq(left: Option<&Value>, right: Option<&Value>) -> bool {
                     .all(|(left, right)| value_fields_eq(left, right, &["remaining_seconds"]))
         }
         (left, right) => left == right,
+    }
+}
+
+fn position_quotes_eq(left: &Value, right: &Value) -> bool {
+    match (left.as_object(), right.as_object()) {
+        (Some(left), Some(right)) => {
+            left.len() == right.len()
+                && left.iter().all(|(symbol, left_quote)| {
+                    right.get(symbol).is_some_and(|right_quote| {
+                        value_fields_eq(left_quote, right_quote, &["timestamp"])
+                    })
+                })
+        }
+        _ => left == right,
     }
 }
 
@@ -847,5 +864,48 @@ mod tests {
             .iter()
             .all(|delta| delta.changes.len() == 1 && delta.changes.contains_key("health")));
         assert!(serde_json::to_vec(&updates).unwrap().len() < 2048);
+    }
+
+    #[test]
+    fn position_quotes_ignore_timestamp_until_price_valid_or_contracts_change() {
+        let mut publisher = TraderPublisher::new("boot".into());
+        let mut current = snapshot();
+        current["position_quotes"] = json!({
+            "RB2605": { "price": 3400.0, "timestamp": 100, "valid": true }
+        });
+        let (baseline, _) = publisher.update(current.clone());
+        let mut cache = TraderSnapshotCache::default();
+        cache.replace(baseline);
+
+        // Same price and valid with advancing timestamp suppresses delta, while refreshing baseline.
+        current["position_quotes"]["RB2605"]["timestamp"] = json!(112);
+        let (latest_same, delta) = publisher.update(current.clone());
+        assert!(delta.is_none());
+        assert_eq!(latest_same["position_quotes"]["RB2605"]["timestamp"], 112);
+
+        // Price change emits delta.
+        current["position_quotes"]["RB2605"]["price"] = json!(3405.0);
+        current["position_quotes"]["RB2605"]["timestamp"] = json!(113);
+        let (_, delta) = publisher.update(current.clone());
+        let merged = cache.apply(delta.unwrap()).unwrap().unwrap();
+        assert_eq!(merged["position_quotes"]["RB2605"]["price"], 3405.0);
+
+        // Validity flip emits delta immediately.
+        current["position_quotes"]["RB2605"]["valid"] = json!(false);
+        let (_, delta) = publisher.update(current.clone());
+        let merged = cache.apply(delta.unwrap()).unwrap().unwrap();
+        assert_eq!(merged["position_quotes"]["RB2605"]["valid"], false);
+
+        // Adding another contract emits delta.
+        current["position_quotes"]["MA609"] = json!({ "price": 2500.0, "timestamp": 114, "valid": true });
+        let (_, delta) = publisher.update(current.clone());
+        let merged = cache.apply(delta.unwrap()).unwrap().unwrap();
+        assert_eq!(merged["position_quotes"]["MA609"]["price"], 2500.0);
+
+        // Clearing all position quotes emits empty map.
+        current["position_quotes"] = json!({});
+        let (_, delta) = publisher.update(current);
+        let merged = cache.apply(delta.unwrap()).unwrap().unwrap();
+        assert_eq!(merged["position_quotes"], json!({}));
     }
 }

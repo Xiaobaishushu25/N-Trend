@@ -3,6 +3,7 @@ use super::execution_versions::RevisionSource;
 use super::*;
 use n_protocol::trader_stream::{ConditionRows, SharedTraderSnapshot};
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 
 struct CachedField<T> {
     data: T,
@@ -77,6 +78,13 @@ struct CalendarHealthKey {
     minute: i64,
 }
 
+#[derive(Clone, PartialEq, serde::Serialize)]
+struct PositionQuoteSnapshot {
+    price: f64,
+    timestamp: i64,
+    valid: bool,
+}
+
 /// Owned by a single account publisher. Compare typed fields under the
 /// execution lock and serialize changed fields after releasing it.
 #[derive(Default)]
@@ -84,10 +92,12 @@ pub struct ExecutionSnapshotCache {
     conditions: SharedState<HashMap<String, ConditionOrder>>,
     condition_rows: Arc<ConditionRows>,
     positions: Option<CachedField<SharedState<HashMap<String, ManagedPosition>>>>,
+    position_quotes: Option<CachedField<BTreeMap<String, PositionQuoteSnapshot>>>,
     history: Option<
         CachedField<(
             SharedState<Vec<TradeRecord>>,
             Option<SharedArc<HashMap<String, ReconciledFee>>>,
+            chrono::NaiveDate,
         )>,
     >,
     statistics: Arc<Value>,
@@ -235,11 +245,45 @@ impl ExecutionEngine {
         });
         let conditions = s.conditions.clone();
         let positions = FieldUpdate::capture(&cache.positions, &s.positions);
+        let mut position_quote_map = BTreeMap::new();
+        for inst in s
+            .broker_positions
+            .iter()
+            .filter(|bp| bp.position > 0)
+            .map(|bp| bp.instrument_id.trim().to_ascii_uppercase())
+            .chain(
+                s.positions
+                    .values()
+                    .filter(|p| !p.is_closed && p.volume > 0)
+                    .map(|p| p.instrument_id.trim().to_ascii_uppercase()),
+            )
+        {
+            if inst.is_empty() || position_quote_map.contains_key(&inst) {
+                continue;
+            }
+            if let Some(quote) = s.quote_for(&inst) {
+                if quote.last.is_finite() && quote.last > 0.0 {
+                    position_quote_map.insert(
+                        inst,
+                        PositionQuoteSnapshot {
+                            price: quote.last,
+                            timestamp: quote.timestamp,
+                            valid: s.market_error.is_none() && quote.valid_at(now),
+                        },
+                    );
+                }
+            }
+        }
+        let position_quotes = FieldUpdate::capture(&cache.position_quotes, &position_quote_map);
         let settlement_rows = fee_projection
             .as_ref()
             .filter(|projection| projection.belongs_to(s.account.as_deref()))
             .map(|projection| SharedArc(projection.rows.clone()));
-        let history = FieldUpdate::capture(&cache.history, &(s.history.clone(), settlement_rows));
+        let today_shanghai = crate::trader::candidates::local(now).date_naive();
+        let history = FieldUpdate::capture(
+            &cache.history,
+            &(s.history.clone(), settlement_rows, today_shanghai),
+        );
         let execution_incidents = Arc::new(serde_json::to_value(&s.execution_incidents)?);
         let execution_error = s.execution_error().map(str::to_owned);
 
@@ -349,9 +393,30 @@ impl ExecutionEngine {
                 serde_json::to_value(items.values().collect::<Vec<_>>())
             })?,
         );
-        let history = history.render(&mut cache.history, |(data, fees)| {
+        fields.insert_shared(
+            "position_quotes",
+            position_quotes.render_json(&mut cache.position_quotes)?,
+        );
+        let history = history.render(&mut cache.history, |(data, fees, today)| {
             let mut history = serde_json::to_value(data)?;
             let mut statistics = serde_json::to_value(Self::trade_statistics(data))?;
+            let today_closed_count = data
+                .iter()
+                .filter(|trade| {
+                    crate::trader::candidates::parse_time(&trade.exit_ts)
+                        .ok()
+                        .map(|ts| crate::trader::candidates::local(ts).date_naive())
+                        .or_else(|| {
+                            chrono::DateTime::parse_from_rfc3339(&trade.exit_ts)
+                                .ok()
+                                .map(|dt| {
+                                    crate::trader::candidates::local(dt.timestamp()).date_naive()
+                                })
+                        })
+                        .is_some_and(|date| date == *today)
+                })
+                .count();
+            statistics["today_closed_count"] = json!(today_closed_count);
             let mut strategy_statistics = serde_json::to_value(Self::trade_statistics_iter(
                 data.iter()
                     .filter(|trade| trade.is_strategy_evaluation_included()),

@@ -38,6 +38,7 @@ import {
   ExternalLink,
   Eye,
   Flame,
+  GridDots,
   History,
   InfoCircle,
   LayersSubtract,
@@ -56,6 +57,7 @@ import P3V4ComparisonPanel from '../components/P3V4ComparisonPanel.vue'
 import P3StallComparisonPanel from '../components/P3StallComparisonPanel.vue'
 import TradePnlCalendarPopover from '../components/TradePnlCalendarPopover.vue'
 import StrategyRevisionPanel from '../components/StrategyRevisionPanel.vue'
+import TraderOverviewPanel from '../components/TraderOverviewPanel.vue'
 import { api } from '../services/api'
 import { notify } from '../utils/notify'
 import { confirmAction } from '../utils/confirm'
@@ -1281,6 +1283,22 @@ function getSlippageInfo(fillPrice: number, plannedPrice?: number | null, direct
   if (plannedPrice == null || plannedPrice <= 0 || fillPrice <= 0) return null
   return calcSlippage(fillPrice, plannedPrice, direction, instrumentId)
 }
+
+const overviewPanelRef = ref<InstanceType<typeof TraderOverviewPanel> | null>(null)
+const overviewOnlyWithPositions = ref(false)
+const overviewAllCollapsed = ref(false)
+
+function toggleOverviewAllCollapsed() {
+  overviewAllCollapsed.value = !overviewAllCollapsed.value
+  overviewPanelRef.value?.setAllCollapsed(overviewAllCollapsed.value)
+}
+
+async function handleOverviewJumpInstance(instanceId: string) {
+  trader.activeTab = 'positions'
+  if (instanceId !== trader.selectedInstanceId) {
+    await trader.selectInstance(instanceId)
+  }
+}
 </script>
 
 <template>
@@ -1522,7 +1540,7 @@ function getSlippageInfo(fillPrice: number, plannedPrice?: number | null, direct
       </div>
 
       <!-- 2. SimNow 真实账户资金横条（白色卡片条，大字号高清晰度） -->
-      <div class="account-strip">
+      <div v-if="trader.activeTab !== 'overview'" class="account-strip">
         <div class="acc-col">
           <span class="acc-label">投资者账号</span>
           <span class="acc-val font-num">{{ trader.account?.account_id || trader.health?.account_id || '—' }}</span>
@@ -1559,6 +1577,28 @@ function getSlippageInfo(fillPrice: number, plannedPrice?: number | null, direct
           </span>
         </div>
         <div class="acc-divider" />
+        <div class="acc-col">
+          <span class="acc-label">持仓估算合计</span>
+          <span
+            class="acc-val font-num"
+            :class="trader.estimatedPositionSummary.totalProfit == null ? '' : trader.estimatedPositionSummary.totalProfit >= 0 ? 'is-up' : 'is-down'"
+          >
+            <template v-if="trader.estimatedPositionSummary.totalProfit != null">
+              {{ trader.estimatedPositionSummary.totalProfit >= 0 ? '+' : '' }}{{ trader.estimatedPositionSummary.totalProfit.toFixed(2) }}
+            </template>
+            <template v-else>—</template>
+          </span>
+          <span v-if="trader.estimatedPositionSummary.brokerCount > 0" class="acc-sub font-num">
+            {{
+              trader.estimatedPositionSummary.estimatedCount === 0
+                ? '待执行行情（卡片已示柜台值）'
+                : trader.estimatedPositionSummary.estimatedCount < trader.estimatedPositionSummary.brokerCount
+                  ? `已估算 ${trader.estimatedPositionSummary.estimatedCount}/${trader.estimatedPositionSummary.brokerCount} 个持仓方向`
+                  : `1Hz 执行盘口 · ${trader.estimatedPositionSummary.estimatedCount}/${trader.estimatedPositionSummary.brokerCount} 方向`
+            }}
+          </span>
+        </div>
+        <div class="acc-divider" />
         <div v-if="!isPaper" class="acc-col">
           <span class="acc-label">账户手续费 {{ trader.account?.trading_day || trader.health?.trading_day || '' }}</span>
           <span class="acc-val font-num">
@@ -1575,7 +1615,7 @@ function getSlippageInfo(fillPrice: number, plannedPrice?: number | null, direct
       </div>
 
       <!-- 3. 实盘真实 KPI 看板 -->
-      <div class="live-kpi-bar">
+      <div v-if="trader.activeTab !== 'overview'" class="live-kpi-bar">
         <div class="kpi-box">
           <span class="kpi-name">{{ executionLabel }}成交单数</span>
           <span class="kpi-num font-num">{{ trader.statistics?.total_trades || 0 }} <span class="unit">笔</span></span>
@@ -1714,9 +1754,24 @@ function getSlippageInfo(fillPrice: number, plannedPrice?: number | null, direct
     <div class="main-tabs-toolbar">
       <div class="tabs-buttons">
         <n-button
+          :type="trader.activeTab === 'overview' ? 'primary' : 'default'"
+          size="small"
+          @click="trader.setActiveTab('overview')"
+        >
+          <template #icon><n-icon :component="GridDots" /></template>
+          账户总览
+          <n-badge
+            v-if="trader.overviewSelectedIds.length > 0"
+            :value="trader.overviewSelectedIds.length"
+            type="info"
+            style="margin-left: 6px"
+          />
+        </n-button>
+
+        <n-button
           :type="trader.activeTab === 'positions' ? 'primary' : 'default'"
           size="small"
-          @click="trader.activeTab = 'positions'"
+          @click="trader.setActiveTab('positions')"
         >
           <template #icon><n-icon :component="Flame" /></template>
           当前在手持仓
@@ -1769,6 +1824,35 @@ function getSlippageInfo(fillPrice: number, plannedPrice?: number | null, direct
         >
           <template #icon><n-icon :component="LayersSubtract" /></template>
           策略前瞻对比
+        </n-button>
+      </div>
+
+      <!-- 仅在账户总览页显示的快捷控制 -->
+      <div v-if="trader.activeTab === 'overview'" class="history-filter">
+        <n-button
+          size="small"
+          :type="overviewOnlyWithPositions ? 'primary' : 'default'"
+          secondary
+          @click="overviewOnlyWithPositions = !overviewOnlyWithPositions"
+        >
+          {{ overviewOnlyWithPositions ? '仅看有持仓 ✓' : '仅看有持仓' }}
+        </n-button>
+        <n-button
+          v-if="trader.overviewRows.length > 0"
+          size="small"
+          secondary
+          @click="toggleOverviewAllCollapsed"
+        >
+          {{ overviewAllCollapsed ? '全部展开' : '全部收起' }}
+        </n-button>
+        <n-button
+          size="small"
+          secondary
+          :loading="trader.overviewLoading"
+          @click="trader.loadOverview()"
+        >
+          <template #icon><n-icon :component="Refresh" /></template>
+          刷新总览
         </n-button>
       </div>
 
@@ -1834,6 +1918,15 @@ function getSlippageInfo(fillPrice: number, plannedPrice?: number | null, direct
 
     <!-- 5. 视图主体内容区（浅色背景卡片流） -->
     <main ref="contentBoxRef" class="trader-content-box">
+      <section v-if="trader.activeTab === 'overview'" class="tab-pane">
+        <TraderOverviewPanel
+          ref="overviewPanelRef"
+          :get-instrument-name="getInstrumentName"
+          :only-with-positions="overviewOnlyWithPositions"
+          @jump-instance="handleOverviewJumpInstance"
+        />
+      </section>
+
       <section v-if="trader.activeTab === 'comparison'" class="tab-pane">
         <RetracementShadowPanel />
         <template v-if="trader.currentStrategy?.strategy_id === 'n_p3_v1'">
@@ -3706,6 +3799,12 @@ function getSlippageInfo(fillPrice: number, plannedPrice?: number | null, direct
   font-size: 11px;
   font-weight: 600;
   color: #64748b;
+}
+
+.acc-sub {
+  font-size: 10px;
+  color: #64748b;
+  line-height: 1.2;
 }
 
 .acc-val {
