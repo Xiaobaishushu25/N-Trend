@@ -30,7 +30,8 @@ import type {
   TradeFeeSummary,
 } from '../types'
 
-export type LiveTraderTab = 'overview' | 'positions' | 'conditions' | 'history' | 'comparison' | 'orders'
+export type LiveTraderTab = 'positions' | 'conditions' | 'history' | 'comparison' | 'orders'
+export type LiveTraderViewMode = 'overview' | 'instance'
 
 export interface CombinedPositionRow<M extends LiveManagedPosition | OverviewManagedPosition = LiveManagedPosition> {
   instrument_id: string
@@ -41,6 +42,8 @@ export interface CombinedPositionRow<M extends LiveManagedPosition | OverviewMan
   open_cost: number
   avg_price: number
   position_profit: number
+  open_profit: number | null
+  has_overnight_basis_diff: boolean
   profit_is_estimated: boolean
   profit_source: 'estimated' | 'counter' | 'paper' | 'none'
   margin: number
@@ -50,6 +53,11 @@ export interface CombinedPositionRow<M extends LiveManagedPosition | OverviewMan
 }
 
 const OVERVIEW_STORAGE_KEY = 'ntrend_overview_instance_ids'
+const INSTANCE_ORDER_STORAGE_KEY = 'ntrend_trader_instance_order'
+const VIEW_STATE_STORAGE_KEY = 'ntrend_trader_view_state'
+const VALID_TRADER_TABS: ReadonlySet<LiveTraderTab> = new Set([
+  'positions', 'conditions', 'history', 'comparison', 'orders',
+])
 const OVERVIEW_DELTA_KEYS = [
   'health',
   'account',
@@ -112,9 +120,22 @@ function buildCombinedPositions<M extends LiveManagedPosition | OverviewManagedP
       && Number.isFinite(pq.price)
       && pq.price > 0,
     )
+    const sign = bp.direction === 'buy' ? 1 : -1
     const estimatedProfit = canEstimate
-      ? (bp.direction === 'buy' ? 1 : -1) * (pq!.price * mult! * bp.position - bp.position_cost)
+      ? sign * (pq!.price * mult! * bp.position - bp.position_cost)
       : bp.position_profit
+    const openProfit = isPaper
+      ? (Number.isFinite(bp.position_profit) ? bp.position_profit : null)
+      : bp.open_cost > 0 && bp.position_cost > 0 && Number.isFinite(bp.open_cost) && Number.isFinite(bp.position_cost)
+        ? (canEstimate && mult
+            ? sign * (pq!.price * mult * bp.position - bp.open_cost)
+            : bp.position_profit + sign * (bp.position_cost - bp.open_cost))
+        : null
+    const hasOvernightBasisDiff = Boolean(
+      !isPaper
+      && openProfit != null
+      && (bp.yd_position > 0 || Math.abs(openProfit - estimatedProfit) >= 0.01),
+    )
     rows.push({
       instrument_id: bp.instrument_id,
       direction: bp.direction,
@@ -124,6 +145,8 @@ function buildCombinedPositions<M extends LiveManagedPosition | OverviewManagedP
       open_cost: bp.open_cost,
       avg_price: avgPrice,
       position_profit: estimatedProfit,
+      open_profit: openProfit,
+      has_overnight_basis_diff: hasOvernightBasisDiff,
       profit_is_estimated: canEstimate,
       profit_source: isPaper ? 'paper' : canEstimate ? 'estimated' : 'counter',
       margin: bp.margin,
@@ -149,6 +172,8 @@ function buildCombinedPositions<M extends LiveManagedPosition | OverviewManagedP
         open_cost: mp.fill_price * mp.volume,
         avg_price: mp.fill_price,
         position_profit: 0,
+        open_profit: null,
+        has_overnight_basis_diff: false,
         profit_is_estimated: false,
         profit_source: 'none',
         margin: 0,
@@ -216,6 +241,21 @@ interface ConditionsPatch {
   remove: string[]
 }
 
+interface TraderDelta {
+  stream_id: string
+  base_revision: number
+  revision: number
+  changes: Partial<LiveTraderSnapshot>
+  conditions_patch?: ConditionsPatch
+}
+
+interface TraderHeartbeat {
+  stream_id: string
+  revision: number
+  health?: CtpHealth | null
+  account_updated_at?: number | null
+}
+
 interface CloseRequest {
   status: 'submitting' | 'accepted' | 'failed'
   positionIds?: string[]
@@ -272,6 +312,7 @@ export const useLiveTraderStore = defineStore('liveTrader', {
     executionOrdersPage: 1,
     executionOrdersPageSize: 20,
     executionOrdersLoading: false,
+    executionOrdersPendingPage: null as number | null,
     executionOrdersError: '',
     executionOrdersSeq: 0,
     statistics: null as LiveTradeStatistics | null,
@@ -286,6 +327,8 @@ export const useLiveTraderStore = defineStore('liveTrader', {
     updatingEntryFilter: false,
     loading: false,
     refreshing: false,
+    viewStatePinnedToWindow: false,
+    viewMode: 'instance' as LiveTraderViewMode,
     activeTab: 'positions' as LiveTraderTab,
     filterReason: '' as string,
     filterDate: '' as string,
@@ -309,6 +352,8 @@ export const useLiveTraderStore = defineStore('liveTrader', {
     lastMarketFetchAt: 0,
     marketWasTrading: null as boolean | null,
     positionQuotes: {} as Record<string, PositionQuoteSnapshot>,
+    instanceOrder: [] as string[],
+    instanceOrderInitialized: false,
     overviewSelectedIds: [] as string[],
     overviewSelectionInitialized: false,
     overviewById: {} as Record<string, TraderOverviewInstance>,
@@ -366,6 +411,22 @@ export const useLiveTraderStore = defineStore('liveTrader', {
         estimatedCount: estimatedRows.length,
         brokerCount: brokerRows.length,
       }
+    },
+    orderedCatalogInstances(): TraderInstanceRow[] {
+      const instances = this.instanceCatalog?.instances
+      if (!instances || instances.length === 0) return []
+      const order = Array.isArray(this.instanceOrder) ? this.instanceOrder : []
+      if (order.length === 0) return instances
+      const rank = new Map<string, number>()
+      order.forEach((id, idx) => rank.set(id, idx))
+      return [...instances].sort((a, b) => {
+        const ra = rank.get(a.instance.id)
+        const rb = rank.get(b.instance.id)
+        if (ra != null && rb != null) return ra - rb
+        if (ra != null) return -1
+        if (rb != null) return 1
+        return 0
+      })
     },
     overviewRows(): Array<{
       instance: TraderOverviewInstance
@@ -727,8 +788,21 @@ export const useLiveTraderStore = defineStore('liveTrader', {
         }
       }
       await this.loadInstances()
+      if (!this.instancesSupported) {
+        this.viewMode = 'instance'
+        this.selectedInstanceId = 'default'
+      } else if (this.instanceCatalog) {
+        const exists = this.instanceCatalog.instances.some((r) => r.instance.id === this.selectedInstanceId)
+        if (!exists) {
+          this.selectedInstanceId = this.instanceCatalog.default_instance_id || 'default'
+        }
+      }
       await this.loadMarketHealth()
-      await this.refresh()
+      if (this.viewMode === 'overview' && this.instancesSupported) {
+        await this.loadOverview(this.overviewSelectedIds)
+      } else {
+        await this.refresh()
+      }
       this.loading = false
     },
 
@@ -745,6 +819,7 @@ export const useLiveTraderStore = defineStore('liveTrader', {
         if (!catalog || !Array.isArray(catalog.instances)) throw new Error('服务端返回的账户列表格式不正确')
         this.instanceCatalog = catalog
         this.instancesSupported = true
+        this.syncInstanceOrder()
         this.initOverviewSelection()
       } catch (e: any) {
         const message = typeof e === 'string' ? e : e?.message || String(e)
@@ -794,8 +869,15 @@ export const useLiveTraderStore = defineStore('liveTrader', {
       await api.releaseQuoteRoute()
     },
     async selectInstance(id: string) {
-      if (id === this.selectedInstanceId) return
+      const wasOverview = this.viewMode !== 'instance'
+      this.viewMode = 'instance'
+      if (id === this.selectedInstanceId) {
+        this.persistViewState()
+        if (wasOverview) void this.refresh()
+        return
+      }
       this.selectedInstanceId = id
+      this.persistViewState()
       this.instanceGeneration++
       this.pushRevision++
       this.refreshing = false
@@ -808,6 +890,7 @@ export const useLiveTraderStore = defineStore('liveTrader', {
       this.currentStrategy = null; this.strategyDiagnostics = null; this.strategyRevisions = []
       this.executionOrdersSeq++; this.executionOrders = []; this.executionOrdersTotal = 0
       this.executionOrdersPage = 1; this.executionOrdersError = ''; this.executionOrdersLoading = false
+      this.executionOrdersPendingPage = null
       this.filterDate = ''; this.filterReason = ''; this.filterEvaluation = ''; this.filterIncident = ''
       this.errorMsg = null; this.bridgeOnline = false; this.lastPushAt = 0
       this.instanceStreamId = ''; this.instanceRevision = 0
@@ -838,17 +921,12 @@ export const useLiveTraderStore = defineStore('liveTrader', {
     },
     applyInstanceDelta(payload: {
       instance_id: string
-      delta: {
-        stream_id: string
-        base_revision: number
-        revision: number
-        changes: Partial<LiveTraderSnapshot>
-        conditions_patch?: ConditionsPatch
-      }
+      delta: TraderDelta
       diagnostic_changes?: DiagnosticChange[]
     }) {
       if (payload.instance_id !== this.selectedInstanceId) return
       const delta = payload.delta
+      if (delta.stream_id === this.instanceStreamId && delta.revision <= this.instanceRevision) return
       if (this.instanceStreamId !== delta.stream_id || delta.base_revision !== this.instanceRevision || delta.revision !== delta.base_revision + 1) {
         void this.refresh()
         return
@@ -869,10 +947,12 @@ export const useLiveTraderStore = defineStore('liveTrader', {
           void this.refresh()
           return
         }
-        const indexed = new Map(conditions.map(row => [row.id, row]))
-        for (const id of remove) indexed.delete(id)
-        for (const row of upsert) indexed.set(row.id, row)
-        conditions = [...indexed.values()]
+        if (upsert.length || remove.length) {
+          const indexed = new Map(conditions.map(row => [row.id, row]))
+          for (const id of remove) indexed.delete(id)
+          for (const row of upsert) indexed.set(row.id, row)
+          conditions = [...indexed.values()]
+        }
       }
       const baseline: LiveTraderSnapshot = {
         instance_id: this.selectedInstanceId, source: 'server', health: this.health, account: this.account,
@@ -892,10 +972,29 @@ export const useLiveTraderStore = defineStore('liveTrader', {
       this.applySnapshot({ ...baseline, ...delta.changes })
       this.pushRevision++; this.lastPushAt = Date.now()
     },
+    applyInstanceHeartbeat(id: string, heartbeat: TraderHeartbeat) {
+      this.applyOverviewHeartbeat(id, heartbeat)
+      if (id !== this.selectedInstanceId) return
+      if (heartbeat.stream_id === this.instanceStreamId && heartbeat.revision < this.instanceRevision) return
+      if (heartbeat.stream_id !== this.instanceStreamId || heartbeat.revision !== this.instanceRevision) {
+        void this.refresh()
+        return
+      }
+      this.lastPushAt = Date.now()
+      if (id === 'default') this.pushRevision++
+      if (heartbeat.health !== undefined) this.health = heartbeat.health
+      if (heartbeat.account_updated_at != null && this.account) this.account.updated_at = heartbeat.account_updated_at
+      if (id === 'default' && (!this.bridgeOnline || this.errorMsg || !this.account) && isMarketTradingWindow(new Date(this.now))) {
+        void this.refresh()
+      }
+    },
     applySnapshot(snapshot: LiveTraderSnapshot) {
       if ((snapshot.instance_id || 'default') !== this.selectedInstanceId) return
-      if (snapshot._stream_id && snapshot._stream_id === this.instanceStreamId && (snapshot._revision ?? 0) < this.instanceRevision) return
+      const sameStream = snapshot._stream_id && snapshot._stream_id === this.instanceStreamId
+      if (sameStream && (snapshot._revision ?? 0) < this.instanceRevision) return
+      const sameRevision = sameStream && snapshot._revision === this.instanceRevision
       if (snapshot._stream_id) { this.instanceStreamId = snapshot._stream_id; this.instanceRevision = snapshot._revision ?? 0 }
+      else if (snapshot.source === 'local') { this.instanceStreamId = ''; this.instanceRevision = 0 }
       if (snapshot.source && snapshot.source !== this.snapshotSource) {
         this.positionQuotes = {}
         this.closeProgress = []
@@ -910,6 +1009,7 @@ export const useLiveTraderStore = defineStore('liveTrader', {
         this.executionOrdersPage = 1
         this.executionOrdersError = ''
         this.executionOrdersLoading = false
+        this.executionOrdersPendingPage = null
       }
       if (snapshot.source) this.snapshotSource = snapshot.source
       this.health = snapshot.health
@@ -924,8 +1024,8 @@ export const useLiveTraderStore = defineStore('liveTrader', {
       if (snapshot.config) this.config = snapshot.config
       if (snapshot.managed_positions) this.managedPositions = snapshot.managed_positions
       if (snapshot.close_progress !== undefined) this.closeProgress = snapshot.close_progress
-      if (snapshot.conditions) this.conditions = snapshot.conditions
-      if (snapshot.history) this.history = snapshot.history
+      if (!sameRevision && snapshot.conditions) this.conditions = snapshot.conditions
+      if (!sameRevision && snapshot.history) this.history = snapshot.history
       if (snapshot.statistics !== undefined) this.statistics = snapshot.statistics
       if (snapshot.strategy_statistics !== undefined) this.strategyStatistics = snapshot.strategy_statistics
       if (snapshot.execution_quality_summary !== undefined) this.executionQualitySummary = snapshot.execution_quality_summary
@@ -941,8 +1041,10 @@ export const useLiveTraderStore = defineStore('liveTrader', {
 
     async loadExecutionOrders(page?: number) {
       const requestedPage = page ?? this.executionOrdersPage
+      if (this.executionOrdersLoading && this.executionOrdersPendingPage === requestedPage) return
       const seq = ++this.executionOrdersSeq
       this.executionOrdersLoading = true
+      this.executionOrdersPendingPage = requestedPage
       this.executionOrdersError = ''
       try {
         const result = this.instancesSupported
@@ -957,7 +1059,10 @@ export const useLiveTraderStore = defineStore('liveTrader', {
         if (seq !== this.executionOrdersSeq) return
         this.executionOrdersError = typeof e === 'string' ? e : e?.message || '报单记录加载失败'
       } finally {
-        if (seq === this.executionOrdersSeq) this.executionOrdersLoading = false
+        if (seq === this.executionOrdersSeq) {
+          this.executionOrdersLoading = false
+          this.executionOrdersPendingPage = null
+        }
       }
     },
 
@@ -997,41 +1102,40 @@ export const useLiveTraderStore = defineStore('liveTrader', {
         else this.realtimeListeners.push(unlisten)
       }
       try {
-        await add(listen<LiveTraderSnapshot>('trader-updated', ({ payload }) => {
-          if (this.activeTab === 'overview' && this.overviewSelectedIds.includes('default')) {
+        const onDefaultSnapshot = (payload: LiveTraderSnapshot) => {
+          if (this.viewMode === 'overview' && this.overviewSelectedIds.includes('default')) {
             this.applyOverviewDefaultSnapshot(payload)
           }
           if (this.selectedInstanceId !== 'default') return
           this.pushRevision++
           this.lastPushAt = Date.now()
           this.applySnapshot(payload)
-        }))
-        await add(listen<Parameters<typeof this.applyInstanceDelta>[0]>('trader.instance.delta', ({ payload }) => {
+        }
+        await add(listen<LiveTraderSnapshot>('trader-updated', ({ payload }) => onDefaultSnapshot(payload)))
+        const onDelta = (payload: Parameters<typeof this.applyInstanceDelta>[0]) => {
           this.applyOverviewDelta(payload)
           this.applyInstanceDelta(payload)
-        }))
-        await add(listen<{
-          instance_id: string
-          heartbeat: { stream_id: string; revision: number; health?: CtpHealth | null; account_updated_at?: number | null }
-        }>('trader.instance.heartbeat', ({ payload }) => {
-          this.applyOverviewHeartbeat(payload.instance_id, payload.heartbeat)
-          if (payload.instance_id !== this.selectedInstanceId) return
-          if (payload.heartbeat.stream_id !== this.instanceStreamId || payload.heartbeat.revision !== this.instanceRevision) { void this.refresh(); return }
-          this.lastPushAt = Date.now()
-        }))
-        await add(listen('trader-heartbeat', () => {
-          if (this.activeTab === 'overview' && this.overviewSelectedIds.includes('default')) {
-            const cur = this.overviewCursors.default
-            if (cur && this.overviewById.default?.overview_ready) cur.lastStreamAt = Date.now()
+        }
+        await add(listen<TraderDelta>('trader-delta', ({ payload: delta }) => {
+          // The publisher can send its initial baseline after the socket connects.
+          if (delta.base_revision === 0 && delta.revision === 1 && !delta.conditions_patch) {
+            onDefaultSnapshot({ health: null, broker_positions: [], ...delta.changes,
+              instance_id: 'default', source: 'server', _stream_id: delta.stream_id, _revision: delta.revision })
+          } else {
+            onDelta({ instance_id: 'default', delta })
           }
-          if (this.selectedInstanceId !== 'default') return
-          this.lastPushAt = Date.now()
-          if ((!this.bridgeOnline || this.errorMsg || !this.account) && isMarketTradingWindow(new Date(this.now))) {
-            void this.refresh()
-          }
+        }))
+        await add(listen<Parameters<typeof this.applyInstanceDelta>[0]>('trader.instance.delta', ({ payload }) => {
+          onDelta(payload)
+        }))
+        await add(listen<{ instance_id: string; heartbeat: TraderHeartbeat }>('trader.instance.heartbeat', ({ payload }) => {
+          this.applyInstanceHeartbeat(payload.instance_id, payload.heartbeat)
+        }))
+        await add(listen<TraderHeartbeat>('trader-heartbeat', ({ payload }) => {
+          this.applyInstanceHeartbeat('default', payload)
         }))
         await add(listen('trader-resync-needed', () => {
-          if (this.activeTab === 'overview' && this.overviewSelectedIds.includes('default')) {
+          if (this.viewMode === 'overview' && this.overviewSelectedIds.includes('default')) {
             const cur = this.overviewCursors.default
             if (cur) { cur.needsResync = true; this.scheduleOverviewResync() }
           }
@@ -1044,7 +1148,7 @@ export const useLiveTraderStore = defineStore('liveTrader', {
             this.lastMarketFetchAt = 0
             void this.loadInstances()
             void this.loadMarketHealth()
-            if (this.activeTab === 'overview' && this.overviewSelectedIds.length > 0) {
+            if (this.viewMode === 'overview' && this.overviewSelectedIds.length > 0) {
               void this.loadOverview(this.overviewSelectedIds)
             }
           }
@@ -1055,7 +1159,7 @@ export const useLiveTraderStore = defineStore('liveTrader', {
             this.markOverviewDisconnected()
           }
         }))
-        // Native transport reconstructs versioned trader deltas before emitting.
+        // Native transport validates the default stream before forwarding its deltas.
         // Global sequence gaps from chart filtering do not require a trader read.
         await add(listen('trader-stream-disconnected', () => {
           this.lastPushAt = 0
@@ -1092,7 +1196,7 @@ export const useLiveTraderStore = defineStore('liveTrader', {
           this.lastRecoveryAt = this.now
           void this.refresh()
         }
-        if (this.activeTab === 'overview' && this.overviewSelectedIds.length > 0 && !this.overviewLoading) {
+        if (this.viewMode === 'overview' && this.overviewSelectedIds.length > 0 && !this.overviewLoading) {
           const staleOrPending = this.overviewSelectedIds.filter((id) => {
             const entry = this.overviewById[id]
             const cur = this.overviewCursors[id]
@@ -1115,11 +1219,154 @@ export const useLiveTraderStore = defineStore('liveTrader', {
       this.realtimeGeneration++
       this.executionOrdersSeq++
       this.executionOrdersLoading = false
+      this.executionOrdersPendingPage = null
       if (this.pollTimer) clearInterval(this.pollTimer)
       this.pollTimer = null
       if (this.overviewResyncTimer) clearTimeout(this.overviewResyncTimer)
       this.overviewResyncTimer = null
       this.realtimeListeners.splice(0).forEach((unlisten) => unlisten())
+    },
+
+    sortIdsByInstanceOrder(ids: string[]): string[] {
+      const deduped: string[] = []
+      const seen = new Set<string>()
+      for (const id of ids) {
+        if (typeof id !== 'string' || !id || seen.has(id)) continue
+        seen.add(id)
+        deduped.push(id)
+      }
+      if (this.instanceOrder.length === 0) return deduped
+      const rank = new Map<string, number>()
+      this.instanceOrder.forEach((id, idx) => rank.set(id, idx))
+      return deduped.sort((a, b) => {
+        const ra = rank.get(a)
+        const rb = rank.get(b)
+        if (ra != null && rb != null) return ra - rb
+        if (ra != null) return -1
+        if (rb != null) return 1
+        return 0
+      })
+    },
+
+    persistInstanceOrder() {
+      try {
+        if (typeof localStorage !== 'undefined' && typeof localStorage.setItem === 'function') {
+          localStorage.setItem(INSTANCE_ORDER_STORAGE_KEY, JSON.stringify(this.instanceOrder))
+        }
+      } catch {
+        // Ignore storage write errors in restricted environments.
+      }
+    },
+
+    syncInstanceOrder() {
+      const catalogRows = this.instanceCatalog?.instances || []
+      const validIds = catalogRows.map((r) => r.instance.id)
+      const validSet = new Set(validIds)
+      let baseOrder = this.instanceOrder
+      let hasPersisted = false
+      if (!this.instanceOrderInitialized) {
+        try {
+          const raw = typeof localStorage !== 'undefined' && typeof localStorage.getItem === 'function'
+            ? localStorage.getItem(INSTANCE_ORDER_STORAGE_KEY)
+            : null
+          if (raw != null) {
+            const parsed = JSON.parse(raw)
+            if (Array.isArray(parsed)) {
+              baseOrder = parsed.filter((id): id is string => typeof id === 'string')
+              hasPersisted = true
+            }
+          }
+        } catch {
+          baseOrder = []
+        }
+        this.instanceOrderInitialized = true
+      }
+      const next: string[] = []
+      const seen = new Set<string>()
+      for (const id of baseOrder) {
+        if (!validSet.has(id) || seen.has(id)) continue
+        seen.add(id)
+        next.push(id)
+      }
+      for (const id of validIds) {
+        if (!seen.has(id)) {
+          seen.add(id)
+          next.push(id)
+        }
+      }
+      this.instanceOrder = next
+      if (hasPersisted) {
+        this.persistInstanceOrder()
+      }
+    },
+
+    setInstanceOrder(ids: string[]) {
+      const catalogRows = this.instanceCatalog?.instances || []
+      const validIds = catalogRows.map((r) => r.instance.id)
+      const validSet = validIds.length > 0 ? new Set(validIds) : null
+      const next: string[] = []
+      const seen = new Set<string>()
+      for (const id of ids) {
+        if (typeof id !== 'string' || !id || seen.has(id)) continue
+        if (validSet && !validSet.has(id)) continue
+        seen.add(id)
+        next.push(id)
+      }
+      for (const id of this.instanceOrder) {
+        if (seen.has(id)) continue
+        if (validSet && !validSet.has(id)) continue
+        seen.add(id)
+        next.push(id)
+      }
+      for (const id of validIds) {
+        if (!seen.has(id)) {
+          seen.add(id)
+          next.push(id)
+        }
+      }
+      this.instanceOrder = next
+      this.instanceOrderInitialized = true
+      this.persistInstanceOrder()
+      if (this.overviewSelectedIds.length > 0) {
+        this.setOverviewSelectedIds(this.overviewSelectedIds)
+      }
+    },
+
+    applyOverviewSubsetOrder(subsetIds: string[]) {
+      const cleanedSubset: string[] = []
+      const subsetSet = new Set<string>()
+      for (const id of subsetIds) {
+        if (typeof id !== 'string' || !id || subsetSet.has(id)) continue
+        subsetSet.add(id)
+        cleanedSubset.push(id)
+      }
+      if (cleanedSubset.length === 0) return
+      const currentFull = this.instanceOrder.length > 0
+        ? [...this.instanceOrder]
+        : (this.instanceCatalog?.instances || []).map((r) => r.instance.id)
+      let cursor = 0
+      const merged: string[] = []
+      const placed = new Set<string>()
+      for (const id of currentFull) {
+        if (subsetSet.has(id)) {
+          const replacement = cleanedSubset[cursor++]
+          if (replacement && !placed.has(replacement)) {
+            placed.add(replacement)
+            merged.push(replacement)
+          }
+        } else if (!placed.has(id)) {
+          placed.add(id)
+          merged.push(id)
+        }
+      }
+      while (cursor < cleanedSubset.length) {
+        const extra = cleanedSubset[cursor++]
+        if (extra && !placed.has(extra)) {
+          placed.add(extra)
+          merged.push(extra)
+        }
+      }
+      this.setInstanceOrder(merged)
     },
 
     initOverviewSelection() {
@@ -1141,22 +1388,28 @@ export const useLiveTraderStore = defineStore('liveTrader', {
           saved = null
         }
         if (saved != null) {
-          this.overviewSelectedIds = saved
+          this.overviewSelectedIds = this.sortIdsByInstanceOrder(saved)
         } else {
           const realIds = catalogRows.filter((r) => inferInstanceEnvironment(r) === 'real').map((r) => r.instance.id)
           if (realIds.length > 0) {
-            this.overviewSelectedIds = realIds
+            this.overviewSelectedIds = this.sortIdsByInstanceOrder(realIds)
           } else {
             const simnowIds = catalogRows.filter((r) => inferInstanceEnvironment(r) === 'simnow').map((r) => r.instance.id)
-            this.overviewSelectedIds = simnowIds.length > 0
-              ? simnowIds
-              : catalogRows.map((r) => r.instance.id)
+            this.overviewSelectedIds = this.sortIdsByInstanceOrder(
+              simnowIds.length > 0
+                ? simnowIds
+                : catalogRows.map((r) => r.instance.id),
+            )
           }
         }
         this.overviewSelectionInitialized = true
       } else if (catalogRows.length > 0) {
-        const filtered = this.overviewSelectedIds.filter((id) => validIds.has(id))
-        if (filtered.length !== this.overviewSelectedIds.length) {
+        const filtered = this.sortIdsByInstanceOrder(
+          this.overviewSelectedIds.filter((id) => validIds.has(id)),
+        )
+        const orderChanged = filtered.length !== this.overviewSelectedIds.length
+          || filtered.some((id, idx) => id !== this.overviewSelectedIds[idx])
+        if (orderChanged) {
           this.setOverviewSelectedIds(filtered)
         }
       }
@@ -1165,12 +1418,13 @@ export const useLiveTraderStore = defineStore('liveTrader', {
     setOverviewSelectedIds(ids: string[]) {
       const catalogRows = this.instanceCatalog?.instances
       const validIds = catalogRows ? new Set(catalogRows.map((r) => r.instance.id)) : null
-      const next: string[] = []
+      const filtered: string[] = []
       for (const id of ids) {
-        if (typeof id !== 'string' || !id || next.includes(id)) continue
+        if (typeof id !== 'string' || !id || filtered.includes(id)) continue
         if (validIds && !validIds.has(id)) continue
-        next.push(id)
+        filtered.push(id)
       }
+      const next = this.sortIdsByInstanceOrder(filtered)
       const nextSet = new Set(next)
       const added = next.filter((id) => !this.overviewById[id])
       for (const existingId of Object.keys(this.overviewById)) {
@@ -1188,7 +1442,7 @@ export const useLiveTraderStore = defineStore('liveTrader', {
       } catch {
         // Ignore storage write errors in restricted environments.
       }
-      if (this.activeTab === 'overview' && added.length > 0) {
+      if (this.viewMode === 'overview' && added.length > 0) {
         void this.loadOverview(added)
       }
     },
@@ -1213,16 +1467,61 @@ export const useLiveTraderStore = defineStore('liveTrader', {
       this.setOverviewSelectedIds(ids)
     },
 
-    async setActiveTab(tab: LiveTraderTab) {
-      this.activeTab = tab
-      if (tab === 'overview') {
-        if (!this.instanceCatalog) {
-          await this.loadInstances()
-        } else if (!this.overviewSelectionInitialized) {
-          this.initOverviewSelection()
+    persistViewState() {
+      if (this.viewStatePinnedToWindow) return
+      try {
+        if (typeof localStorage !== 'undefined' && typeof localStorage.setItem === 'function') {
+          localStorage.setItem(VIEW_STATE_STORAGE_KEY, JSON.stringify({
+            viewMode: this.viewMode,
+            instanceId: this.selectedInstanceId,
+            activeTab: this.activeTab,
+          }))
         }
-        await this.loadOverview(this.overviewSelectedIds)
+      } catch {
+        // Ignore storage write errors in restricted environments.
       }
+    },
+
+    restoreViewState() {
+      try {
+        const raw = typeof localStorage !== 'undefined' && typeof localStorage.getItem === 'function'
+          ? localStorage.getItem(VIEW_STATE_STORAGE_KEY)
+          : null
+        if (!raw) return
+        const parsed = JSON.parse(raw) as {
+          viewMode?: string
+          instanceId?: string
+          activeTab?: string
+        }
+        if (parsed.viewMode === 'overview' || parsed.viewMode === 'instance') {
+          this.viewMode = parsed.viewMode
+        }
+        if (typeof parsed.instanceId === 'string' && parsed.instanceId.trim()) {
+          this.selectedInstanceId = parsed.instanceId.trim()
+        }
+        if (parsed.activeTab && VALID_TRADER_TABS.has(parsed.activeTab as LiveTraderTab)) {
+          this.activeTab = parsed.activeTab as LiveTraderTab
+        }
+      } catch {
+        // Ignore malformed localStorage state.
+      }
+    },
+
+    async enterOverview() {
+      this.viewMode = 'overview'
+      this.persistViewState()
+      if (!this.instanceCatalog) {
+        await this.loadInstances()
+      } else if (!this.overviewSelectionInitialized) {
+        this.initOverviewSelection()
+      }
+      await this.loadOverview(this.overviewSelectedIds)
+    },
+
+    setActiveTab(tab: LiveTraderTab) {
+      this.viewMode = 'instance'
+      this.activeTab = tab
+      this.persistViewState()
     },
 
     async loadOverview(ids?: string[]) {
@@ -1289,10 +1588,10 @@ export const useLiveTraderStore = defineStore('liveTrader', {
     },
 
     scheduleOverviewResync() {
-      if (this.overviewResyncTimer || this.activeTab !== 'overview') return
+      if (this.overviewResyncTimer || this.viewMode !== 'overview') return
       this.overviewResyncTimer = setTimeout(() => {
         this.overviewResyncTimer = null
-        if (this.activeTab !== 'overview') return
+        if (this.viewMode !== 'overview') return
         const ids = this.overviewSelectedIds.filter((id) => this.overviewCursors[id]?.needsResync)
         if (ids.length > 0) void this.loadOverview(ids)
       }, 50)
@@ -1309,19 +1608,15 @@ export const useLiveTraderStore = defineStore('liveTrader', {
 
     applyOverviewDelta(payload: {
       instance_id: string
-      delta: {
-        stream_id: string
-        base_revision: number
-        revision: number
-        changes: Partial<LiveTraderSnapshot>
-      }
+      delta: TraderDelta
     }) {
-      if (this.activeTab !== 'overview') return
+      if (this.viewMode !== 'overview') return
       const id = payload.instance_id
       if (!this.overviewSelectedIds.includes(id)) return
       const delta = payload.delta
       const cur = this.overviewCursors[id]
       const entry = this.overviewById[id]
+      if (cur?.streamId === delta.stream_id && delta.revision <= cur.revision) return
       if (
         !cur
         || !entry
@@ -1386,16 +1681,12 @@ export const useLiveTraderStore = defineStore('liveTrader', {
 
     applyOverviewHeartbeat(
       id: string,
-      heartbeat: {
-        stream_id: string
-        revision: number
-        health?: CtpHealth | null
-        account_updated_at?: number | null
-      },
+      heartbeat: TraderHeartbeat,
     ) {
-      if (this.activeTab !== 'overview' || !this.overviewSelectedIds.includes(id)) return
+      if (this.viewMode !== 'overview' || !this.overviewSelectedIds.includes(id)) return
       const cur = this.overviewCursors[id]
       const entry = this.overviewById[id]
+      if (cur?.streamId === heartbeat.stream_id && heartbeat.revision < cur.revision) return
       if (!cur || !entry || !entry.overview_ready || cur.streamId !== heartbeat.stream_id || heartbeat.revision !== cur.revision) {
         this.overviewCursors[id] = {
           streamId: cur?.streamId || '',

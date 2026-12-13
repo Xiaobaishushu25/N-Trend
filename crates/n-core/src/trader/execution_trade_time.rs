@@ -58,8 +58,15 @@ impl ExecutionState {
             self.p3_runner.invalidate_entry(id, "entry_time_corrected");
             for state in self.strategy_states.values_mut().filter(|v| v.is_object()) {
                 if state.get("holding").is_some() {
-                    state["holding"][id] =
-                        serde_json::json!({"buckets":{},"no_follow_checked":true});
+                    let clock = &mut state["holding"][id];
+                    let first_ak = clock
+                        .as_object_mut()
+                        .and_then(|fields| fields.remove("first_ak"));
+                    *clock = serde_json::json!({"buckets":{},"no_follow_checked":true});
+                    if let Some(first_ak) = first_ak {
+                        // The protective price already committed with this one-shot decision.
+                        clock["first_ak"] = first_ak;
+                    }
                     state["time_recovery"][id] = serde_json::json!({"reason":"entry_time_corrected_missing_quote_history","open_ts":timestamp});
                 }
             }

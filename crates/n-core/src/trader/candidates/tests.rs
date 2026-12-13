@@ -182,6 +182,7 @@ fn registry_exposes_only_current_strategies_and_exit_modules() {
             "p2_fixed_exit_v1",
             p3::EXIT,
             p4::EXIT,
+            p4::AK_EXIT,
             crate::trader::b5::EXIT
         ]
         .into_iter()

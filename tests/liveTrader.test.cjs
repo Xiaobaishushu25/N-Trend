@@ -258,6 +258,45 @@ test('a late HTTP response cannot overwrite a newer pushed snapshot', async () =
   assert.equal(store.account.balance, 2000)
 })
 
+test('default deltas and heartbeats keep unchanged archives and update only affected data', async () => {
+  const { store, events, api } = setup()
+  let reads = 0
+  api.getTraderSnapshot = async () => { reads++; return { ...snapshot(), _stream_id: 'boot', _revision: 5 } }
+  await store.startRealtime()
+  const delta = (base_revision, changes, conditions_patch) => events.get('trader-delta')({ payload: {
+    stream_id: 'boot', base_revision, revision: base_revision + 1, changes, conditions_patch,
+  } })
+  delta(0, { ...snapshot(), history: [{ id: 'trade' }], conditions: [{ id: 'first' }, { id: 'second' }] })
+  const history = store.history
+  const conditions = store.conditions
+  delta(1, { account: { balance: 2000 } })
+  events.get('trader-heartbeat')({ payload: {
+    stream_id: 'boot', revision: 2, health: { ready: true, healthy: true }, account_updated_at: 100,
+  } })
+  assert.equal(store.account.balance, 2000)
+  assert.equal(store.account.updated_at, 100)
+  assert.equal(store.history, history)
+  assert.equal(store.conditions, conditions)
+  store.applySnapshot({ ...snapshot(), _stream_id: 'boot', _revision: 2,
+    history: [{ id: 'trade' }], conditions: [{ id: 'first' }, { id: 'second' }] })
+  assert.equal(store.history, history)
+  assert.equal(store.conditions, conditions)
+  delta(2, {}, { upsert: [{ id: 'second', state: 'Working' }], remove: [] })
+  assert.equal(store.history, history)
+  assert.equal(store.conditions[0], conditions[0])
+  assert.equal(store.conditions[1].state, 'Working')
+  const updatedConditions = store.conditions
+  delta(2, { history: [{ id: 'stale' }] })
+  assert.equal(store.history, history)
+  delta(3, { history: [] })
+  assert.equal(store.history.length, 0)
+  assert.equal(store.conditions, updatedConditions)
+  assert.equal(reads, 0)
+  delta(5, { account: { balance: 5000 } })
+  assert.equal(reads, 1)
+  store.stopRealtime()
+})
+
 test('a failed snapshot read retains account values but removes ready state', async () => {
   const { store, api } = setup()
   store.applySnapshot(snapshot())
@@ -352,6 +391,23 @@ test('late page responses and failures cannot overwrite a newer page', async () 
   assert.equal(store.executionOrdersPage, 2)
   assert.equal(store.executionOrdersError, 'offline')
   assert.equal(store.executionOrders[0].note, 'new page')
+})
+
+test('concurrent loads of the same order page share one request', async () => {
+  const { store, api } = setup()
+  let resolvePage
+  let requests = 0
+  api.getExecutionOrders = () => {
+    requests++
+    return new Promise(resolve => { resolvePage = resolve })
+  }
+  const pending = store.loadExecutionOrders(2)
+  void store.loadExecutionOrders(2)
+  assert.equal(requests, 1)
+  resolvePage({ items: [], total: 21, page: 2, page_size: 20 })
+  await pending
+  assert.equal(store.executionOrdersPage, 2)
+  assert.equal(store.executionOrdersLoading, false)
 })
 
 test('closing or switching account source invalidates an outstanding history request', async () => {
@@ -695,6 +751,7 @@ test('actual condition-pool template shows blocked reasons and omits execution c
   const render = new Function('Vue', compile(template).code)(Vue)
   const identity = value => value
   const context = { trader: store, getInstrumentName: identity, dirLabel: identity,
+    revisionByKey: new Map(), revisionLabels: {},
     conditionBadgeType: () => 'warning', conditionLabel: () => '已过滤，不开仓',
     fmtPrice: identity, formatCondTs: identity, isWarningNote: () => true,
     getNoteCategory: () => '准入过滤', formatNoteText: identity, getNoteTooltip: identity,
@@ -1121,7 +1178,8 @@ test('overview isolates real from simnow/paper by default, deduplicates accounts
   }).outputText, context)
   const store = context.exports.useLiveTraderStore()
   await store.startRealtime()
-  await store.setActiveTab('overview')
+  await store.enterOverview()
+  assert.equal(store.viewMode, 'overview')
 
   // Default selects ONLY real ('default'), never SimNow or Paper.
   assert.deepEqual([...store.overviewSelectedIds], ['default'])
@@ -1183,4 +1241,276 @@ test('overview isolates real from simnow/paper by default, deduplicates accounts
   assert.equal(store.overviewSummary.dedupedAccounts, true)
   assert.equal(store.overviewSummary.totalAccountCount, 1)
   assert.equal(store.overviewSummary.balance, 100000)
+
+  // Clicking back on the previously selected instance exits overview into instance mode.
+  await store.selectInstance('default')
+  assert.equal(store.viewMode, 'instance')
+  assert.equal(store.selectedInstanceId, 'default')
+})
+
+test('view state localStorage remembers overview/instance/tab across reopen and protects pinned popout windows', async () => {
+  const saved = new Map()
+  const requested = []
+  const timeModule = { exports: {}, Date, Intl, require: () => ({ calcTradeRecordPnlAmount: () => 0 }) }
+  vm.runInNewContext(ts.transpileModule(fs.readFileSync('src/utils/tradeTime.ts', 'utf8'), {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+  }).outputText, timeModule)
+  const poolModule = { exports: {} }
+  vm.runInNewContext(ts.transpileModule(fs.readFileSync('src/utils/conditionPool.ts', 'utf8'), {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+  }).outputText, poolModule)
+  const makeStore = () => {
+    const api = {
+      getTraderSnapshot: async () => snapshot(),
+      traderInstanceRequest: async (op, id) => {
+        requested.push([op, id])
+        if (op === 'list') {
+          return {
+            default_instance_id: 'default',
+            instances: [
+              { instance: { id: 'default', name: '主策略' }, account: { id: 'a1', kind: 'ctp', broker_id: '8000', user_id: '1001' }, paused: false },
+              { instance: { id: 'p3', name: 'P3' }, account: { id: 'a2', kind: 'ctp', broker_id: '8000', user_id: '1002' }, paused: false },
+            ],
+          }
+        }
+        if (op === 'overview') return { instances: [] }
+        return { ...snapshot(), instance_id: id }
+      },
+    }
+    const context = {
+      exports: {}, Date, console, setTimeout, clearTimeout,
+      localStorage: { getItem: (k) => saved.get(k) ?? null, setItem: (k, v) => saved.set(k, v) },
+      setInterval: () => 1, clearInterval: () => {},
+      require(name) {
+        if (name === 'pinia') return { defineStore: (_, options) => () => {
+          const store = options.state()
+          for (const [key, action] of Object.entries(options.actions)) store[key] = action.bind(store)
+          for (const [key, getter] of Object.entries(options.getters)) {
+            Object.defineProperty(store, key, { get: () => getter.call(store, store) })
+          }
+          return store
+        } }
+        if (name === '@tauri-apps/api/event') return { listen: async () => () => {} }
+        if (name === '../services/api') return { api }
+        if (name === '../utils/notify') return { notify: { success() {}, error() {} } }
+        if (name === '../utils/tradingHours') return { isMarketTradingWindow: () => true }
+        if (name === '../utils/conditionPool') return poolModule.exports
+        if (name === '../utils/tradeTime') return timeModule.exports
+        if (name === '../utils/multipliers') return { DEFAULT_MULTIPLIERS: { PB: 5 }, getSymbolPrefix: (s) => s.match(/^[a-z]+/i)?.[0].toUpperCase() }
+        throw Error(`Unexpected module ${name}`)
+      },
+    }
+    vm.runInNewContext(ts.transpileModule(fs.readFileSync('src/stores/liveTrader.ts', 'utf8'), {
+      compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+    }).outputText, context)
+    return context.exports.useLiveTraderStore()
+  }
+
+  // 1. Entering overview saves viewMode='overview'; reopening restores overview directly.
+  const first = makeStore()
+  await first.enterOverview()
+  const reopenedOverview = makeStore()
+  reopenedOverview.restoreViewState()
+  assert.equal(reopenedOverview.viewMode, 'overview')
+  requested.length = 0
+  await reopenedOverview.loadAll()
+  assert.ok(requested.some(([op]) => op === 'overview'))
+  assert.ok(!requested.some(([op]) => op === 'snapshot'))
+
+  // 2. Selecting instance p3 + sub-tab history persists and restores both.
+  await first.selectInstance('p3')
+  first.setActiveTab('history')
+  const reopenedInstance = makeStore()
+  reopenedInstance.restoreViewState()
+  assert.equal(reopenedInstance.viewMode, 'instance')
+  assert.equal(reopenedInstance.selectedInstanceId, 'p3')
+  assert.equal(reopenedInstance.activeTab, 'history')
+
+  // 3. Deleted saved instance falls back to default_instance_id cleanly.
+  saved.set('ntrend_trader_view_state', JSON.stringify({ viewMode: 'instance', instanceId: 'deleted-id', activeTab: 'orders' }))
+  const reopenedFallback = makeStore()
+  reopenedFallback.restoreViewState()
+  await reopenedFallback.loadAll()
+  assert.equal(reopenedFallback.selectedInstanceId, 'default')
+  assert.equal(reopenedFallback.activeTab, 'orders')
+
+  // 4. Pinned popout window never overwrites main window's saved overview state.
+  await first.enterOverview()
+  const popout = makeStore()
+  popout.viewStatePinnedToWindow = true
+  await popout.selectInstance('p3')
+  popout.setActiveTab('conditions')
+  const checkMain = makeStore()
+  checkMain.restoreViewState()
+  assert.equal(checkMain.viewMode, 'overview')
+})
+
+test('shared manual instance order synchronizes top tabs, overview selection, subset drag, and localStorage', async () => {
+  const saved = new Map()
+  const timeModule = { exports: {}, Date, Intl, require: () => ({ calcTradeRecordPnlAmount: () => 0 }) }
+  vm.runInNewContext(ts.transpileModule(fs.readFileSync('src/utils/tradeTime.ts', 'utf8'), {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+  }).outputText, timeModule)
+  const poolModule = { exports: {} }
+  vm.runInNewContext(ts.transpileModule(fs.readFileSync('src/utils/conditionPool.ts', 'utf8'), {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+  }).outputText, poolModule)
+
+  let catalogIds = ['p2', 'p4', 'p3', 'proto']
+  const buildRow = (id) => ({
+    instance: { id, name: id.toUpperCase() },
+    account: { id, kind: 'ctp', broker_id: id === 'p3' ? '8000' : '9999', user_id: id },
+    strategy: { strategy_id: 'n_pattern', code_version: 1 },
+    paused: false,
+  })
+  const makeStore = () => {
+    const events = new Map()
+    const api = {
+      getTraderSnapshot: async () => snapshot(),
+      traderInstanceRequest: async (op, _id, payload) => {
+        if (op === 'list') {
+          return { default_instance_id: 'p3', instances: catalogIds.map(buildRow) }
+        }
+        if (op === 'overview') {
+          return {
+            instances: (payload?.ids || catalogIds).map((id) => ({
+              instance_id: id,
+              name: id.toUpperCase(),
+              account_id: id,
+              account_kind: 'ctp',
+              trading_environment: id === 'p3' ? 'real' : 'simnow',
+              account_identity: `ctp:${id}`,
+              overview_ready: true,
+              _stream_id: `st-${id}`,
+              _revision: 1,
+              paused: false,
+              bridge_online: true,
+              health: { ready: true, sync_pending: false },
+              account: { balance: 10000, available: 8000, margin: 2000, position_profit: 0, updated_at: 1000 },
+              broker_positions: [],
+              managed_positions: [],
+              position_quotes: {},
+              statistics: { total_trades: 0, today_closed_count: 0 },
+            })),
+          }
+        }
+        return snapshot()
+      },
+    }
+    const context = {
+      exports: {}, Date, console, setTimeout, clearTimeout,
+      localStorage: { getItem: (k) => saved.get(k) ?? null, setItem: (k, v) => saved.set(k, v) },
+      setInterval: () => 1, clearInterval: () => {},
+      require(name) {
+        if (name === 'pinia') return { defineStore: (_, options) => () => {
+          const store = options.state()
+          for (const [key, action] of Object.entries(options.actions)) store[key] = action.bind(store)
+          for (const [key, getter] of Object.entries(options.getters)) {
+            Object.defineProperty(store, key, { get: () => getter.call(store, store) })
+          }
+          return store
+        } }
+        if (name === '@tauri-apps/api/event') return { listen: async (n, h) => { events.set(n, h); return () => events.delete(n) } }
+        if (name === '../services/api') return { api }
+        if (name === '../utils/notify') return { notify: { success() {}, error() {} } }
+        if (name === '../utils/tradingHours') return { isMarketTradingWindow: () => true }
+        if (name === '../utils/conditionPool') return poolModule.exports
+        if (name === '../utils/tradeTime') return timeModule.exports
+        if (name === '../utils/multipliers') return { DEFAULT_MULTIPLIERS: { PB: 5 }, getSymbolPrefix: (s) => s.match(/^[a-z]+/i)?.[0].toUpperCase() }
+        throw Error(`Unexpected module ${name}`)
+      },
+    }
+    vm.runInNewContext(ts.transpileModule(fs.readFileSync('src/stores/liveTrader.ts', 'utf8'), {
+      compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+    }).outputText, context)
+    return context.exports.useLiveTraderStore()
+  }
+
+  const store = makeStore()
+  await store.enterOverview()
+  store.selectOverviewPreset('all')
+  assert.deepEqual([...store.orderedCatalogInstances.map((r) => r.instance.id)], ['p2', 'p4', 'p3', 'proto'])
+  assert.deepEqual([...store.overviewSelectedIds], ['p2', 'p4', 'p3', 'proto'])
+
+  // 1. Reordering from top tabs updates both orderedCatalogInstances and overviewSelectedIds + overviewRows.
+  store.setInstanceOrder(['p3', 'proto', 'p2', 'p4'])
+  assert.deepEqual([...store.orderedCatalogInstances.map((r) => r.instance.id)], ['p3', 'proto', 'p2', 'p4'])
+  assert.deepEqual([...store.overviewSelectedIds], ['p3', 'proto', 'p2', 'p4'])
+
+  // 2. Unselecting 'proto' in overview, then dragging subset ['p4', 'p3', 'p2'] preserves 'proto' in its slot.
+  store.toggleOverviewInstance('proto')
+  assert.deepEqual([...store.overviewSelectedIds], ['p3', 'p2', 'p4'])
+  store.applyOverviewSubsetOrder(['p4', 'p3', 'p2'])
+  assert.deepEqual([...store.orderedCatalogInstances.map((r) => r.instance.id)], ['p4', 'proto', 'p3', 'p2'])
+  assert.deepEqual([...store.overviewSelectedIds], ['p4', 'p3', 'p2'])
+
+  // 3. Re-adding 'proto' puts it back in its shared ordered position instead of appending to the end.
+  store.toggleOverviewInstance('proto')
+  assert.deepEqual([...store.overviewSelectedIds], ['p4', 'proto', 'p3', 'p2'])
+
+  // 4. Persisted order survives reopen and merges newly added / removes deleted instances cleanly.
+  catalogIds = ['p2', 'p3', 'proto', 'new1'] // 'p4' removed, 'new1' added
+  const reopened = makeStore()
+  await reopened.loadInstances()
+  assert.deepEqual([...reopened.orderedCatalogInstances.map((r) => r.instance.id)], ['proto', 'p3', 'p2', 'new1'])
+  assert.deepEqual([...reopened.overviewSelectedIds], ['proto', 'p3', 'p2'])
+})
+
+test('combinedPositions computes open_profit alongside mark-to-market profit for overnight positions', () => {
+  const { store } = setup()
+  store.bridgeOnline = true
+  store.lastPushAt = Date.now()
+  store.now = store.lastPushAt
+  store.tradingEnvironment = 'simnow'
+  store.health = { ready: true, healthy: true, sync_pending: false }
+
+  // 1. 1Hz estimated mode: OI701 short 1 yd lot, open_cost=99400 (9940), position_cost=98850 (9885), live=9790 -> MtM +950, open +1500.
+  store.brokerPositions = [
+    {
+      instrument_id: 'OI701',
+      direction: 'sell',
+      position: 1,
+      today_position: 0,
+      yd_position: 1,
+      open_cost: 99400,
+      position_cost: 98850,
+      position_profit: 940,
+      margin: 13839,
+      volume_multiple: 10,
+    },
+    {
+      instrument_id: 'CJ705',
+      direction: 'sell',
+      position: 1,
+      today_position: 1,
+      yd_position: 0,
+      open_cost: 27625,
+      position_cost: 27625,
+      position_profit: -50,
+      margin: 4972.5,
+      volume_multiple: 5,
+    },
+  ]
+  store.positionQuotes = {
+    OI701: { price: 9790, timestamp: Math.floor(Date.now() / 1000), valid: true },
+    CJ705: { price: 5535, timestamp: Math.floor(Date.now() / 1000), valid: true },
+  }
+  const [oiEst, cjEst] = store.combinedPositions
+  assert.equal(oiEst.profit_is_estimated, true)
+  assert.equal(oiEst.position_profit, 950)
+  assert.equal(oiEst.open_profit, 1500)
+  assert.equal(oiEst.has_overnight_basis_diff, true)
+  assert.equal(cjEst.position_profit, -50)
+  assert.equal(cjEst.open_profit, -50)
+  assert.equal(cjEst.has_overnight_basis_diff, false)
+
+  // 2. Counter fallback mode (stale/invalid quote): OI701 counter MtM=940 -> open_profit=1490.
+  store.positionQuotes = {
+    OI701: { price: 9790, timestamp: Math.floor(Date.now() / 1000) - 20, valid: false },
+  }
+  const [oiCounter] = store.combinedPositions
+  assert.equal(oiCounter.profit_is_estimated, false)
+  assert.equal(oiCounter.position_profit, 940)
+  assert.equal(oiCounter.open_profit, 1490)
+  assert.equal(oiCounter.has_overnight_basis_diff, true)
 })

@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import Sortable from 'sortablejs'
 import { NDropdown, NPopover, useMessage } from 'naive-ui'
 import { api } from '../services/api'
 import { useLiveTraderStore } from '../stores/liveTrader'
@@ -9,6 +10,7 @@ import { emptySimnowLogin, ctpConnectionLabel } from '../utils/simnow'
 import { formatAge, formatClock, liveAge, marketState, marketTooltip } from '../utils/marketFeed'
 import { openContextMenu } from '../utils/contextMenu'
 import { confirmAction } from '../utils/confirm'
+import { extractAndRestoreInstanceOrder } from '../utils/sortableDom'
 
 
 let message: ReturnType<typeof useMessage> | null = null
@@ -30,6 +32,11 @@ function formatErrorMessage(e: unknown): string {
 }
 
 const trader = useLiveTraderStore()
+const orderedInstances = computed(() => {
+  const ordered = trader.orderedCatalogInstances
+  if (Array.isArray(ordered) && ordered.length > 0) return ordered
+  return trader.instanceCatalog?.instances || []
+})
 const selected = computed(() => trader.instanceCatalog?.instances.find(r => r.instance.id === trader.selectedInstanceId))
 
 // ── 实例级行情健康：配置的源 ≠ 行情在流动，必须看"最后一笔行情距今多久" ──
@@ -347,6 +354,7 @@ const isCandidate = computed(() => ['n_p2', 'n_b5_six', 'n_p3_v1', 'n_p4_v1'].in
 const isB5 = computed(() => strategy.value?.strategy_id === 'n_b5_six')
 const isP3 = computed(() => strategy.value?.strategy_id === 'n_p3_v1')
 const isP4 = computed(() => strategy.value?.strategy_id === 'n_p4_v1')
+const isP4V3 = computed(() => isP4.value && strategy.value?.code_version === '3')
 const isBudgeted = computed(() => isP3.value || isP4.value)
 const isP3V4 = computed(() => isP3.value && strategy.value?.code_version === '4')
 function lockP3V4Parameters() {
@@ -354,6 +362,19 @@ function lockP3V4Parameters() {
   try {
     const next = JSON.parse(parameters.value)
     parameters.value = JSON.stringify({ ...next, max_lots: 1, exit_mode: 'fixed_s1' }, null, 2)
+  } catch { setDialogError('请先修正策略参数中的 JSON。') }
+}
+function onStrategyVersionChanged() {
+  lockP3V4Parameters()
+  if (!strategy.value || !isP4.value) return
+  strategy.value.exit_policy = isP4V3.value ? 'p4_fixed_s1_ak_exit_v1' : 'p4_exit_v1'
+  if (!isP4V3.value) return
+  try {
+    const next = JSON.parse(parameters.value)
+    delete next.s1_lock_ratio
+    delete next.trail_activate_r
+    delete next.trail_distance_r
+    parameters.value = JSON.stringify(next, null, 2)
   } catch { setDialogError('请先修正策略参数中的 JSON。') }
 }
 function p3Parameter(key: string, fallback: string | number | boolean): string | number | boolean {
@@ -372,19 +393,10 @@ const p3MaxLots = computed({ get: () => Number(p3Parameter('max_lots', 2)), set:
 const p3MinNetRr = computed({ get: () => Number(p3Parameter('min_net_rr', 1)), set: (v: number) => updateP3Parameter('min_net_rr', v) })
 const p4MinV3Clean = computed({ get: () => Number(p3Parameter('min_v3_clean', 38)), set: (v: number) => updateP3Parameter('min_v3_clean', v) })
 const p4MaxTargetAtr = computed({ get: () => Number(p3Parameter('max_target_atr', 3.5)), set: (v: number) => updateP3Parameter('max_target_atr', v) })
-// 界面按百分比展示，保存为比例（0.25% -> 0.0025）。
-const p4MinAtrPct = computed({
-  get: () => Number((Number(p3Parameter('min_atr_pct', 0.0025)) * 100).toFixed(4)),
-  set: (v: number) => updateP3Parameter('min_atr_pct', Number(v) / 100),
-})
 const p4NoFollowStopR = computed({ get: () => Number(p3Parameter('no_follow_stop_r', -0.6)), set: (v: number) => updateP3Parameter('no_follow_stop_r', v) })
 const p4S1LockRatio = computed({ get: () => Number(p3Parameter('s1_lock_ratio', 0.7)), set: (v: number) => updateP3Parameter('s1_lock_ratio', v) })
 const p4TrailActivateR = computed({ get: () => Number(p3Parameter('trail_activate_r', 1.8)), set: (v: number) => updateP3Parameter('trail_activate_r', v) })
 const p4TrailDistanceR = computed({ get: () => Number(p3Parameter('trail_distance_r', 0.8)), set: (v: number) => updateP3Parameter('trail_distance_r', v) })
-const p4TrendMode = computed({ get: () => p3Parameter('trend_mode', true) !== false, set: (v: boolean) => updateP3Parameter('trend_mode', v) })
-const p4TrendMinNetRr = computed({ get: () => Number(p3Parameter('trend_min_net_rr', 0.1)), set: (v: number) => updateP3Parameter('trend_min_net_rr', v) })
-const p4TrendTrailActivateR = computed({ get: () => Number(p3Parameter('trend_trail_activate_r', 1.0)), set: (v: number) => updateP3Parameter('trend_trail_activate_r', v) })
-const p4TrendTrailDistanceR = computed({ get: () => Number(p3Parameter('trend_trail_distance_r', 0.8)), set: (v: number) => updateP3Parameter('trend_trail_distance_r', v) })
 const compareOpen = ref(false)
 const compareBusy = ref(false)
 const compare = ref<any>(null)
@@ -435,7 +447,7 @@ const localDate = (timestamp: number) => {
 const from = ref(localDate(Date.now() - 30 * 86400000))
 const to = ref(localDate(Date.now()))
 const number = (v: unknown, digits = 2) => typeof v === 'number' && Number.isFinite(v) ? v.toFixed(digits) : '—'
-const moduleLabel = (id: string) => ({ n_b5_six: '六品种 B5', b5_structural_exit_v1: 'B5 结构目标与固定止损', n_pattern: 'N 字形', n_exit_v1: '现有 N 字形退出', n_score_v1: '现有评分分档', fixed_v1: '计划手数', protect_only_v1: '保护价退出', n_p2: 'P2 · ATR / 原 S1', p2_fixed_exit_v1: 'P2 固定止损与原 S1', candidate_one_lot_v1: 'P2 固定一手', n_p3_v1: 'P3 · 金额预算', p3_exit_v1: 'P3 S1 / 分批追踪', risk_budget_v1: '含成本金额预算', n_p4_v1: 'P4 · V3评分 / S1锁盈追踪', p4_exit_v1: 'P4 S1锁盈与延迟追踪', p4_risk_budget_v1: 'P4 单手金额预算' }[id] || id)
+const moduleLabel = (id: string) => ({ n_b5_six: '六品种 B5', b5_structural_exit_v1: 'B5 结构目标与固定止损', n_pattern: 'N 字形', n_exit_v1: '现有 N 字形退出', n_score_v1: '现有评分分档', fixed_v1: '计划手数', protect_only_v1: '保护价退出', n_p2: 'P2 · ATR / 原 S1', p2_fixed_exit_v1: 'P2 固定止损与原 S1', candidate_one_lot_v1: 'P2 固定一手', n_p3_v1: 'P3 · 金额预算', p3_exit_v1: 'P3 S1 / 分批追踪', risk_budget_v1: '含成本金额预算', n_p4_v1: 'P4 · V3-Clean 评分', p4_exit_v1: 'P4 S1锁盈与延迟追踪', p4_fixed_s1_ak_exit_v1: 'P4 原生 S1 全平与反向 K 保护', p4_risk_budget_v1: 'P4 单手金额预算' }[id] || id)
 
 const connectionTooltip = computed(() => {
   if (trader.errorMsg) return trader.errorMsg
@@ -813,9 +825,65 @@ function onTabContextMenu(row: TraderInstanceRow, e: MouseEvent) {
 
 // 标签栏横向滚动、滚轮平滑响应与激活实例视口自适应
 const tabsTrackRef = ref<HTMLElement | null>(null)
+const tabsSortableRef = ref<HTMLElement | null>(null)
 const canScrollLeft = ref(false)
 const canScrollRight = ref(false)
 const hasOverflow = ref(false)
+let tabsSortable: Sortable | null = null
+let suppressTabClick = false
+let suppressTabClickTimer: ReturnType<typeof setTimeout> | null = null
+
+function onInstanceTabClick(id: string) {
+  if (suppressTabClick) return
+  void trader.selectInstance(id)
+}
+
+function setupTabsSortable(el: HTMLElement | null) {
+  if (tabsSortable?.el === el) return
+  tabsSortable?.destroy()
+  tabsSortable = null
+  if (!el) return
+  tabsSortable = Sortable.create(el, {
+    animation: 150,
+    direction: 'horizontal',
+    draggable: '.instance-tab-item[data-instance-id]',
+    filter: '.tab-popout-btn',
+    preventOnFilter: false,
+    delay: 120,
+    delayOnTouchOnly: true,
+    touchStartThreshold: 3,
+    forceFallback: true,
+    fallbackTolerance: 6,
+    fallbackOnBody: true,
+    fallbackClass: 'instance-tab-fallback',
+    ghostClass: 'instance-tab-ghost',
+    chosenClass: 'instance-tab-chosen',
+    onEnd: () => {
+      suppressTabClick = true
+      if (suppressTabClickTimer) clearTimeout(suppressTabClickTimer)
+      suppressTabClickTimer = setTimeout(() => {
+        suppressTabClick = false
+        suppressTabClickTimer = null
+      }, 150)
+      const currentIds = orderedInstances.value.map((r) => r.instance.id)
+      const newOrder = extractAndRestoreInstanceOrder(
+        el,
+        '.instance-tab-item[data-instance-id]',
+        currentIds,
+      )
+      if (
+        typeof trader.setInstanceOrder === 'function'
+        && newOrder.length > 0
+        && (newOrder.length !== currentIds.length || newOrder.some((id, idx) => id !== currentIds[idx]))
+      ) {
+        trader.setInstanceOrder(newOrder)
+      }
+      nextTick(() => updateScrollState())
+    },
+  })
+}
+
+watch(tabsSortableRef, (el) => setupTabsSortable(el), { immediate: true })
 
 function updateScrollState() {
   const el = tabsTrackRef.value
@@ -855,8 +923,12 @@ function handleTabsWheel(e: WheelEvent) {
 
 let tabsResizeObserver: ResizeObserver | null = null
 
-onMounted(() => {
-  const el = tabsTrackRef.value
+watch(tabsTrackRef, (el, prevEl) => {
+  if (prevEl) {
+    prevEl.removeEventListener('wheel', handleTabsWheel)
+  }
+  tabsResizeObserver?.disconnect()
+  tabsResizeObserver = null
   if (el) {
     el.addEventListener('wheel', handleTabsWheel, { passive: false })
     tabsResizeObserver = new ResizeObserver(() => {
@@ -866,6 +938,11 @@ onMounted(() => {
     updateScrollState()
     scrollToActiveTab()
   }
+}, { immediate: true })
+
+onMounted(() => {
+  updateScrollState()
+  scrollToActiveTab()
 })
 
 onBeforeUnmount(() => {
@@ -875,10 +952,13 @@ onBeforeUnmount(() => {
   }
   tabsResizeObserver?.disconnect()
   tabsResizeObserver = null
+  tabsSortable?.destroy()
+  tabsSortable = null
+  if (suppressTabClickTimer) clearTimeout(suppressTabClickTimer)
 })
 
 watch(
-  () => trader.instanceCatalog?.instances,
+  orderedInstances,
   () => {
     nextTick(() => {
       updateScrollState()
@@ -915,66 +995,94 @@ watch(
             class="instance-tabs-track"
             @scroll="updateScrollState"
           >
+            <!-- 顶层同级固定 Tab：账户总览 -->
             <div
-              v-for="row in trader.instanceCatalog?.instances"
-              :key="row.instance.id"
-              class="instance-tab-item"
-              :class="{
-                'is-active': row.instance.id === trader.selectedInstanceId,
-                'is-paused': row.paused,
-                'is-error': !!row.error,
-              }"
-              :title="`右键查看更多操作\n实例：${row.instance.name}\n账号：${row.account.user_id || row.account.name || '本地模拟'}`"
-              @click="trader.selectInstance(row.instance.id)"
-              @contextmenu="onTabContextMenu(row, $event)"
+              class="instance-tab-item overview-top-tab"
+              :class="{ 'is-active': trader.viewMode === 'overview' }"
+              title="多实例账户资金与持仓汇总视图"
+              @click="trader.enterOverview()"
             >
-              <!-- 运行状态指示点 -->
+              <svg class="icon-svg overview-tab-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <rect x="3" y="3" width="7" height="7" rx="1.2" />
+                <rect x="14" y="3" width="7" height="7" rx="1.2" />
+                <rect x="3" y="14" width="7" height="7" rx="1.2" />
+                <rect x="14" y="14" width="7" height="7" rx="1.2" />
+              </svg>
+              <span class="tab-name">账户总览</span>
               <span
-                class="tab-dot"
+                v-if="trader.overviewSelectedIds.length > 0"
+                class="tab-pos-badge font-num"
+                title="已纳入汇总的实例数"
+              >
+                {{ trader.overviewSelectedIds.length }}
+              </span>
+            </div>
+
+            <span class="tabs-overview-sep" />
+
+            <div ref="tabsSortableRef" class="instance-tabs-sortable">
+              <div
+                v-for="row in orderedInstances"
+                :key="row.instance.id"
+                :data-instance-id="row.instance.id"
+                class="instance-tab-item"
                 :class="{
-                  'is-running': !row.paused && !row.error,
+                  'is-active': trader.viewMode === 'instance' && row.instance.id === trader.selectedInstanceId,
                   'is-paused': row.paused,
                   'is-error': !!row.error,
                 }"
-              />
-
-              <!-- 行情状态点：配置的行情源正确不等于行情在推送 -->
-              <span
-                class="tab-market-dot"
-                :class="`is-${marketByInstance.get(row.instance.id)?.tone || 'idle'}`"
-                :title="marketByInstance.get(row.instance.id)?.tip || '尚未取得行情观测'"
-              />
-
-              <!-- 实例名称（账号已移至下方资金卡及悬停提示，避免 Tab 拥挤） -->
-              <span class="tab-name" :title="`${row.instance.name} · ${moduleLabel(row.strategy.strategy_id)} V${row.strategy.code_version}`">{{ row.instance.name }}</span>
-
-              <!-- 账户类型小徽标 -->
-              <span class="tab-kind" :class="row.account.kind">
-                {{ row.account.kind === 'paper' ? '模拟' : row.account.broker_id === '9999' ? 'SimNow' : 'CTP' }}
-              </span>
-
-              <!-- 在手持仓数量角标 -->
-              <span
-                v-if="getActivePositionCount(row.instance.id) > 0"
-                class="tab-pos-badge font-num"
-                title="当前活跃在手持仓"
+                :title="`点击切换，左右拖动调整排序，右键查看更多操作\n实例：${row.instance.name}\n账号：${row.account.user_id || row.account.name || '本地模拟'}`"
+                @click="onInstanceTabClick(row.instance.id)"
+                @contextmenu="onTabContextMenu(row, $event)"
               >
-                {{ getActivePositionCount(row.instance.id) }}仓
-              </span>
+                <!-- 运行状态指示点 -->
+                <span
+                  class="tab-dot"
+                  :class="{
+                    'is-running': !row.paused && !row.error,
+                    'is-paused': row.paused,
+                    'is-error': !!row.error,
+                  }"
+                />
 
-              <!-- 独立新窗口弹出盯盘小按钮 -->
-              <button
-                type="button"
-                class="tab-popout-btn"
-                title="在独立新窗口打开此账户盯盘"
-                @click.stop="popOutWindow(row.instance.id, row.instance.name)"
-              >
-                <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                  <path d="M12 6h-6a2 2 0 0 0 -2 2v10a2 2 0 0 0 2 2h10a2 2 0 0 0 2 -2v-6" />
-                  <path d="M11 13l9 -9" />
-                  <path d="M15 4h5v5" />
-                </svg>
-              </button>
+                <!-- 行情状态点：配置的行情源正确不等于行情在推送 -->
+                <span
+                  class="tab-market-dot"
+                  :class="`is-${marketByInstance.get(row.instance.id)?.tone || 'idle'}`"
+                  :title="marketByInstance.get(row.instance.id)?.tip || '尚未取得行情观测'"
+                />
+
+                <!-- 实例名称（账号已移至下方资金卡及悬停提示，避免 Tab 拥挤） -->
+                <span class="tab-name" :title="`${row.instance.name} · ${moduleLabel(row.strategy.strategy_id)} V${row.strategy.code_version}`">{{ row.instance.name }}</span>
+
+                <!-- 账户类型小徽标 -->
+                <span class="tab-kind" :class="row.account.kind">
+                  {{ row.account.kind === 'paper' ? '模拟' : row.account.broker_id === '9999' ? 'SimNow' : 'CTP' }}
+                </span>
+
+                <!-- 在手持仓数量角标 -->
+                <span
+                  v-if="getActivePositionCount(row.instance.id) > 0"
+                  class="tab-pos-badge font-num"
+                  title="当前活跃在手持仓"
+                >
+                  {{ getActivePositionCount(row.instance.id) }}仓
+                </span>
+
+                <!-- 独立新窗口弹出盯盘小按钮 -->
+                <button
+                  type="button"
+                  class="tab-popout-btn"
+                  title="在独立新窗口打开此账户盯盘"
+                  @click.stop="popOutWindow(row.instance.id, row.instance.name)"
+                >
+                  <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                    <path d="M12 6h-6a2 2 0 0 0 -2 2v10a2 2 0 0 0 2 2h10a2 2 0 0 0 2 -2v-6" />
+                    <path d="M11 13l9 -9" />
+                    <path d="M15 4h5v5" />
+                  </svg>
+                </button>
+              </div>
             </div>
 
             <!-- + 新建实盘快捷按钮 -->
@@ -1038,8 +1146,8 @@ watch(
         </div>
       </div>
 
-      <!-- 2. 当前选中实盘的精简主工具条 -->
-      <div class="instance-active-toolbar">
+      <!-- 2. 当前选中实盘的精简主工具条（仅在单实例模式展示） -->
+      <div v-if="trader.viewMode === 'instance'" class="instance-active-toolbar">
         <div class="toolbar-left">
           <!-- 账户类型徽章 -->
           <span class="badge-kind" :class="selected?.account.kind">
@@ -1260,7 +1368,7 @@ watch(
       </div>
 
       <!-- 仅在行情断流 / 阻断开仓 / 观测中断时展示的紧凑告警条 -->
-      <div v-if="selected && hasRouteCriticalWarning" class="route-critical-banner" role="alert">
+      <div v-if="trader.viewMode === 'instance' && selected && hasRouteCriticalWarning" class="route-critical-banner" role="alert">
         <span class="market-dot" />
         <span v-if="routeInfo?.down">当前行情源断流</span>
         <span v-if="routeBlocked.length">阻断新增开仓：{{ routeBlocked.join('、') }}</span>
@@ -1424,7 +1532,7 @@ watch(
                   <option v-for="p in presets" :key="presetKey(p)" :value="presetKey(p)">{{ p.label }}</option>
                 </select>
               </div>
-              <p v-if="createPreset === 'n_p4_v1'" class="field-hint">P4 V1 固定单手与 600 元预算（不限核心八品种），以 V3-Clean >= 38 准入、净 RR >= 1.0 且目标 <= 3.5 ATR；第 5 根无跟随收紧止损至 -0.60R，达目标锁定 0.7T，1.8R 后宽追踪 0.8R。</p>
+              <p v-if="createPreset === 'n_p4_v1'" class="field-hint">P4 V3 固定一手，默认风险预算 600 元。到原生 S1 全平，+1R 前的首根完整反向 15m K 可收紧一次止损。</p>
               <p v-else-if="createPreset === 'n_p3_v1'" class="field-hint">P3 按 600 元含成本预算开 0～2 手，默认 S1 净盈亏比门槛 1.0，保留摩擦限制并取消 ATR 下限。创建后可调整门槛与退出模式。</p>
               <p v-else-if="createPreset === 'n_p2_v2'" class="field-hint">P2 V2 准入门槛评分为 2.5（原版 P2 为 3.0），其余固定一手、10 tick 最小风险与 ATR 过滤规则保持一致。</p>
               <p v-else-if="createPreset" class="field-hint">候选策略使用固定一手、10 tick 最小风险和半自动模式。创建后请核对费用与日历；六品种 B5 固定交易 EG、PP、PVC、JD、SR、CJ。</p>
@@ -1566,10 +1674,11 @@ watch(
 
                 <div class="form-row">
                   <label class="form-label">代码版本</label>
-                  <select v-model="strategy.code_version" class="form-select" @change="lockP3V4Parameters">
+                  <select v-model="strategy.code_version" class="form-select" @change="onStrategyVersionChanged">
                     <option v-for="s in trader.instanceCatalog?.modules.strategies.filter(s => s.id === strategy?.strategy_id)" :key="s.version" :value="s.version">{{ s.version }}</option>
                   </select>
-                  <span v-if="isP4" class="field-hint">P4 V1：固定一手、V3-Clean >= 38、净 RR >= 1.0、目标 <= 3.5 ATR、软无跟随与 S1 锁盈延迟追踪。</span>
+                  <span v-if="isP4V3" class="field-hint">P4 V3：原生 S1 全平与首根反向 K 保护。</span>
+                  <span v-else-if="isP4" class="field-hint">P4 V2：S1 锁盈与延迟追踪。</span>
                   <span v-else-if="isP3V4" class="field-hint">固定最多一手，到目标全平。成交后自动记录两套影子对比。</span>
                   <span v-else-if="isP3 && strategy.code_version === '3'" class="field-hint">计划目标距离大于 3.5 ATR 时过滤新开仓信号。</span>
                   <span v-else-if="strategy.strategy_id === 'n_p2' && strategy.code_version === '2'" class="field-hint">P2 V2：准入门槛评分为 2.5（v1 为 3.0）。</span>
@@ -1660,53 +1769,27 @@ watch(
                 </div>
                 <div class="form-row">
                   <label class="form-label">S1 最低净盈亏比</label>
-                  <input v-model.number="p3MinNetRr" type="number" min="0.01" step="0.01" class="form-input" required>
+                  <input :value="0.6" type="number" class="form-input" disabled>
                 </div>
                 <div class="form-row">
                   <label class="form-label">目标最大 ATR</label>
                   <input v-model.number="p4MaxTargetAtr" type="number" min="0.1" step="0.01" class="form-input" required>
                 </div>
                 <div class="form-row">
-                  <label class="form-label">
-                    波动率门槛 ATR14/价格（%）
-                    <span class="label-tip">低于此值不开仓；0 表示关闭</span>
-                  </label>
-                  <input v-model.number="p4MinAtrPct" type="number" min="0" max="5" step="0.01" class="form-input" required>
-                </div>
-                <div class="form-row">
                   <label class="form-label">软无跟随收紧止损（R）</label>
                   <input v-model.number="p4NoFollowStopR" type="number" min="-0.99" max="-0.01" step="0.01" class="form-input" required>
                 </div>
-                <div class="form-row">
+                <div v-if="!isP4V3" class="form-row">
                   <label class="form-label">S1 锁盈比例（T）</label>
                   <input v-model.number="p4S1LockRatio" type="number" min="0.05" max="1" step="0.01" class="form-input" required>
                 </div>
-                <div class="form-row">
+                <div v-if="!isP4V3" class="form-row">
                   <label class="form-label">延迟追踪激活（R）</label>
                   <input v-model.number="p4TrailActivateR" type="number" min="1" step="0.01" class="form-input" required>
                 </div>
-                <div class="form-row">
+                <div v-if="!isP4V3" class="form-row">
                   <label class="form-label">追踪回撤距离（R）</label>
                   <input v-model.number="p4TrailDistanceR" type="number" min="0.1" step="0.01" class="form-input" required>
-                </div>
-                <div class="form-row">
-                  <label class="form-label">
-                    <input v-model="p4TrendMode" type="checkbox">
-                    趋势延续模式
-                  </label>
-                  <span class="field-hint">近 S1 且日线顺强势（前一日收盘在 MA20 同侧、距 20 日高/低 0.5% 内）：不设固定目标，1R 激活后按回撤距离追踪。</span>
-                </div>
-                <div class="form-row">
-                  <label class="form-label">趋势模式最低净 RR</label>
-                  <input v-model.number="p4TrendMinNetRr" type="number" min="0.01" step="0.01" class="form-input" required>
-                </div>
-                <div class="form-row">
-                  <label class="form-label">趋势模式追踪激活（R）</label>
-                  <input v-model.number="p4TrendTrailActivateR" type="number" min="0.2" step="0.01" class="form-input" required>
-                </div>
-                <div class="form-row">
-                  <label class="form-label">趋势模式追踪距离（R）</label>
-                  <input v-model.number="p4TrendTrailDistanceR" type="number" min="0.1" step="0.01" class="form-input" required>
                 </div>
               </div>
 
@@ -1740,7 +1823,7 @@ watch(
               </div>
 
               <p v-if="isB5" class="field-hint">六品种 B5：最近合格 A、不合并摆点、目标成本比≤10%、A 净实体同向；小时不顺向同组同向最多两单，同 A 两次原止损后停试。固定一手，独立生成新预警。</p>
-              <p v-else-if="isP4" class="field-hint">P4 V1：固定一手、全活跃品种准入，采用 V3-Clean >= 38 替代旧 5 分制，保留净 RR >= 1.0、目标 <= 3.5 ATR、摩擦 <= 20% 与 10 tick 下限；满 5 根 15m 无跟随收紧止损至 -0.60R，达目标锁定 0.7T、峰值达 1.8R 后开启 0.8R 宽追踪。</p>
+              <p v-else-if="isP4" class="field-hint">固定一手，Grade A/B、S1 ATR20% ≥0.30%、净 RR ≥0.6。已有条件单和持仓由各自冻结的版本管理。</p>
               <p v-else-if="isP3" class="field-hint">P3 按含成本风险预算开 0～2 手，入场委托三秒未全成撤销剩余量。双手分批模式确认首手成交后才保护余仓。S1 净盈亏比准入按原生结构计算。修改配置只影响之后的新信号。</p>
               <p v-else-if="isCandidate" class="field-hint">候选策略固定一手、原结构止损和 S1 目标。修改参数仅对保存后产生的新信号生效，已有条件单和持仓保留原版本运行。</p>
             </template>
@@ -1878,6 +1961,13 @@ watch(
   background: #64748b;
 }
 
+.instance-tabs-sortable {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
 .instance-tab-item {
   display: inline-flex;
   align-items: center;
@@ -1896,6 +1986,22 @@ watch(
   flex-shrink: 0;
 }
 
+.instance-tab-ghost {
+  opacity: 0.45;
+  background: #eff6ff !important;
+  border-color: #93c5fd !important;
+}
+
+.instance-tab-chosen {
+  box-shadow: 0 2px 8px rgba(37, 99, 235, 0.16);
+}
+
+:global(.instance-tab-fallback) {
+  opacity: 0.92;
+  cursor: grabbing !important;
+  box-shadow: 0 6px 16px rgba(15, 23, 42, 0.16);
+}
+
 .instance-tab-item:hover {
   background: #f1f5f9;
   border-color: #94a3b8;
@@ -1912,6 +2018,30 @@ watch(
 
 .instance-tab-item.is-paused:not(.is-active) {
   opacity: 0.85;
+}
+
+.overview-top-tab {
+  background: #f1f5f9;
+  font-weight: 600;
+}
+
+.overview-top-tab .overview-tab-icon {
+  width: 13px;
+  height: 13px;
+  flex-shrink: 0;
+  color: #475569;
+}
+
+.overview-top-tab.is-active .overview-tab-icon {
+  color: #2563eb;
+}
+
+.tabs-overview-sep {
+  width: 1px;
+  height: 18px;
+  background: #cbd5e1;
+  margin: 0 2px;
+  flex-shrink: 0;
 }
 
 /* Tab 内部指示灯 */

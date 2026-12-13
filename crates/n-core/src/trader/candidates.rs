@@ -534,6 +534,8 @@ struct Clock {
     basis: Option<(f64, f64)>,
     #[serde(default)]
     session_open_buckets_corrected: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    first_ak: Option<p4::AkDecision>,
 }
 impl Clock {
     fn correct_session_open_buckets(&mut self, instrument: &str) {

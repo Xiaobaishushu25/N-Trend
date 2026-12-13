@@ -157,6 +157,73 @@ impl ExecutionEngine {
         }
         Ok(())
     }
+
+    pub async fn p4_ak_history_symbols(&self) -> std::collections::BTreeSet<String> {
+        use super::super::candidates::p4;
+
+        let s = self.state.lock().await;
+        s.positions
+            .values()
+            .filter_map(|p| {
+                let frozen = s.conditions.get(&p.condition_order_id)?.frozen.as_ref()?;
+                if frozen.definition.exit_policy != p4::AK_EXIT
+                    || s.closes.contains_key(&p.id)
+                    || !p4::needs_history(
+                        p,
+                        s.strategy_states
+                            .get(&frozen.definition.revision)
+                            .unwrap_or(&serde_json::Value::Null),
+                    )
+                {
+                    return None;
+                }
+                let exchange = s
+                    .quotes
+                    .get(&p.instrument_id.to_ascii_uppercase())
+                    .map(|q| q.exchange_id.as_str())
+                    .filter(|exchange| !exchange.is_empty())
+                    .or_else(|| {
+                        s.orders
+                            .values()
+                            .filter(|o| {
+                                o.condition_id == p.condition_order_id && o.request.offset == "open"
+                            })
+                            .find_map(|o| {
+                                o.request.exchange_id.as_deref().filter(|id| !id.is_empty())
+                            })
+                    })?
+                    .to_ascii_uppercase();
+                let contract = if exchange == "CZCE" {
+                    p.instrument_id.to_ascii_uppercase()
+                } else {
+                    p.instrument_id.to_ascii_lowercase()
+                };
+                Some(format!("{exchange}.{contract}"))
+            })
+            .collect()
+    }
+
+    pub async fn on_p4_ak_history(
+        &self,
+        symbol: &str,
+        raw: &[crate::fetch::kline::Kline],
+    ) -> Result<()> {
+        if raw.is_empty() || !self.p4_ak_history_symbols().await.contains(symbol) {
+            return Ok(());
+        }
+        let received_at = self.now_utc().timestamp();
+        let bars = super::super::candidates::completed_bars(raw, received_at)?;
+        if bars.is_empty() {
+            return Ok(());
+        }
+        self.dispatch(StrategyEvent::ContractBarsClosed {
+            symbol: symbol.into(),
+            bars,
+            received_at,
+        })
+        .await
+    }
+
     fn active_calendar_condition(
         &self,
         conditions_unsettled: &HashSet<String>,
@@ -1639,6 +1706,10 @@ impl ExecutionEngine {
                 .filter(|p| p.origin.strategy_version == d.revision)
                 .filter(|p| {
                     !matches!(event, StrategyEvent::Quote(_)) || !p.is_closed || p.volume > 0
+                })
+                .filter(|p| {
+                    !matches!(event, StrategyEvent::ContractBarsClosed { .. })
+                        || !guard.closes.contains_key(&p.id)
                 })
                 .cloned()
                 .collect::<Vec<_>>();

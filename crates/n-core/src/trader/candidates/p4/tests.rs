@@ -159,6 +159,24 @@ fn registry_preset_is_paired_and_invalid_parameters_are_rejected() {
     assert_eq!(d.parameters["trail_activate_r"], 1.8);
     assert_eq!(d.parameters["trail_distance_r"], 0.8);
 
+    let v3 = definition_v3(parameters());
+    r.validate(&v3).unwrap();
+    assert_eq!(v3.code_version, V3);
+    assert_eq!(v3.exit_policy, AK_EXIT);
+    let p = preset();
+    assert_eq!(p["definition"]["code_version"], V3);
+    assert_eq!(p["definition"]["exit_policy"], AK_EXIT);
+    for key in V2_EXIT_PARAMETERS {
+        assert!(v3.parameters.get(key).is_none());
+        assert!(p["definition"]["parameters"].get(key).is_none());
+    }
+    let mut mismatched = v3.clone();
+    mismatched.exit_policy = EXIT.into();
+    assert!(r.validate(&mismatched).is_err());
+    let mut legacy_settings = v3;
+    legacy_settings.parameters["s1_lock_ratio"] = json!(0.7);
+    assert!(r.validate(&legacy_settings).is_err());
+
     d.sizing_policy = ONE_LOT.into();
     assert!(r.validate(&d).is_err());
     let mut mixed = StrategyDefinition::default();
@@ -217,6 +235,133 @@ fn registry_preset_is_paired_and_invalid_parameters_are_rejected() {
     ] {
         let _ = &mut bad;
         assert!(P4Strategy::new(bad).is_err());
+    }
+}
+
+#[test]
+fn v3_exits_all_at_native_s1_even_below_one_r() {
+    let registry = StrategyRegistry::default();
+    let exit = registry.exit(AK_EXIT).unwrap();
+    for short in [false, true] {
+        let mut p = position(short);
+        let sign = if short { -1.0 } else { 1.0 };
+        p.target_price = p.fill_price + sign * 15.0;
+        let plan = make_plan(signal());
+        assert_eq!(exit.target_on_fill(&p, &plan), plan.target_price);
+        assert_eq!(
+            exit.on_quote(&p, &quote(p.target_price), &Value::Null)
+                .close,
+            Some(("target_s1".into(), None))
+        );
+        assert_eq!(
+            exit.on_quote(&p, &quote(p.fill_price), &Value::Null).stop,
+            p.initial_stop_price
+        );
+    }
+}
+
+#[test]
+fn v3_uses_first_complete_contract_bar_and_keeps_one_shot_state() {
+    let cfg = ExecutionConfig::default();
+    let v3 = definition_v3(parameters());
+    let strategy = StrategyRegistry::default().strategy(&v3).unwrap();
+    for short in [false, true] {
+        let mut p = position(short);
+        let mut plan = make_plan(signal());
+        plan.direction = if short {
+            Direction::Short
+        } else {
+            Direction::Long
+        };
+        let c = serde_json::from_value::<super::super::super::ConditionOrder>(json!({
+            "id": p.condition_order_id,
+            "symbol": p.symbol,
+            "instrument_id": p.instrument_id,
+            "direction": p.direction,
+            "tier": "small",
+            "entry_price": p.fill_price,
+            "stop_price": p.initial_stop_price,
+            "target_price": p.target_price,
+            "risk": p.risk, "score": 3., "volume": p.volume,
+            "warning_bar_ts": "2026-11-12 09:00:00",
+            "bars_waited": 0, "max_wait_bars": 0,
+            "state": "filled", "created_at": 0, "note": "",
+            "frozen": {"definition": v3, "execution": cfg, "plan": plan}
+        }))
+        .unwrap();
+        let bar = |time: &str, high, low| Kline {
+            datetime: format!("2026-11-12 {time}:00"),
+            open: 1000.,
+            close: if short { 1001. } else { 999. },
+            high,
+            low,
+            volume: 1.,
+            hold: 1.,
+        };
+        let partial = bar("09:30", 1019., 981.);
+        let first = bar("09:45", 1005., 995.);
+        let later = bar("10:00", 1003., 997.);
+        let event = |symbol: &str, bars: Vec<Kline>| StrategyEvent::ContractBarsClosed {
+            symbol: symbol.into(),
+            bars,
+            received_at: parse_time("2026-11-12 10:00:03").unwrap(),
+        };
+        let send = |p: &ManagedPosition, event, state: &mut Value| {
+            run(
+                &*strategy,
+                event,
+                state,
+                std::slice::from_ref(p),
+                std::slice::from_ref(&c),
+            )
+        };
+        let mut state = Value::Null;
+        assert!(send(&p, event("SHFE.pb2702", vec![first.clone()]), &mut state).is_empty());
+        assert!(send(
+            &p,
+            event("SHFE.pb2701", vec![partial.clone(), later.clone()]),
+            &mut state
+        )
+        .is_empty());
+
+        let stop = if short { 1006. } else { 994. };
+        let history = vec![partial, first.clone(), later.clone()];
+        let out = send(&p, event("SHFE.pb2701", history.clone()), &mut state);
+        assert!(
+            matches!(out.as_slice(), [TradeIntent::Protect { stop_price, .. }] if *stop_price == stop)
+        );
+        p.current_stop_price = stop;
+        let mut restored = serde_json::from_str(&serde_json::to_string(&state).unwrap()).unwrap();
+        assert!(send(&p, event("SHFE.pb2701", history), &mut restored).is_empty());
+        assert_eq!(stop_reason(&p, &restored), AK_STOP);
+
+        // A pre-existing tighter stop consumes this first AK without loosening it.
+        p.current_stop_price = if short { 1005. } else { 995. };
+        let mut tighter = Value::Null;
+        assert!(send(
+            &p,
+            event("SHFE.pb2701", vec![first.clone(), later.clone()]),
+            &mut tighter
+        )
+        .is_empty());
+        assert!(!needs_history(&p, &tighter));
+
+        let crossing = bar("09:45", 1020., 980.);
+        let mut one_r = Value::Null;
+        assert!(send(
+            &p,
+            event("SHFE.pb2701", vec![crossing, later.clone()]),
+            &mut one_r
+        )
+        .is_empty());
+        assert!(!needs_history(&p, &one_r));
+        p.max_mfe_r = 1.0;
+        assert!(send(
+            &p,
+            event("SHFE.pb2701", vec![first, later]),
+            &mut Value::Null
+        )
+        .is_empty());
     }
 }
 

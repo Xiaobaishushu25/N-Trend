@@ -280,7 +280,12 @@ pub(super) fn flood_backoff(times: &[i64]) -> Option<i64> {
 
 fn priority(reason: &str) -> u8 {
     match reason {
-        "stop" | "trailing" | "breakeven" | "market_gap" | "risk_budget" => 3,
+        "stop"
+        | "trailing"
+        | "breakeven"
+        | "market_gap"
+        | "risk_budget"
+        | super::super::candidates::p4::AK_STOP => 3,
         "manual" | "pre_weekend" | "pre_holiday" | "late_entry_fill" | "contract_expiry"
         | "pre_calendar_end" => 2,
         _ => 1,

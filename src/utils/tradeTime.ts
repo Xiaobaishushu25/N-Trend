@@ -1,6 +1,11 @@
 import type { LiveTradeRecord, TradeFeeEstimateSummary, TradeFeeSummary } from '../types'
 import { calcTradeRecordPnlAmount } from './multipliers'
 
+const tradeDateTimeFormat = new Intl.DateTimeFormat('sv-SE', {
+  timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit',
+  hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23',
+})
+
 // Dates supplied by the backend are natural Shanghai timestamps. Presentation
 // must never infer a date from compact formatting, entry time, or warning time.
 export function parseTradeTimestamp(ts?: string | null, _refTs?: string | null): number {
@@ -24,15 +29,12 @@ export function parseTradeTimestamp(ts?: string | null, _refTs?: string | null):
 export function formatTradeDateTime(ts?: string | null, _refTs?: string | null): string {
   const timestamp = parseTradeTimestamp(ts)
   if (!timestamp) return ts?.trim() || '—'
-  return new Intl.DateTimeFormat('sv-SE', {
-    timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit',
-    hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23',
-  }).format(timestamp)
+  return tradeDateTimeFormat.format(timestamp)
 }
 
 export function extractTradeDate(ts?: string | null, _refTs?: string | null): string | null {
-  if (!parseTradeTimestamp(ts)) return null
-  return formatTradeDateTime(ts).slice(0, 10)
+  const timestamp = parseTradeTimestamp(ts)
+  return timestamp ? tradeDateTimeFormat.format(timestamp).slice(0, 10) : null
 }
 
 /**

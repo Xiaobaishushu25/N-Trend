@@ -473,11 +473,16 @@ impl TraderSnapshotCache {
 
     /// Keep displayed query times fresh without retransmitting account/history data.
     pub fn refresh_metadata(&mut self, heartbeat: &Value) -> Option<Value> {
+        self.update_metadata(heartbeat)
+            .then(|| self.snapshot.clone())
+    }
+
+    pub fn update_metadata(&mut self, heartbeat: &Value) -> bool {
         if heartbeat["stream_id"].as_str().is_none()
             || heartbeat["stream_id"] != self.snapshot["_stream_id"]
             || heartbeat["revision"] != self.snapshot["_revision"]
         {
-            return None;
+            return false;
         }
         if let Some(health) = heartbeat.get("health") {
             self.snapshot["health"] = health.clone();
@@ -487,7 +492,7 @@ impl TraderSnapshotCache {
                 account.insert("updated_at".into(), timestamp.clone());
             }
         }
-        Some(self.snapshot.clone())
+        true
     }
 
     pub fn replace(&mut self, snapshot: Value) -> Option<Value> {
@@ -503,6 +508,11 @@ impl TraderSnapshotCache {
 
     /// A gap must force a fresh baseline; never apply a patch to unknown state.
     pub fn apply(&mut self, delta: TraderDelta) -> Result<Option<Value>, &'static str> {
+        Ok(self.apply_delta(delta)?.then(|| self.snapshot.clone()))
+    }
+
+    /// Update the cached baseline without copying it for consumers of the delta.
+    pub fn apply_delta(&mut self, delta: TraderDelta) -> Result<bool, &'static str> {
         if delta.base_revision.checked_add(1) != Some(delta.revision) {
             return Err("invalid trader revision");
         }
@@ -512,7 +522,7 @@ impl TraderSnapshotCache {
         // Registration and bootstrap are separate queue operations. A published
         // delta may already be queued before the guaranteed connection baseline.
         if self.snapshot.is_null() && delta.base_revision > 0 {
-            return Ok(None);
+            return Ok(false);
         }
         if self.snapshot.is_null() && delta.base_revision == 0 {
             self.snapshot = serde_json::json!({"_stream_id": delta.stream_id, "_revision": 0});
@@ -524,7 +534,7 @@ impl TraderSnapshotCache {
             .as_u64()
             .ok_or("missing trader baseline")?;
         if delta.revision <= current {
-            return Ok(None);
+            return Ok(false);
         }
         if delta.base_revision != current {
             return Err("trader revision gap");
@@ -567,7 +577,7 @@ impl TraderSnapshotCache {
             object.insert(key, value);
         }
         object.insert("_revision".into(), delta.revision.into());
-        Ok(Some(self.snapshot.clone()))
+        Ok(true)
     }
 }
 

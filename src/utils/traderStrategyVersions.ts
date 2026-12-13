@@ -52,7 +52,8 @@ export function originRevisionKey(row?: StrategyOriginFields | null): string | u
 const names: Record<string, string> = { n_pattern: '原策略', n_p2: 'P2', n_p3_v1: 'P3', n_p4_v1: 'P4', n_b5_six: '六品种 B5' }
 const values: Record<string, string> = {
   fixed_s1: '到目标全平', hybrid_s1: '首手止盈、余仓追踪',
-  p4_exit_v1: 'P4 S1锁盈 + 延迟追踪', p4_risk_budget_v1: 'P4 单手金额预算',
+  p4_exit_v1: 'P4 S1锁盈 + 延迟追踪', p4_fixed_s1_ak_exit_v1: 'P4 原生 S1 全平与反向 K 保护',
+  p4_risk_budget_v1: 'P4 单手金额预算',
   FullAuto: '全自动', SemiAuto: '半自动确认', MonitorOnly: '仅监控',
   tianqin: '天勤行情', ctp: 'CTP 行情',
 }

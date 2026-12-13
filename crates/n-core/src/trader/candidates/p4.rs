@@ -1,6 +1,5 @@
-//! P4 V2: V3-Clean>=38, net RR>=0.6, grade A/B, S1 ATR20/entry>=0.30%,
-//! target<=3.5 ATR, Soft No-Follow (-0.60R), and two-stage S1-Lock (0.7T) +
-//! delayed trailing (1.8R / 0.8R), fixed at one lot.
+//! P4 V2 and V3 share admission, sizing and soft no-follow. V3 exits at the
+//! native S1 and can tighten protection once on a completed adverse bar.
 use super::contract_guard::ContractGuard;
 use super::p3::risk_budget::{self, BudgetSettings, RiskBudget};
 use super::*;
@@ -10,6 +9,8 @@ use crate::trader::policy::align_protection;
 pub const ID: &str = "n_p4_v1";
 pub const VERSION: &str = "2";
 pub const EXIT: &str = "p4_exit_v1";
+pub const V3: &str = "3";
+pub const AK_EXIT: &str = "p4_fixed_s1_ak_exit_v1";
 pub const SIZING: &str = "p4_risk_budget_v1";
 const MAX_TARGET_ATR: f64 = 3.5;
 const DEFAULT_MIN_V3_CLEAN: f64 = 38.0;
@@ -158,6 +159,7 @@ impl P4Parameters {
 
 pub struct P4Strategy {
     base: CandidateStrategy,
+    first_ak: bool,
     budget: BudgetSettings,
     min_v3_clean: f64,
     min_net_rr: f64,
@@ -167,6 +169,10 @@ pub struct P4Strategy {
 
 impl P4Strategy {
     pub fn new(p: P4Parameters) -> Result<Self> {
+        Self::for_version(p, VERSION)
+    }
+
+    fn for_version(p: P4Parameters, version: &str) -> Result<Self> {
         p.validate()?;
         let mut base = CandidateStrategy::with_min_v3_clean(p.common(), p.min_v3_clean)?
             .without_atr_floor()
@@ -177,6 +183,7 @@ impl P4Strategy {
         base.weekend_exit_lead_seconds = WEEKEND_EXIT_LEAD_SECONDS;
         Ok(Self {
             base,
+            first_ak: version == V3,
             budget: p.budget()?,
             min_v3_clean: p.min_v3_clean,
             min_net_rr: p.min_net_rr,
@@ -204,9 +211,13 @@ impl P4Strategy {
 impl Strategy for P4Strategy {
     fn handles_event(&self, event: &StrategyEvent) -> bool {
         self.base.handles_event(event)
+            || (self.first_ak && matches!(event, StrategyEvent::ContractBarsClosed { .. }))
     }
 
     fn event_state_scope(&self, event: &StrategyEvent) -> EventStateScope {
+        if matches!(event, StrategyEvent::ContractBarsClosed { .. }) {
+            return EventStateScope::Fields(&["holding"]);
+        }
         self.base.event_state_scope(event)
     }
 
@@ -230,6 +241,18 @@ impl Strategy for P4Strategy {
         c: &StrategyContext<'_>,
         state: &mut Value,
     ) -> Result<Vec<TradeIntent>> {
+        if let StrategyEvent::ContractBarsClosed {
+            symbol,
+            bars,
+            received_at,
+        } = event
+        {
+            return if self.first_ak {
+                ak::on_bars(symbol, bars, *received_at, c, state)
+            } else {
+                Ok(vec![])
+            };
+        }
         let intents = self.base.on_event(event, c, state)?;
         let mut result = vec![];
         for intent in intents {
@@ -250,7 +273,7 @@ impl Strategy for P4Strategy {
             };
             let lots = risk_budget::initial_volume(&snapshot, &self.budget)?;
             let target_atr = (snapshot.target - snapshot.entry) * snapshot.sign() / snapshot.atr14;
-            // V2 只保留固定 S1 路径；含成本净空间在计划价和拟成交价两次复核。
+            // 含成本净空间在计划价和拟成交价两次复核。
             let forecast = snapshot.entry + snapshot.sign() * snapshot.tick;
             let (net_reward, net_loss) = snapshot.net_reward_loss(forecast);
             let net_rr = if net_loss > 0. {
@@ -278,7 +301,12 @@ impl Strategy for P4Strategy {
                 continue;
             }
             plan.requested_volume = lots;
-            plan.reason = "P4 V3评分准入与S1锁盈延迟追踪".into();
+            plan.reason = if self.first_ak {
+                "P4 V3 原生S1全平与首根反向K线保护"
+            } else {
+                "P4 V3评分准入与S1锁盈延迟追踪"
+            }
+            .into();
             plan.evidence["p4"] = json!({
                 "risk_budget_yuan": self.budget.yuan(),
                 "max_lots": self.budget.max_lots,
@@ -286,7 +314,7 @@ impl Strategy for P4Strategy {
                 "min_v3_clean": self.min_v3_clean,
                 "max_target_atr": self.max_target_atr,
                 "net_rr": net_rr,
-                "exit_mode": "s1",
+                "exit_mode": if self.first_ak { "fixed_s1_ak" } else { "s1" },
             });
             result.push(TradeIntent::Open(plan));
         }
@@ -392,17 +420,41 @@ pub fn definition(parameters: P4Parameters) -> StrategyDefinition {
     }
 }
 
+pub fn definition_v3(parameters: P4Parameters) -> StrategyDefinition {
+    let mut d = definition(parameters);
+    d.code_version = V3.into();
+    d.exit_policy = AK_EXIT.into();
+    if let Some(parameters) = d.parameters.as_object_mut() {
+        for key in V2_EXIT_PARAMETERS {
+            parameters.remove(key);
+        }
+    }
+    d
+}
+
+const V2_EXIT_PARAMETERS: [&str; 3] = ["s1_lock_ratio", "trail_activate_r", "trail_distance_r"];
+
 pub fn validate_definition(d: &StrategyDefinition) -> Result<()> {
     if d.strategy_id != ID {
         ensure!(
-            d.exit_policy != EXIT && d.sizing_policy != SIZING,
+            !matches!(d.exit_policy.as_str(), EXIT | AK_EXIT) && d.sizing_policy != SIZING,
             "P4退出与金额预算模块必须配套P4策略使用"
         );
     }
     if d.strategy_id == ID {
         ensure!(
-            d.code_version == VERSION && d.exit_policy == EXIT && d.sizing_policy == SIZING,
-            "P4必须使用配套单手金额预算和S1锁盈追踪退出模块"
+            matches!(
+                (d.code_version.as_str(), d.exit_policy.as_str()),
+                (VERSION, EXIT) | (V3, AK_EXIT)
+            ) && d.sizing_policy == SIZING,
+            "P4必须使用与代码版本配套的退出模块及单手金额预算"
+        );
+        ensure!(
+            d.code_version != V3
+                || V2_EXIT_PARAMETERS
+                    .iter()
+                    .all(|key| d.parameters.get(key).is_none()),
+            "P4 V3 不接受 V2 的锁盈与追踪参数"
         );
         let parameters = serde_json::from_value::<P4Parameters>(d.parameters.clone())?;
         parameters.validate()?;
@@ -416,17 +468,28 @@ pub fn register(r: &mut StrategyRegistry) {
             p.clone(),
         )?)?))
     });
+    r.register_strategy(ID, V3, |p| {
+        Ok(Box::new(P4Strategy::for_version(
+            serde_json::from_value(p.clone())?,
+            V3,
+        )?))
+    });
     r.register_sizing(SIZING, Arc::new(RiskBudget));
     r.register_exit(EXIT, Arc::new(P4Exit));
+    r.register_exit(AK_EXIT, Arc::new(ak::FixedS1AkExit));
 }
 
 pub fn preset() -> Value {
     json!({
         "id": ID,
-        "label": "P4 V2 · A/B级 + S1 ATR20%≥0.30% + 净RR≥0.6",
-        "definition": definition(P4Parameters::reference_snapshot())
+        "label": "P4 V3 · 原生 S1 全平 + 首根反向 K 保护",
+        "definition": definition_v3(P4Parameters::reference_snapshot())
     })
 }
+
+mod ak;
+pub(super) use ak::AkDecision;
+pub(in crate::trader) use ak::{needs_history, stop_reason, AK_STOP};
 
 #[cfg(test)]
 #[path = "p4/tests.rs"]

@@ -2272,6 +2272,13 @@ impl RouteWatchState {
         }
     }
 
+    fn backup_quote_is_newer(&self, active: SourceId, backup: SourceId, contract: &str) -> bool {
+        let latest = |source| self.telemetry.get(&source)?.baseline.get(contract);
+        latest(backup).is_some_and(|backup| {
+            latest(active).is_none_or(|active| backup.last_exchange_ts > active.last_exchange_ts)
+        })
+    }
+
     fn confirmed_fault(
         &mut self,
         cfg: &QuoteRouteConfig,
@@ -2348,8 +2355,11 @@ impl RouteWatchState {
                 break;
             }
             let active_missing = active_verdicts.get(&contract) != Some(&TickVerdict::Valid);
-            let backup_advanced = candidate_verdicts.iter().any(|(source, verdicts)| {
-                *source != active && verdicts.get(&contract) == Some(&TickVerdict::Valid)
+            // A backup advancing from an older snapshot cannot improve the current book.
+            let backup_advanced = candidate_verdicts.iter().any(|(&source, verdicts)| {
+                source != active
+                    && verdicts.get(&contract) == Some(&TickVerdict::Valid)
+                    && self.backup_quote_is_newer(active, source, &contract)
             });
             let streak = self.backup_key_streak.entry(contract.clone()).or_default();
             *streak = if active_missing && backup_advanced {
@@ -2758,7 +2768,7 @@ fn tick_log(row: &InstrumentHealth) -> serde_json::Value {
 
 fn contract_fault_samples(
     contract: &str,
-    open_ts: Option<f64>,
+    witnesses: &BTreeSet<SourceId>,
     active: Option<SourceId>,
     candidates: &[Candidate],
     health_by_port: &BTreeMap<u16, CtpMarketHealth>,
@@ -2773,16 +2783,9 @@ fn contract_fault_samples(
             let verdict = verdicts_by_source
                 .get(&candidate.source)
                 .and_then(|verdicts| verdicts.get(contract));
-            let is_active = Some(candidate.source) == active;
-            let provides_evidence = !is_active
-                && candidate.eligible
-                && match open_ts {
-                    Some(open_ts) => tick.is_some_and(|row| has_open_quote(row, open_ts)),
-                    None => verdict == Some(&TickVerdict::Valid),
-                };
             Some(serde_json::json!({
                 "port": port,
-                "active": is_active,
+                "active": Some(candidate.source) == active,
                 "connected": candidate.connected,
                 "logged_in": candidate.logged_in,
                 "eligible": candidate.eligible,
@@ -2790,7 +2793,7 @@ fn contract_fault_samples(
                 "stream_id": health.map(|health| health.stream_id.as_str()),
                 "latest_seq_id": health.map(|health| health.latest_seq_id),
                 "verdict": verdict.map(|verdict| verdict.as_str()),
-                "provides_evidence": provides_evidence,
+                "provides_evidence": witnesses.contains(&candidate.source),
                 "tick": tick.map(tick_log),
             }))
         })
@@ -3148,8 +3151,13 @@ async fn route_tick(
                 (Some(source) != active
                     && verdicts.get(contract) == Some(&TickVerdict::Valid)
                     && fresh_contract_quote(row, now_secs())
-                    && (rule != "open_tick_missing"
-                        || open_window.is_some_and(|(_, ts)| has_open_quote(row, ts))))
+                    && if rule == "open_tick_missing" {
+                        open_window.is_some_and(|(_, ts)| has_open_quote(row, ts))
+                    } else {
+                        active.is_some_and(|active| {
+                            watch.backup_quote_is_newer(active, source, contract)
+                        })
+                    })
                 .then_some(source)
             })
             .collect();
@@ -3197,6 +3205,7 @@ async fn route_tick(
     }
 
     let confirmed_fault = coverage.confirmed_fault.clone();
+    let witnesses = coverage.contract_witnesses.clone();
     let decision =
         ctx.quote_route
             .apply_sample(cfg.clone(), coverage, candidates.clone(), Instant::now());
@@ -3215,10 +3224,9 @@ async fn route_tick(
         {
             watch.last_contract_fault_log = Some((active, now));
             let open_ts = open_window.map(|(_, ts)| ts);
-            let evidence_open_ts = open_ts.filter(|_| rule == "open_tick_missing");
             let sources = contract_fault_samples(
                 contract,
-                evidence_open_ts,
+                &witnesses,
                 active,
                 &candidates,
                 &health_by_port,
@@ -4825,44 +4833,60 @@ mod tests {
     }
 
     #[test]
-    fn key_contract_stall_requires_same_contract_backup_confirmation() {
-        let active = SourceId::Ctp(8766);
-        let backup = SourceId::Ctp(8770);
-        let now = Instant::now();
-        let mut watch = RouteWatchState::default();
-        let expected = vec![expectation("AO2701", true, false)];
-        let candidates = BTreeMap::from([(
-            backup,
-            BTreeMap::from([("AO2701".into(), TickVerdict::Valid)]),
-        )]);
-        let local = local_dt(2026, 12, 3, 10, 0);
-
-        assert_eq!(
-            watch.confirmed_fault(
-                &base_cfg(),
-                Some(active),
-                &BTreeMap::from([("AO2701".into(), TickVerdict::Silent)]),
-                &candidates,
-                &expected,
-                &local,
-                Some(Duration::from_secs(2)),
-                now,
-            ),
-            None
-        );
-        assert_eq!(
-            watch.confirmed_fault(
-                &base_cfg(),
-                Some(active),
-                &BTreeMap::from([("AO2701".into(), TickVerdict::Silent)]),
-                &candidates,
-                &expected,
-                &local,
-                Some(Duration::from_secs(4)),
-                now + Duration::from_secs(2),
-            ),
-            Some("key_contract_stalled:AO2701".into())
-        );
+    fn key_contract_stall_requires_two_samples_with_newer_backup_quotes() {
+        // The recorded 09:53 BU and 09:55 SR exchange timestamps on 2026-12-11.
+        for (contract, active_port, backup_port, active_ts, backup_ts, should_switch) in [
+            ("BU2701", 8770, 8766, 1796953985.0, 1796953984.5, false),
+            ("BU2701", 8770, 8766, 1796953985.0, 1796953985.0, false),
+            ("SR701", 8766, 8770, 1796954119.5, 1796954126.0, true),
+        ] {
+            let active = SourceId::Ctp(active_port);
+            let backup = SourceId::Ctp(backup_port);
+            let now = Instant::now();
+            let local = local_dt(2026, 12, 11, 9, 53);
+            let mut watch = RouteWatchState::default();
+            let expected = [expectation(contract, true, false)];
+            let active_verdicts = BTreeMap::from([(contract.into(), TickVerdict::Silent)]);
+            let candidates = BTreeMap::from([(
+                backup,
+                BTreeMap::from([(contract.into(), TickVerdict::Valid)]),
+            )]);
+            watch
+                .telemetry
+                .entry(active)
+                .or_default()
+                .observe(&health(vec![instrument(
+                    contract, 10, 10, active_ts, active_ts, 10.0,
+                )]));
+            for (round, ts) in [backup_ts - 0.5, backup_ts].into_iter().enumerate() {
+                watch
+                    .telemetry
+                    .entry(backup)
+                    .or_default()
+                    .observe(&health(vec![instrument(
+                        contract,
+                        11 + round as u64,
+                        11 + round as u64,
+                        ts,
+                        ts,
+                        10.0,
+                    )]));
+                assert_eq!(
+                    watch.confirmed_fault(
+                        &base_cfg(),
+                        Some(active),
+                        &active_verdicts,
+                        &candidates,
+                        &expected,
+                        &local,
+                        None,
+                        now + Duration::from_secs(2 * round as u64),
+                    ),
+                    (round == 1 && should_switch)
+                        .then(|| format!("key_contract_stalled:{contract}"))
+                );
+            }
+        }
     }
 
     /// 手动切换：绕过冷却/封禁排队目标，提交后 route history 记为 manual。
@@ -4929,17 +4953,17 @@ mod tests {
     /// R1 必须有备源反证：没有反证时只告警，不判故障（否则冷门合约连环切源）。
     #[test]
     fn open_tick_missing_needs_a_backup_and_does_not_flip_when_roles_change() {
-        let local = Local.with_ymd_and_hms(2026, 12, 8, 21, 0, 30).unwrap();
-        let open_ts = local.timestamp() as f64 - 30.0;
-        let expected = vec![expectation("FU2701", true, true)];
+        let local = Local.with_ymd_and_hms(2026, 12, 11, 9, 0, 5).unwrap();
+        let open_ts = local.timestamp() as f64 - 5.0;
+        let expected = vec![expectation("BU2701", true, true)];
         let first = SourceId::Ctp(8766);
         let second = SourceId::Ctp(8770);
         let preopen = health(vec![instrument(
-            "FU2701",
-            30,
-            30,
-            open_ts - 53.0,
-            open_ts - 54.0,
+            "BU2701",
+            4,
+            102,
+            open_ts - 57.4685,
+            open_ts - 60.0,
             10.0,
         )]);
         let mut ports = BTreeMap::from([(8766, preopen.clone()), (8770, preopen.clone())]);
@@ -4960,11 +4984,11 @@ mod tests {
         ports.insert(
             8770,
             health(vec![instrument(
-                "FU2701",
-                31,
-                31,
-                open_ts + 1.2,
-                open_ts + 1.0,
+                "BU2701",
+                14,
+                82,
+                open_ts + 5.5766,
+                open_ts + 5.5,
                 10.0,
             )]),
         );
@@ -4978,7 +5002,7 @@ mod tests {
                 open_ts,
                 &local,
             ),
-            Some("open_tick_missing:FU2701".into())
+            Some("open_tick_missing:BU2701".into())
         );
 
         // The new active stream already proved its first tick, even when
@@ -4987,11 +5011,11 @@ mod tests {
         ports.insert(
             8766,
             health(vec![instrument(
-                "FU2701",
-                32,
-                32,
-                open_ts + 2.2,
-                open_ts + 2.0,
+                "BU2701",
+                5,
+                109,
+                open_ts + 6.2,
+                open_ts + 6.0,
                 10.0,
             )]),
         );
@@ -5009,9 +5033,9 @@ mod tests {
         );
         ports.get_mut(&8770).unwrap().stream_id = "restarted".into();
         open.observe(open_ts, &ports);
-        assert!(!open.contains(second, "FU2701"));
+        assert!(!open.contains(second, "BU2701"));
         open.observe(open_ts + 500.0, &ports);
-        assert!(!open.contains(first, "FU2701"));
+        assert!(!open.contains(first, "BU2701"));
     }
 
     #[test]
@@ -5052,8 +5076,7 @@ mod tests {
     }
 
     #[test]
-    fn fault_log_distinguishes_cached_evidence_from_a_missing_candidate_tick() {
-        let open_ts = 1_000.0;
+    fn fault_log_reports_the_actual_eligible_witnesses() {
         let current = SourceId::Ctp(8770);
         let candidate = SourceId::Ctp(8766);
         let witness = SourceId::Ctp(8767);
@@ -5088,7 +5111,7 @@ mod tests {
 
         let samples = contract_fault_samples(
             "PB2701",
-            Some(open_ts),
+            &BTreeSet::from([witness]),
             Some(current),
             &candidates,
             &health_by_port,
@@ -5106,7 +5129,7 @@ mod tests {
 
         let samples = contract_fault_samples(
             "PB2701",
-            None,
+            &BTreeSet::new(),
             Some(current),
             &candidates,
             &health_by_port,

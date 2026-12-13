@@ -143,6 +143,11 @@ pub enum StrategyEvent {
         low: f64,
         close: f64,
     },
+    ContractBarsClosed {
+        symbol: String,
+        bars: Vec<crate::fetch::kline::Kline>,
+        received_at: i64,
+    },
     Timer {
         timestamp: i64,
     },

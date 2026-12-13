@@ -540,15 +540,15 @@ impl RealtimeClient {
                             }
                         }
                         "trader.delta" => {
-                            let result = match serde_json::from_value::<TraderDelta>(payload) {
-                                Ok(delta) => self.trader_cache.write().await.apply(delta),
+                            let result = match TraderDelta::deserialize(&payload) {
+                                Ok(delta) => self.trader_cache.write().await.apply_delta(delta),
                                 Err(_) => Err("invalid trader delta"),
                             };
                             match result {
-                                Ok(Some(snapshot)) => {
-                                    let _ = self.app.emit("trader-updated", &snapshot);
+                                Ok(true) => {
+                                    let _ = self.app.emit("trader-delta", &payload);
                                 }
-                                Ok(None) => {}
+                                Ok(false) => {}
                                 Err(error) => {
                                     tracing::warn!(error, "交易状态增量不连续，重新连接获取基线");
                                     self.reconnect.notify_one();
@@ -556,12 +556,8 @@ impl RealtimeClient {
                             }
                         }
                         "trader.heartbeat" => {
-                            if let Some(snapshot) =
-                                self.trader_cache.write().await.refresh_metadata(&payload)
-                            {
-                                let _ = self.app.emit("trader-updated", &snapshot);
-                            }
-                            let _ = self.app.emit("trader-heartbeat", ());
+                            self.trader_cache.write().await.update_metadata(&payload);
+                            let _ = self.app.emit("trader-heartbeat", &payload);
                         }
                         "quote.updated" => {
                             let _ = self.app.emit("quote-updated", &payload);

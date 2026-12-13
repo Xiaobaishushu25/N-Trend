@@ -6,7 +6,7 @@ fn legacy_migration_repairs_calendar_dates_without_replaying_money_or_fabricatin
     let submitted = super::super::candidates::parse_time("2026-11-16 21:45:59").unwrap();
     let state = json!({
         "unknown_future_field":{"preserve":true},
-        "strategy_states":{"rev":{"holding":{}}},
+        "strategy_states":{"rev":{"holding":{"p":{"first_ak":{"bar_ts":"2026-11-16 22:15:00","stop":9110.0}}}}},
         "positions":{"p":{"id":"p","condition_order_id":"p","symbol":"PP0","instrument_id":"pp2701",
             "direction":"down","tier":"small","fill_price":9087.,"initial_stop_price":9154.755,
             "target_price":9059.,"risk":67.755,"volume":1,"open_ts":"20261117 21:45:59",
@@ -48,6 +48,10 @@ fn legacy_migration_repairs_calendar_dates_without_replaying_money_or_fabricatin
     assert_eq!(
         repaired["strategy_states"]["rev"]["holding"]["p"]["no_follow_checked"],
         true
+    );
+    assert_eq!(
+        repaired["strategy_states"]["rev"]["holding"]["p"]["first_ak"],
+        state["strategy_states"]["rev"]["holding"]["p"]["first_ak"]
     );
     assert_eq!(
         repaired,

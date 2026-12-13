@@ -38,7 +38,6 @@ import {
   ExternalLink,
   Eye,
   Flame,
-  GridDots,
   History,
   InfoCircle,
   LayersSubtract,
@@ -190,6 +189,7 @@ const currentStrategyOverviewItems = computed(() => {
 // 平仓流水分页与统计状态
 const historyPage = ref(1)
 const historyPageSize = ref(20)
+const traderInitialized = ref(false)
 
 // 活跃条件单池分页：一次只渲染一页卡片，避免数百条条件单同时挂载造成卡顿
 const conditionPage = ref(1)
@@ -301,7 +301,7 @@ function openRevisions(key?: string) {
 function openRevisionTrades(key: string) {
   clearHistoryFilters()
   historyVersion.value = key
-  trader.activeTab = 'history'
+  trader.setActiveTab('history')
   showRevisionHistory.value = false
 }
 
@@ -343,16 +343,20 @@ watch(() => trader.selectedInstanceId, () => {
 })
 
 watch(historyVersion, () => { historyPage.value = 1 })
-watch([() => versionFilteredHistory.value.length, historyPageSize], () => {
-  const maxPage = Math.max(1, Math.ceil(versionFilteredHistory.value.length / historyPageSize.value))
+watch([() => trader.viewMode === 'instance' && trader.activeTab === 'history'
+  ? versionFilteredHistory.value.length : null, historyPageSize], ([total]) => {
+  if (total == null) return
+  const maxPage = Math.max(1, Math.ceil(total / historyPageSize.value))
   if (historyPage.value > maxPage) {
     historyPage.value = maxPage
   }
 })
 
 // 条件单池随行情实时增删，条目减少时把页码夹回最后一页
-watch([() => trader.conditionPool.length, conditionPageSize], () => {
-  const maxPage = Math.max(1, Math.ceil(trader.conditionPool.length / conditionPageSize.value))
+watch([() => trader.viewMode === 'instance' && trader.activeTab === 'conditions'
+  ? trader.conditionPool.length : null, conditionPageSize], ([total]) => {
+  if (total == null) return
+  const maxPage = Math.max(1, Math.ceil(total / conditionPageSize.value))
   if (conditionPage.value > maxPage) {
     conditionPage.value = maxPage
   }
@@ -368,7 +372,7 @@ const filteredTotalPnl = computed(() => {
 })
 const filteredFees = computed(() => summarizeTradeFees(versionFilteredHistory.value))
 watch(() => trader.activeTab, (tab) => {
-  if (tab === 'orders') void trader.loadExecutionOrders(1)
+  if (tab === 'orders' && traderInitialized.value) void trader.loadExecutionOrders(1)
   if (tab === 'conditions') focusWaitingConfirmPage()
 })
 
@@ -399,6 +403,7 @@ const exitReasonOptions = [
   { label: '🛡️ 成本线保本出场', value: 'breakeven' },
   { label: '🛑 初始硬止损', value: 'stop' },
   { label: '🛡️ 软无跟随紧止损', value: 'no_follow_stop' },
+  { label: '反向 K 线保护退出', value: 'ak_stop' },
   { label: '⚠️ 第5根无跟随离场', value: 'no_follow' },
   { label: '⏳ 60根Bar超时出场', value: 'time_exit' },
   { label: '🏁 原形态目标S1', value: 'target_s1' },
@@ -800,14 +805,19 @@ onMounted(async () => {
     ? route.query.instance_id.trim()
     : null
   if (queryInstanceId) {
+    trader.viewStatePinnedToWindow = true
+    trader.viewMode = 'instance'
     trader.selectedInstanceId = queryInstanceId
+  } else {
+    trader.restoreViewState()
   }
   await trader.startRealtime()
   await trader.loadAll()
   if (queryInstanceId) {
     await trader.selectInstance(queryInstanceId)
   }
-  if (trader.activeTab === 'orders') void trader.loadExecutionOrders(1)
+  traderInitialized.value = true
+  if (trader.viewMode === 'instance' && trader.activeTab === 'orders') void trader.loadExecutionOrders(1)
 })
 
 onBeforeUnmount(() => {
@@ -1053,6 +1063,7 @@ function getNoteTooltip(note?: string | null): string {
       s1_lock: '【S1 锁盈保护离场】持仓触及结构目标后未立即全平，按比例锁定部分浮盈；随后行情回撤触及锁盈线时全平兑现。',
       target_s1: '【结构阻力位止盈】行情冲刺触及前高/前低或战略结构位 S1，完成既定目标，全平获利了结。',
       no_follow_stop: '【软无跟随紧止损】开仓满5根15m K线最大浮盈不足0.5R后，已将止损收紧至-0.60R；行情触及该收紧止损线，控损离场。',
+      ak_stop: '【反向 K 线保护退出】+1R 前的首根完整反向 15m K 收紧了止损，价格触及该保护线后全平。',
       no_follow: '【动能衰竭离场】开仓后持有满5根K线但最大浮盈依然小于0.5R，显示突破缺乏跟进动能、走势停滞，主动平仓微利或微损离场，释放资金槽位。',
       time_exit: '【时间窗口离场】持仓达到策略设定的时间周期上限（60根K线），强制退出，防范陷入无序震荡。',
       pre_close: '【日盘收盘避险】临近日盘收盘，主动平仓离场，规避休市期间外部市场异动带来的跳空风险。',
@@ -1153,6 +1164,8 @@ function exitReasonBadge(reason: string) {
       return { text: '🛑 触及初始止损', type: 'error' as const, tip: '触及 -1.0R 初始硬止损点' }
     case 'no_follow_stop':
       return { text: '🛡️ 软无跟随止损', type: 'warning' as const, tip: '第5根K线浮盈不足0.5R后已收紧止损至-0.60R，触发控损平仓' }
+    case 'ak_stop':
+      return { text: '反向 K 线保护退出', type: 'warning' as const, tip: '触及首根反向 15m K 设置的保护价后全平' }
     case 'no_follow':
       return { text: '⚠️ 无跟随出场', type: 'warning' as const, tip: '入场第 5 根 K 线浮盈不足 0.5R 提前离场' }
     case 'time_exit':
@@ -1284,28 +1297,17 @@ function getSlippageInfo(fillPrice: number, plannedPrice?: number | null, direct
   return calcSlippage(fillPrice, plannedPrice, direction, instrumentId)
 }
 
-const overviewPanelRef = ref<InstanceType<typeof TraderOverviewPanel> | null>(null)
-const overviewOnlyWithPositions = ref(false)
-const overviewAllCollapsed = ref(false)
-
-function toggleOverviewAllCollapsed() {
-  overviewAllCollapsed.value = !overviewAllCollapsed.value
-  overviewPanelRef.value?.setAllCollapsed(overviewAllCollapsed.value)
-}
-
 async function handleOverviewJumpInstance(instanceId: string) {
-  trader.activeTab = 'positions'
-  if (instanceId !== trader.selectedInstanceId) {
-    await trader.selectInstance(instanceId)
-  }
+  trader.setActiveTab('positions')
+  await trader.selectInstance(instanceId)
 }
 </script>
 
 <template>
   <div class="live-trader-page">
     <TraderInstancesPanel @open-window="handleOpenInstanceWindow" />
-    <!-- 1. 顶部控制栏（高密度单行布局：策略元信息 + 执行模式 + 紧急处置） -->
-    <header class="trader-header" @mousedown="onHeaderMouseDown">
+    <!-- 1. 顶部控制栏（仅在单实例模式展示，总览模式隐藏以防误操作单实例） -->
+    <header v-if="trader.viewMode === 'instance'" class="trader-header" @mousedown="onHeaderMouseDown">
       <div class="header-top-row">
         <div class="header-status-box">
           <!-- 策略配置与版本元信息（内联紧凑展示） -->
@@ -1540,7 +1542,7 @@ async function handleOverviewJumpInstance(instanceId: string) {
       </div>
 
       <!-- 2. SimNow 真实账户资金横条（白色卡片条，大字号高清晰度） -->
-      <div v-if="trader.activeTab !== 'overview'" class="account-strip">
+      <div class="account-strip">
         <div class="acc-col">
           <span class="acc-label">投资者账号</span>
           <span class="acc-val font-num">{{ trader.account?.account_id || trader.health?.account_id || '—' }}</span>
@@ -1615,7 +1617,7 @@ async function handleOverviewJumpInstance(instanceId: string) {
       </div>
 
       <!-- 3. 实盘真实 KPI 看板 -->
-      <div v-if="trader.activeTab !== 'overview'" class="live-kpi-bar">
+      <div class="live-kpi-bar">
         <div class="kpi-box">
           <span class="kpi-name">{{ executionLabel }}成交单数</span>
           <span class="kpi-num font-num">{{ trader.statistics?.total_trades || 0 }} <span class="unit">笔</span></span>
@@ -1750,24 +1752,9 @@ async function handleOverviewJumpInstance(instanceId: string) {
       -->
     </header>
 
-    <!-- 4. 核心工作区分组标签页 -->
-    <div class="main-tabs-toolbar">
+    <!-- 4. 单实例工作区分组标签页（仅在单实例模式展示） -->
+    <div v-if="trader.viewMode === 'instance'" class="main-tabs-toolbar">
       <div class="tabs-buttons">
-        <n-button
-          :type="trader.activeTab === 'overview' ? 'primary' : 'default'"
-          size="small"
-          @click="trader.setActiveTab('overview')"
-        >
-          <template #icon><n-icon :component="GridDots" /></template>
-          账户总览
-          <n-badge
-            v-if="trader.overviewSelectedIds.length > 0"
-            :value="trader.overviewSelectedIds.length"
-            type="info"
-            style="margin-left: 6px"
-          />
-        </n-button>
-
         <n-button
           :type="trader.activeTab === 'positions' ? 'primary' : 'default'"
           size="small"
@@ -1786,7 +1773,7 @@ async function handleOverviewJumpInstance(instanceId: string) {
         <n-button
           :type="trader.activeTab === 'conditions' ? 'primary' : 'default'"
           size="small"
-          @click="trader.activeTab = 'conditions'"
+          @click="trader.setActiveTab('conditions')"
         >
           <template #icon><n-icon :component="Target" /></template>
           活跃条件单池
@@ -1802,7 +1789,7 @@ async function handleOverviewJumpInstance(instanceId: string) {
         <n-button
           :type="trader.activeTab === 'history' ? 'primary' : 'default'"
           size="small"
-          @click="trader.activeTab = 'history'"
+          @click="trader.setActiveTab('history')"
         >
           <template #icon><n-icon :component="Clock" /></template>
           真实平仓流水 ({{ trader.history.length }})
@@ -1811,7 +1798,7 @@ async function handleOverviewJumpInstance(instanceId: string) {
         <n-button
           :type="trader.activeTab === 'orders' ? 'primary' : 'default'"
           size="small"
-          @click="trader.activeTab = 'orders'"
+          @click="trader.setActiveTab('orders')"
         >
           <template #icon><n-icon :component="Clock" /></template>
           报单记录
@@ -1820,39 +1807,10 @@ async function handleOverviewJumpInstance(instanceId: string) {
         <n-button
           :type="trader.activeTab === 'comparison' ? 'primary' : 'default'"
           size="small"
-          @click="trader.activeTab = 'comparison'"
+          @click="trader.setActiveTab('comparison')"
         >
           <template #icon><n-icon :component="LayersSubtract" /></template>
           策略前瞻对比
-        </n-button>
-      </div>
-
-      <!-- 仅在账户总览页显示的快捷控制 -->
-      <div v-if="trader.activeTab === 'overview'" class="history-filter">
-        <n-button
-          size="small"
-          :type="overviewOnlyWithPositions ? 'primary' : 'default'"
-          secondary
-          @click="overviewOnlyWithPositions = !overviewOnlyWithPositions"
-        >
-          {{ overviewOnlyWithPositions ? '仅看有持仓 ✓' : '仅看有持仓' }}
-        </n-button>
-        <n-button
-          v-if="trader.overviewRows.length > 0"
-          size="small"
-          secondary
-          @click="toggleOverviewAllCollapsed"
-        >
-          {{ overviewAllCollapsed ? '全部展开' : '全部收起' }}
-        </n-button>
-        <n-button
-          size="small"
-          secondary
-          :loading="trader.overviewLoading"
-          @click="trader.loadOverview()"
-        >
-          <template #icon><n-icon :component="Refresh" /></template>
-          刷新总览
         </n-button>
       </div>
 
@@ -1918,15 +1876,14 @@ async function handleOverviewJumpInstance(instanceId: string) {
 
     <!-- 5. 视图主体内容区（浅色背景卡片流） -->
     <main ref="contentBoxRef" class="trader-content-box">
-      <section v-if="trader.activeTab === 'overview'" class="tab-pane">
+      <section v-if="trader.viewMode === 'overview'" class="tab-pane">
         <TraderOverviewPanel
-          ref="overviewPanelRef"
           :get-instrument-name="getInstrumentName"
-          :only-with-positions="overviewOnlyWithPositions"
           @jump-instance="handleOverviewJumpInstance"
         />
       </section>
 
+      <template v-else>
       <section v-if="trader.activeTab === 'comparison'" class="tab-pane">
         <RetracementShadowPanel />
         <template v-if="trader.currentStrategy?.strategy_id === 'n_p3_v1'">
@@ -2035,8 +1992,17 @@ async function handleOverviewJumpInstance(instanceId: string) {
                   <span
                     class="pos-profit-pill font-num"
                     :class="(pos.position_profit ?? 0) >= 0 ? 'is-up' : 'is-down'"
+                    :title="pos.has_overnight_basis_diff ? '当日逐日盯市浮盈（昨仓按昨结算价计算）' : undefined"
                   >
-                    浮盈 {{ (pos.position_profit ?? 0) >= 0 ? '+' : '' }}{{ pos.position_profit != null ? Number(pos.position_profit).toFixed(2) : '0.00' }} 元{{ pos.profit_is_estimated ? '（估）' : '' }}
+                    {{ pos.has_overnight_basis_diff ? '盯市' : '浮盈' }} {{ (pos.position_profit ?? 0) >= 0 ? '+' : '' }}{{ pos.position_profit != null ? Number(pos.position_profit).toFixed(2) : '0.00' }} 元{{ pos.profit_is_estimated ? '（估）' : '' }}
+                  </span>
+                  <span
+                    v-if="pos.open_profit != null && pos.has_overnight_basis_diff"
+                    class="pos-profit-pill is-open-pnl font-num"
+                    :class="pos.open_profit >= 0 ? 'is-up' : 'is-down'"
+                    title="按开仓均价计算的累计逐笔浮盈（与快期逐笔浮盈口径一致）"
+                  >
+                    逐笔 {{ pos.open_profit >= 0 ? '+' : '' }}{{ pos.open_profit.toFixed(2) }} 元
                   </span>
                   <span v-if="pos.managed?.lot1_closed" class="lot1-tag">
                     <n-icon :component="Check" size="14" /> 第一手已在 +1.0R 平仓锁定保本
@@ -2134,6 +2100,13 @@ async function handleOverviewJumpInstance(instanceId: string) {
                   >
                     {{ pos.position_profit >= 0 ? '+' : '' }}{{ pos.position_profit.toFixed(2) }}{{ pos.profit_is_estimated ? '（估算）' : '（柜台）' }}
                   </span>
+                  <span
+                    v-if="!pos.managed && pos.open_profit != null && pos.has_overnight_basis_diff"
+                    class="flow-sub-meta font-num"
+                    :class="pos.open_profit >= 0 ? 'is-up' : 'is-down'"
+                  >
+                    逐笔 {{ pos.open_profit >= 0 ? '+' : '' }}{{ pos.open_profit.toFixed(2) }}
+                  </span>
                   <span v-if="pos.managed" class="flow-sub-meta font-num">
                     {{ positionPriceMetrics(pos.managed).stopDeltaText }} · {{ pos.managed.lot1_closed ? (pos.managed.trailing_grade > 1 ? '连续追踪 · 最高浮盈回撤0.8R' : '成本线保本 · 1.6R起连续追踪') : '初始硬止损' }}
                   </span>
@@ -2152,9 +2125,19 @@ async function handleOverviewJumpInstance(instanceId: string) {
 
               <div class="stats-mini-row">
                 <div class="stat-bubble">
-                  <span class="lbl">持仓浮动盈亏</span>
+                  <span class="lbl">{{ pos.has_overnight_basis_diff ? '当日盯市浮盈' : '持仓浮动盈亏' }}</span>
                   <span class="val font-num" :class="(pos.position_profit ?? 0) >= 0 ? 'is-up' : 'is-down'">
                     {{ (pos.position_profit ?? 0) >= 0 ? '+' : '' }}{{ pos.position_profit != null ? Number(pos.position_profit).toFixed(2) : '0.00' }} 元{{ pos.profit_is_estimated ? '（估算）' : '（柜台）' }}
+                  </span>
+                </div>
+                <div
+                  v-if="pos.open_profit != null"
+                  class="stat-bubble"
+                  title="按开仓均价计算的累计逐笔浮盈（昨仓包含昨结前已实现盈亏；今仓与盯市一致）"
+                >
+                  <span class="lbl">逐笔浮盈</span>
+                  <span class="val font-num" :class="pos.open_profit >= 0 ? 'is-up' : 'is-down'">
+                    {{ pos.open_profit >= 0 ? '+' : '' }}{{ pos.open_profit.toFixed(2) }} 元{{ pos.profit_is_estimated ? '（估算）' : pos.profit_source === 'paper' ? '（模拟）' : '（柜台）' }}
                   </span>
                 </div>
                 <div class="stat-bubble">
@@ -2239,6 +2222,7 @@ async function handleOverviewJumpInstance(instanceId: string) {
           <div
             v-for="cond in pagedConditionPool"
             :key="cond.id"
+            v-memo="[cond, revisionByKey, revisionLabels, trader.resolveV3Score(cond), trader.resolveV3MidFavorable(cond)]"
             class="cond-card"
             :class="[
               cond.direction === 'up' ? 'border-up' : 'border-down',
@@ -2440,7 +2424,12 @@ async function handleOverviewJumpInstance(instanceId: string) {
             <n-empty :description="trader.executionOrdersError ? '暂时无法读取报单记录，请刷新重试' : '暂无报单记录'" />
           </div>
           <div class="history-list">
-            <div v-for="order in trader.executionOrders" :key="`${order.trading_day}-${order.request.order_ref}`" class="cond-card">
+            <div
+              v-for="order in trader.executionOrders"
+              :key="`${order.trading_day}-${order.request.order_ref}`"
+              v-memo="[order, tradeRevision(order), revisionByKey, revisionLabels]"
+              class="cond-card"
+            >
               <div class="cond-head">
                 <div class="head-left">
                   <span class="inst-name">{{ getInstrumentName(order.request.instrument_id) }}</span>
@@ -2509,6 +2498,8 @@ async function handleOverviewJumpInstance(instanceId: string) {
           <div
             v-for="rec in paginatedHistory"
             :key="rec.id"
+            v-memo="[rec, rec.user_note, rec.exit_reason, isHistoryExpanded(rec.id), isPaper, feeSourceLabel,
+              revisionByKey, revisionLabels, trader.conditionMap[rec.condition_order_id]]"
             class="history-card"
             :class="rec.r_multiple > 0 ? 'hist-win' : rec.r_multiple < 0 ? 'hist-loss' : 'hist-breakeven'"
           >
@@ -2784,10 +2775,11 @@ async function handleOverviewJumpInstance(instanceId: string) {
           </div>
         </div>
       </section>
+      </template>
     </main>
 
     <!-- 底部全局状态栏（系统遥测与柜台心跳下沉，释放顶部可视空间） -->
-    <footer class="global-status-bar" aria-label="系统运行状态">
+    <footer v-if="trader.viewMode === 'instance'" class="global-status-bar" aria-label="系统运行状态">
       <div class="status-bar-left">
         <span class="live-status-pill" :class="trader.bridgeOnline ? 'is-online' : 'is-offline'"
           title="此处表示柜台通信状态；行情链路详情请点击顶部行情胶囊查看。">
@@ -4335,6 +4327,10 @@ async function handleOverviewJumpInstance(instanceId: string) {
 .pos-profit-pill.is-down {
   color: #16a34a !important;
   background: #f0fdf4;
+}
+
+.pos-profit-pill.is-open-pnl {
+  border: 1px dashed rgba(100, 116, 139, 0.35);
 }
 
 .price-flow-row {

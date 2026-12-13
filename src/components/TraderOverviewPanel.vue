@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import Sortable from 'sortablejs'
 import {
   NAlert,
   NButton,
@@ -17,6 +18,7 @@ import {
   ChevronDown,
   ChevronRight,
   ExternalLink,
+  GripVertical,
   Plus,
   Refresh,
   X,
@@ -28,10 +30,10 @@ import {
 } from '../stores/liveTrader'
 import type { OverviewManagedPosition, TraderInstanceRow, TraderOverviewInstance } from '../types'
 import { strategyLabel } from '../utils/traderStrategyVersions'
+import { extractAndRestoreInstanceOrder } from '../utils/sortableDom'
 
 const props = defineProps<{
   getInstrumentName: (inst: string) => string
-  onlyWithPositions: boolean
 }>()
 
 const emit = defineEmits<{
@@ -40,8 +42,17 @@ const emit = defineEmits<{
 
 const trader = useLiveTraderStore()
 const collapsedMap = ref<Record<string, boolean>>({})
+const onlyWithPositions = ref(false)
+const chipsSortableRef = ref<HTMLElement | null>(null)
+const cardsContainerRef = ref<HTMLElement | null>(null)
+let chipsSortable: Sortable | null = null
+let cardsSortable: Sortable | null = null
 
-const catalogRows = computed(() => trader.instanceCatalog?.instances || [])
+const catalogRows = computed(() => {
+  const ordered = trader.orderedCatalogInstances
+  if (Array.isArray(ordered) && ordered.length > 0) return ordered
+  return trader.instanceCatalog?.instances || []
+})
 
 const groupedCatalog = computed(() => {
   const groups: Array<{
@@ -62,8 +73,8 @@ const groupedCatalog = computed(() => {
 })
 
 const selectedChipRows = computed(() => {
-  const catalogById = new Map(catalogRows.value.map((r) => [r.instance.id, r]))
-  return trader.overviewSelectedIds.map((id) => {
+  const catalogById = new Map((catalogRows.value || []).map((r) => [r.instance.id, r]))
+  return (trader.overviewSelectedIds || []).map((id) => {
     const cat = catalogById.get(id)
     const live = trader.overviewById[id]
     const env = live?.trading_environment || (cat ? inferInstanceEnvironment(cat) : 'real')
@@ -74,9 +85,13 @@ const selectedChipRows = computed(() => {
 })
 
 const visibleOverviewRows = computed(() => {
-  if (!props.onlyWithPositions) return trader.overviewRows
+  if (!onlyWithPositions.value) return trader.overviewRows
   return trader.overviewRows.filter((row) => row.positions.length > 0)
 })
+
+const areAllCollapsed = computed(() => (
+  trader.overviewRows.length > 0 && trader.overviewRows.every((row) => !isExpanded(row))
+))
 
 function isExpanded(row: { instance: TraderOverviewInstance; positions: CombinedPositionRow<OverviewManagedPosition>[] }): boolean {
   const id = row.instance.instance_id
@@ -88,15 +103,97 @@ function toggleRowCollapse(id: string, currentExpanded: boolean) {
   collapsedMap.value[id] = currentExpanded
 }
 
-function setAllCollapsed(collapsed: boolean) {
+function toggleAllCollapsed() {
+  const collapseAll = !areAllCollapsed.value
   const next: Record<string, boolean> = {}
   for (const row of trader.overviewRows) {
-    next[row.instance.instance_id] = collapsed
+    next[row.instance.instance_id] = collapseAll
   }
   collapsedMap.value = next
 }
 
-defineExpose({ setAllCollapsed })
+function setupChipsSortable(el: HTMLElement | null) {
+  if (chipsSortable?.el === el) return
+  chipsSortable?.destroy()
+  chipsSortable = null
+  if (!el) return
+  chipsSortable = Sortable.create(el, {
+    animation: 150,
+    draggable: '.inst-chip[data-instance-id]',
+    filter: 'button',
+    preventOnFilter: false,
+    delay: 120,
+    delayOnTouchOnly: true,
+    touchStartThreshold: 3,
+    forceFallback: true,
+    fallbackTolerance: 5,
+    fallbackOnBody: true,
+    fallbackClass: 'ov-drag-fallback',
+    ghostClass: 'ov-chip-ghost',
+    chosenClass: 'ov-chip-chosen',
+    onEnd: () => {
+      const currentIds = selectedChipRows.value.map((c) => c.id)
+      const newOrder = extractAndRestoreInstanceOrder(
+        el,
+        '.inst-chip[data-instance-id]',
+        currentIds,
+      )
+      if (
+        typeof trader.applyOverviewSubsetOrder === 'function'
+        && newOrder.length > 0
+        && (newOrder.length !== currentIds.length || newOrder.some((id, idx) => id !== currentIds[idx]))
+      ) {
+        trader.applyOverviewSubsetOrder(newOrder)
+      }
+    },
+  })
+}
+
+function setupCardsSortable(el: HTMLElement | null) {
+  if (cardsSortable?.el === el) return
+  cardsSortable?.destroy()
+  cardsSortable = null
+  if (!el) return
+  cardsSortable = Sortable.create(el, {
+    animation: 150,
+    draggable: '.overview-inst-card[data-instance-id]',
+    handle: '.ov-drag-handle',
+    delay: 120,
+    delayOnTouchOnly: true,
+    touchStartThreshold: 3,
+    forceFallback: true,
+    fallbackTolerance: 5,
+    fallbackOnBody: true,
+    fallbackClass: 'ov-drag-fallback',
+    ghostClass: 'ov-card-ghost',
+    chosenClass: 'ov-card-chosen',
+    onEnd: () => {
+      const currentIds = visibleOverviewRows.value.map((r) => r.instance.instance_id)
+      const newOrder = extractAndRestoreInstanceOrder(
+        el,
+        '.overview-inst-card[data-instance-id]',
+        currentIds,
+      )
+      if (
+        typeof trader.applyOverviewSubsetOrder === 'function'
+        && newOrder.length > 0
+        && (newOrder.length !== currentIds.length || newOrder.some((id, idx) => id !== currentIds[idx]))
+      ) {
+        trader.applyOverviewSubsetOrder(newOrder)
+      }
+    },
+  })
+}
+
+watch(chipsSortableRef, (el) => setupChipsSortable(el), { immediate: true })
+watch(cardsContainerRef, (el) => setupCardsSortable(el), { immediate: true })
+
+onBeforeUnmount(() => {
+  chipsSortable?.destroy()
+  chipsSortable = null
+  cardsSortable?.destroy()
+  cardsSortable = null
+})
 
 function envLabel(env: 'real' | 'simnow' | 'paper'): string {
   if (env === 'real') return '实盘'
@@ -167,22 +264,27 @@ function rowMargin(acc: TraderOverviewInstance['account']): number | null {
     <div class="overview-selector-bar">
       <div class="selector-chips">
         <span class="selector-title">汇总范围</span>
-        <span
-          v-for="chip in selectedChipRows"
-          :key="chip.id"
-          class="inst-chip"
-          :class="[`env-${chip.env}`, { 'is-paused': chip.paused }]"
-        >
-          <span class="chip-env-tag">{{ envLabel(chip.env) }}</span>
-          <span class="chip-name">{{ chip.name }}</span>
-          <button
-            type="button"
-            class="chip-remove-btn"
-            title="从总览中移出该实例"
-            @click="trader.toggleOverviewInstance(chip.id)"
+        <span ref="chipsSortableRef" class="chips-sortable-group">
+          <span
+            v-for="chip in selectedChipRows"
+            :key="chip.id"
+            :data-instance-id="chip.id"
+            class="inst-chip"
+            :class="[`env-${chip.env}`, { 'is-paused': chip.paused }]"
+            title="左右拖动可调整实例排序（与顶部实例标签同步）"
           >
-            <n-icon :component="X" :size="11" />
-          </button>
+            <n-icon :component="GripVertical" :size="11" class="chip-drag-grip" />
+            <span class="chip-env-tag">{{ envLabel(chip.env) }}</span>
+            <span class="chip-name">{{ chip.name }}</span>
+            <button
+              type="button"
+              class="chip-remove-btn"
+              title="从总览中移出该实例"
+              @click.stop="trader.toggleOverviewInstance(chip.id)"
+            >
+              <n-icon :component="X" :size="11" />
+            </button>
+          </span>
         </span>
 
         <n-popover trigger="click" placement="bottom-start" :width="340">
@@ -245,6 +347,31 @@ function rowMargin(acc: TraderOverviewInstance['account']): number | null {
         <span v-if="trader.overviewSummary.dedupedAccounts" class="dedup-pill">
           同账户资金已去重
         </span>
+        <n-button
+          size="tiny"
+          :type="onlyWithPositions ? 'primary' : 'default'"
+          secondary
+          @click="onlyWithPositions = !onlyWithPositions"
+        >
+          {{ onlyWithPositions ? '仅看有持仓 ✓' : '仅看有持仓' }}
+        </n-button>
+        <n-button
+          v-if="trader.overviewRows.length > 0"
+          size="tiny"
+          secondary
+          @click="toggleAllCollapsed"
+        >
+          {{ areAllCollapsed ? '全部展开' : '全部收起' }}
+        </n-button>
+        <n-button
+          size="tiny"
+          secondary
+          :loading="trader.overviewLoading"
+          @click="trader.loadOverview()"
+        >
+          <template #icon><n-icon :component="Refresh" /></template>
+          刷新
+        </n-button>
       </div>
     </div>
 
@@ -350,21 +477,34 @@ function rowMargin(acc: TraderOverviewInstance['account']): number | null {
     </div>
 
     <!-- 4. 逐实例资金与精简持仓卡片列表 -->
-    <div v-else class="overview-cards-list">
+    <div v-else ref="cardsContainerRef" class="overview-cards-list">
       <div
         v-for="entry in visibleOverviewRows"
         :key="entry.instance.instance_id"
+        :data-instance-id="entry.instance.instance_id"
         class="overview-inst-card"
         :class="cardToneClass(entry)"
       >
-        <!-- 实例摘要头 -->
-        <div class="ov-card-head">
+        <!-- 实例摘要头（点击空白区域即可展开/收起持仓明细） -->
+        <div
+          class="ov-card-head"
+          :title="isExpanded(entry) ? '点击表头空白处收起持仓明细' : '点击表头空白处展开持仓明细'"
+          @click="toggleRowCollapse(entry.instance.instance_id, isExpanded(entry))"
+        >
           <div class="ov-head-left">
+            <span
+              class="ov-drag-handle"
+              title="按住拖动调整实例顺序（与顶部实例标签同步）"
+              @click.stop
+            >
+              <n-icon :component="GripVertical" :size="13" />
+            </span>
+
             <button
               type="button"
               class="ov-collapse-btn"
               :title="isExpanded(entry) ? '收起持仓明细' : '展开持仓明细'"
-              @click="toggleRowCollapse(entry.instance.instance_id, isExpanded(entry))"
+              @click.stop="toggleRowCollapse(entry.instance.instance_id, isExpanded(entry))"
             >
               <n-icon :component="isExpanded(entry) ? ChevronDown : ChevronRight" :size="14" />
             </button>
@@ -373,7 +513,7 @@ function rowMargin(acc: TraderOverviewInstance['account']): number | null {
               type="button"
               class="ov-inst-name-btn"
               title="跳转到该实例的当前在手持仓"
-              @click="emit('jump-instance', entry.instance.instance_id)"
+              @click.stop="emit('jump-instance', entry.instance.instance_id)"
             >
               <span>{{ entry.instance.name }}</span>
               <n-icon :component="ExternalLink" :size="12" class="ov-jump-icon" />
@@ -463,7 +603,7 @@ function rowMargin(acc: TraderOverviewInstance['account']): number | null {
               type="button"
               class="ov-remove-btn"
               title="从总览移除（不影响实例运行）"
-              @click="trader.toggleOverviewInstance(entry.instance.instance_id)"
+              @click.stop="trader.toggleOverviewInstance(entry.instance.instance_id)"
             >
               <n-icon :component="X" :size="13" />
             </button>
@@ -528,15 +668,28 @@ function rowMargin(acc: TraderOverviewInstance['account']): number | null {
                   {{ fmtMoney(pos.margin) }}
                 </td>
                 <td class="num-col font-num">
-                  <span
-                    class="pnl-val"
-                    :class="pos.profit_source === 'none' ? 'text-muted' : pos.position_profit >= 0 ? 'is-up' : 'is-down'"
+                  <div>
+                    <span
+                      class="pnl-val"
+                      :class="pos.profit_source === 'none' ? 'text-muted' : pos.position_profit >= 0 ? 'is-up' : 'is-down'"
+                      :title="pos.has_overnight_basis_diff ? '当日逐日盯市浮盈（昨仓按昨结算价基准计算）' : undefined"
+                    >
+                      {{ pos.profit_source === 'none' ? '—' : fmtMoney(pos.position_profit, true) }}
+                    </span>
+                    <span class="pnl-src-badge" :class="profitBadgeClass(pos)">
+                      {{ profitBadgeLabel(pos) }}
+                    </span>
+                  </div>
+                  <div
+                    v-if="pos.open_profit != null && pos.has_overnight_basis_diff"
+                    class="pnl-open-sub"
+                    title="按开仓均价计算的累计逐笔浮盈（与快期逐笔浮盈口径一致）"
                   >
-                    {{ pos.profit_source === 'none' ? '—' : fmtMoney(pos.position_profit, true) }}
-                  </span>
-                  <span class="pnl-src-badge" :class="profitBadgeClass(pos)">
-                    {{ profitBadgeLabel(pos) }}
-                  </span>
+                    <span class="pnl-open-lbl">逐笔</span>
+                    <span class="pnl-open-val" :class="pos.open_profit >= 0 ? 'is-up' : 'is-down'">
+                      {{ fmtMoney(pos.open_profit, true) }}
+                    </span>
+                  </div>
                 </td>
               </tr>
             </tbody>
@@ -578,6 +731,13 @@ function rowMargin(acc: TraderOverviewInstance['account']): number | null {
   gap: 6px;
 }
 
+.chips-sortable-group {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
 .selector-title {
   font-size: 11.5px;
   font-weight: 700;
@@ -595,6 +755,41 @@ function rowMargin(acc: TraderOverviewInstance['account']): number | null {
   background: #f8fafc;
   font-size: 12px;
   color: #0f172a;
+  cursor: grab;
+  user-select: none;
+  transition: border-color 0.15s ease, background 0.15s ease, box-shadow 0.15s ease;
+}
+
+.inst-chip:hover {
+  border-color: #cbd5e1;
+  background: #f1f5f9;
+}
+
+.chip-drag-grip {
+  color: #94a3b8;
+  flex-shrink: 0;
+}
+
+.inst-chip:hover .chip-drag-grip {
+  color: #64748b;
+}
+
+.ov-chip-ghost,
+.ov-card-ghost {
+  opacity: 0.45;
+  background: #eff6ff !important;
+  border-color: #93c5fd !important;
+}
+
+.ov-chip-chosen,
+.ov-card-chosen {
+  box-shadow: 0 3px 10px rgba(37, 99, 235, 0.15);
+}
+
+:global(.ov-drag-fallback) {
+  opacity: 0.92;
+  cursor: grabbing !important;
+  box-shadow: 0 8px 20px rgba(15, 23, 42, 0.16);
 }
 
 .inst-chip.is-paused {
@@ -910,6 +1105,36 @@ function rowMargin(acc: TraderOverviewInstance['account']): number | null {
   padding: 9px 12px;
   background: #f8fafc;
   border-bottom: 1px solid #f1f5f9;
+  cursor: pointer;
+  user-select: none;
+  transition: background 0.15s ease;
+}
+
+.ov-card-head:hover {
+  background: #f1f5f9;
+}
+
+.ov-drag-handle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 22px;
+  color: #cbd5e1;
+  cursor: grab;
+  border-radius: 3px;
+  margin-right: -2px;
+  flex-shrink: 0;
+  transition: color 0.15s ease, background 0.15s ease;
+}
+
+.ov-drag-handle:hover {
+  color: #475569;
+  background: #e2e8f0;
+}
+
+.ov-drag-handle:active {
+  cursor: grabbing;
 }
 
 .ov-head-left {
@@ -1163,6 +1388,25 @@ function rowMargin(acc: TraderOverviewInstance['account']): number | null {
 .pnl-src-badge.badge-counter {
   background: #f1f5f9;
   color: #64748b;
+}
+
+.pnl-open-sub {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 4px;
+  margin-top: 2px;
+  font-size: 11px;
+  line-height: 1.2;
+}
+
+.pnl-open-lbl {
+  color: #64748b;
+  font-weight: 600;
+}
+
+.pnl-open-val {
+  font-weight: 700;
 }
 
 .ov-empty-pos {

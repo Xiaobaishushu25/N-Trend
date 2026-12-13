@@ -77,6 +77,7 @@ const PROTECTIVE_EXIT_REASONS: &[&str] = &[
     "breakeven",
     "s1_lock",
     "no_follow_stop",
+    super::candidates::p4::AK_STOP,
     "no_follow",
     "market_gap",
     "late_entry_fill",
@@ -316,9 +317,10 @@ impl ConditionOrder {
             }
             (super::candidates::P2, "p2_fixed_exit_v1") => true,
             (super::candidates::p3::ID, super::candidates::p3::EXIT)
-            | (super::candidates::p4::ID, super::candidates::p4::EXIT) => {
-                target_distance > risk + 1e-6
-            }
+            | (
+                super::candidates::p4::ID,
+                super::candidates::p4::EXIT | super::candidates::p4::AK_EXIT,
+            ) => target_distance > risk + 1e-6,
             _ => false,
         };
         s1_applies.then_some(ratio)
@@ -4362,10 +4364,17 @@ impl ExecutionEngine {
                 o.note = "报单前行情已越过止损，终止本次入场".into();
                 must_persist = true;
             }
-            if entry_started && exposed && stop_hit {
+            let open_pos = s.positions.get(&cond.id).cloned().filter(|p| !p.is_closed);
+            let definition = cond.frozen.as_ref().map(|f| &f.definition);
+            let managed_ak_stop = definition
+                .is_some_and(|d| d.exit_policy == super::candidates::p4::AK_EXIT)
+                && open_pos.as_ref().is_some_and(|p| {
+                    p.current_stop_price.is_finite() && p.current_stop_price > 0.0
+                });
+            if entry_started && exposed && stop_hit && !managed_ak_stop {
                 must_persist |= Self::latch_exit(s, &cond.id, "stop", cond.stop_price, true);
             }
-            let Some(mut pos) = s.positions.get(&cond.id).cloned().filter(|p| !p.is_closed) else {
+            let Some(mut pos) = open_pos else {
                 continue;
             };
             let sign = if pos.direction == "up" { 1.0 } else { -1.0 };
@@ -4373,12 +4382,10 @@ impl ExecutionEngine {
             s.quote_observations_dirty |= r > pos.max_mfe_r || r < pos.max_mae_r;
             pos.max_mfe_r = pos.max_mfe_r.max(r);
             pos.max_mae_r = pos.max_mae_r.min(r);
-            let parameters = cond
-                .frozen
-                .as_ref()
-                .map(|f| &f.definition.parameters)
+            let parameters = definition
+                .map(|d| &d.parameters)
                 .unwrap_or(&serde_json::Value::Null);
-            if let Some(reason) = Self::crossed_protection(&pos, &q, parameters) {
+            if let Some(reason) = Self::crossed_protection(s, &pos, &q, definition) {
                 must_persist |= Self::latch_exit(s, &cond.id, reason, pos.current_stop_price, true);
             }
             // Keep evaluating protection while a profit-taking order is working.
@@ -4432,7 +4439,7 @@ impl ExecutionEngine {
                 }
                 must_persist |= pos.current_stop_price != update.stop;
                 pos.current_stop_price = update.stop;
-                let p4_locked = pos.origin.strategy_id == super::candidates::p4::ID
+                let p4_locked = policy_id == super::candidates::p4::EXIT
                     && matches!(
                         super::candidates::p4::protection_reason_at(
                             &pos,
@@ -4523,20 +4530,33 @@ impl ExecutionEngine {
     }
 
     fn crossed_protection(
+        state: &ExecutionState,
         pos: &ManagedPosition,
         quote: &ExecutionQuote,
-        parameters: &serde_json::Value,
+        definition: Option<&StrategyDefinition>,
     ) -> Option<&'static str> {
+        use super::candidates::p4;
+
         let sign = if pos.direction == "up" { 1.0 } else { -1.0 };
         if pos.current_stop_price <= 0.0 || (quote.last - pos.current_stop_price) * sign > 0.0 {
             return None;
         }
-        if pos.origin.strategy_id == super::candidates::p4::ID {
-            Some(super::candidates::p4::protection_reason_at(
+        if let Some(d) = definition.filter(|d| d.exit_policy == p4::AK_EXIT) {
+            Some(p4::stop_reason(
+                pos,
+                state
+                    .strategy_states
+                    .get(&d.revision)
+                    .unwrap_or(&serde_json::Value::Null),
+            ))
+        } else if pos.origin.strategy_id == p4::ID {
+            Some(p4::protection_reason_at(
                 pos,
                 pos.current_stop_price,
                 quote.tick,
-                parameters,
+                definition
+                    .map(|d| &d.parameters)
+                    .unwrap_or(&serde_json::Value::Null),
                 pos.max_mfe_r,
             ))
         } else {
@@ -4578,13 +4598,12 @@ impl ExecutionEngine {
                 if !exposed_at_tick {
                     return None;
                 }
-                let parameters = state
+                let definition = state
                     .conditions
                     .get(&pos.condition_order_id)
                     .and_then(|c| c.frozen.as_ref())
-                    .map(|f| &f.definition.parameters)
-                    .unwrap_or(&serde_json::Value::Null);
-                let reason = Self::crossed_protection(pos, quote, parameters)?;
+                    .map(|f| &f.definition);
+                let reason = Self::crossed_protection(state, pos, quote, definition)?;
                 Some((id.clone(), reason, pos.current_stop_price))
             })
             .collect();

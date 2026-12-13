@@ -262,7 +262,7 @@ pub fn spawn_runtime_tasks(ctx: Arc<ServerContext>, close_scan_mode: CloseScanMo
     spawn_execution(ctx.clone());
     crate::quote_route::spawn_route_watch(ctx.clone());
     spawn_entry_factor_history(ctx.clone());
-    spawn_p3_shadow_history(ctx.clone());
+    spawn_execution_contract_history(ctx.clone());
     crate::instance_runtime::spawn(ctx);
 }
 
@@ -371,7 +371,7 @@ fn spawn_entry_factor_history(ctx: Arc<ServerContext>) {
     });
 }
 
-fn spawn_p3_shadow_history(ctx: Arc<ServerContext>) {
+fn spawn_execution_contract_history(ctx: Arc<ServerContext>) {
     use std::collections::{BTreeMap, BTreeSet, HashMap};
 
     use n_core::fetch::kline::Kline;
@@ -407,7 +407,9 @@ fn spawn_p3_shadow_history(ctx: Arc<ServerContext>) {
             let mut history_due = BTreeSet::new();
             for engine in engines {
                 history_due.extend(engine.p3_shadow_history_due(now).await);
-                for symbol in engine.p3_shadow_history_symbols().await {
+                let mut symbols = engine.p3_shadow_history_symbols().await;
+                symbols.extend(engine.p4_ak_history_symbols().await);
+                for symbol in symbols {
                     subscriptions
                         .entry(symbol)
                         .or_default()
@@ -454,6 +456,9 @@ fn spawn_p3_shadow_history(ctx: Arc<ServerContext>) {
                 for engine in watchers {
                     if let Err(error) = engine.on_p3_shadow_history(&symbol, bars).await {
                         tracing::warn!(%symbol, %error, "P3影子收盘行情保存失败");
+                    }
+                    if let Err(error) = engine.on_p4_ak_history(&symbol, bars).await {
+                        tracing::warn!(%symbol, %error, "P4反向K线保护处理失败");
                     }
                 }
             }

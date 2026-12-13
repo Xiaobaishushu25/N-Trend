@@ -147,6 +147,81 @@ async fn ordinary_timeout_keeps_confirmed_p4_fill() {
 }
 
 #[tokio::test]
+async fn p4_v3_uses_completed_contract_history_to_exit_at_ak_protection() {
+    let counter = Counter::new();
+    let mut engine = counter.engine(ExecutionMode::FullAuto, 1);
+    let at = candidates::parse_time("2026-10-16 10:00:00").unwrap();
+    let clock = Arc::new(ReplayClock::new(at));
+    engine.clock = clock.clone();
+    let mut parameters = P4Parameters::reference_snapshot();
+    parameters.fees.products.insert(
+        "PB".into(),
+        serde_json::from_value(json!({"roundtrip_fixed_yuan_per_lot":6.})).unwrap(),
+    );
+    let mut cfg = engine.get_config().await;
+    cfg.exit_offset_ticks = 0;
+    engine
+        .configure_strategy(p4::definition_v3(parameters), cfg)
+        .await
+        .unwrap();
+    ready(&engine, vec![], vec![]).await;
+
+    let mut payload = signal("p4-v3-ak", false, 20., 36.);
+    let warning = candidates::label(at - 900);
+    payload["created_at_epoch"] = json!(at);
+    payload["warning_ts"] = json!(warning);
+    payload["warning_context"]["as_of"] = json!(warning);
+    payload["v3_clean"] = json!(42.0);
+    payload["grade"] = json!("A级");
+    payload["s1_atr20"] = json!(3.0);
+    send(&engine, payload).await;
+    quote(&engine, 1000.).await;
+    clock.advance(at + 1).unwrap();
+    age(&engine).await;
+    quote(&engine, 1001.).await;
+    let open = counter.inserts()[0].clone();
+    let mut filled = trade(&open, "p4-v3-open", 1, 1002.);
+    filled["trade_time"] = json!("10:00:02");
+    clock.advance(at + 2).unwrap();
+    ready(&engine, vec![order(&open, "all_traded", 1)], vec![filled]).await;
+    let position = engine.list_positions().await.remove(0);
+    assert_eq!(position.open_ts, "2026-10-16 10:00:02");
+    assert_eq!(position.target_price, 1036.0);
+    assert!(engine.p4_ak_history_symbols().await.contains("SHFE.pb2611"));
+
+    let bar = |time| crate::fetch::kline::Kline {
+        datetime: format!("2026-10-16 {time}:00"),
+        open: 1000.,
+        high: 1010.,
+        low: 993.,
+        close: 999.,
+        volume: 10.,
+        hold: 10.,
+    };
+    let history = [bar("10:35"), bar("10:40"), bar("10:45")];
+    clock.advance(at + 2700 - 1).unwrap();
+    engine
+        .on_p4_ak_history("SHFE.pb2611", &history)
+        .await
+        .unwrap();
+    assert_eq!(engine.list_positions().await[0].current_stop_price, 980.0);
+    clock.advance(at + 2700).unwrap();
+    engine
+        .on_p4_ak_history("SHFE.pb2611", &history)
+        .await
+        .unwrap();
+    assert_eq!(engine.list_positions().await[0].current_stop_price, 992.0);
+    assert!(engine.p4_ak_history_symbols().await.is_empty());
+    // A gap across both stop lines still belongs to the active AK protection.
+    quote(&engine, 979.).await;
+    assert_eq!(
+        engine.state.lock().await.closes[&position.id].reason,
+        p4::AK_STOP
+    );
+    assert_eq!(counter.inserts()[1]["volume"], 1);
+}
+
+#[tokio::test]
 async fn p3_delayed_first_fill_uses_latest_quote_and_exits_an_already_crossed_breakeven() {
     let counter = Counter::new();
     let e = engine(&counter, ExitMode::HybridS1).await;
