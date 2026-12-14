@@ -21,6 +21,7 @@ pub(super) fn spawn(ctx: Arc<ServerContext>, wake: Arc<Notify>, mode: CloseScanM
         "[SCAN_QUEUE] runtime configured"
     );
     tokio::spawn(schedule(ctx.clone(), wake.clone()));
+    tokio::spawn(record_energy_closes(ctx.clone()));
     tokio::spawn(async move {
         while let Err(error) = scan_jobs::recover(&ctx.db).await {
             if ctx.is_shutting_down.load(Ordering::Relaxed) {
@@ -147,6 +148,24 @@ async fn process(
         "[SCAN_QUEUE] symbol scan finished"
     );
     Ok(Next::Done)
+}
+
+// Keep market observations independent of repairs, warnings, and scan publication.
+async fn record_energy_closes(ctx: Arc<ServerContext>) {
+    let mut ticker = tokio::time::interval(Duration::from_secs(5));
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut last = None;
+    while !ctx.is_shutting_down.load(Ordering::Relaxed) {
+        ticker.tick().await;
+        if !ctx.scheduler_running.load(Ordering::Relaxed) {
+            continue;
+        }
+        let now = chrono::Utc::now().naive_utc() + chrono::Duration::hours(8);
+        match n_core::storage::energy_regime::record_due_bar(&ctx.db, now, last).await {
+            Ok(saved) => last = saved,
+            Err(error) => tracing::warn!("能化环境收盘记录失败，将重试: {error:#}"),
+        }
+    }
 }
 
 async fn schedule(ctx: Arc<ServerContext>, wake: Arc<Notify>) {

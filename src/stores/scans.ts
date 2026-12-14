@@ -112,7 +112,11 @@ export const useScansStore = defineStore('scans', {
         const sym = symbolsStore.symbols.find((x) => x.code === code)
         return sym && sym.name !== code ? sym.name : ''
       }
-      const decorated = result.signals.map(e => ({ ...e, quality: result.quality_by_event?.[String(e.id)] ?? e.quality }))
+      const decorated = result.signals.map(e => ({
+        ...e,
+        quality: result.quality_by_event?.[String(e.id)] ?? e.quality,
+        energy_regime: result.energy_by_event?.[String(e.id)] ?? e.energy_regime,
+      }))
       this.latest = { ...result, signals: decorated }
       this.latestSignals = activeSignals(decorated)
       if (result.single_bars?.length) {
@@ -180,6 +184,7 @@ export const useScansStore = defineStore('scans', {
         .filter(e => e.symbol === delta.symbol)
         .map(e => ({
           ...e,
+          energy_regime: delta.result.energy_by_event?.[String(e.id)] ?? e.energy_regime,
           quality: delta.result.quality_by_event?.[String(e.id)] ?? e.quality,
         }))
       const merge = (rows: PatternEvent[]): PatternEvent[] => {
@@ -198,6 +203,7 @@ export const useScansStore = defineStore('scans', {
           ...this.latest,
           signals: merged,
           active_count: delta.result.active_count,
+          energy_by_event: { ...this.latest.energy_by_event, ...delta.result.energy_by_event },
           quality_by_event: {
             ...this.latest.quality_by_event,
             ...delta.result.quality_by_event,

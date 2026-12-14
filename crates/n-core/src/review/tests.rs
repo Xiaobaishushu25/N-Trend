@@ -1772,3 +1772,40 @@ async fn missing_staged_result_fails_once_without_replacing_published_heads() {
         "completed"
     );
 }
+
+#[tokio::test]
+async fn energy_regime_is_shared_and_published_without_recomputation() {
+    use crate::storage::energy_regime;
+    use sea_orm::{ConnectionTrait, EntityTrait};
+    let db = db().await;
+    // Preceding slot is frozen even with no signals and absent market data.
+    let now = chrono::NaiveDateTime::parse_from_str("2026-01-05 09:32:01", "%Y-%m-%d %H:%M:%S").unwrap();
+    energy_regime::record_due_bar(&db, now, None).await.unwrap();
+    let mut events = vec![];
+    for (symbol, id) in [("BU0", 1), ("PX0", 2), ("RB0", 3)] {
+        seed(&db, symbol, id).await;
+        let mut e = pattern_events::Entity::find_by_id(id).one(&db).await.unwrap().unwrap();
+        e.state = "pending".into();
+        energy_regime::observe(&db, &e).await.unwrap();
+        events.push(e);
+    }
+    let live = energy_regime::display(&db, &events).await;
+    assert_eq!(live.len(), 2);
+    assert_eq!(live[&1], live[&2]);
+    assert_eq!(live[&1].status, "unavailable");
+    let count = db.query_one(store::sql("SELECT count(*) AS n FROM energy_regime_bars",vec![])).await.unwrap().unwrap();
+    assert_eq!(count.try_get::<i64>("","n").unwrap(),1);
+    let engine = ReviewEngine::new(db.clone());
+    let j = engine.rebuild(ReviewRebuildRequest::default()).await.unwrap();
+    install_job_calendar(&db, &j.id).await;
+    for _ in 0..3 { engine.worker_step().await.unwrap(); }
+    let page = engine.query("device", ReviewQuery::default()).await.unwrap().page;
+    assert_eq!(page.total, 3);
+    for row in page.items {
+        assert_eq!(row.energy_regime.as_ref(), live.get(&row.event_id));
+        let detail = engine.detail(row.event_id, &row.result_version).await.unwrap();
+        assert_eq!(detail.summary.energy_regime, row.energy_regime);
+    }
+    db.execute_unprepared("UPDATE pattern_events SET created_at='2099-01-01 00:00:00' WHERE id=1").await.unwrap();
+    assert!(!energy_regime::display(&db, &events).await.contains_key(&1));
+}

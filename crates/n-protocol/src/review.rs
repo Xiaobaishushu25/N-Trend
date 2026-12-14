@@ -101,8 +101,24 @@ pub struct ReviewPlan {
     pub rr: Option<f64>,
 }
 
+/// Observation only. Returns are percentage points, efficiency is a ratio.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EnergyRegime {
+    pub version: String,
+    pub observed_at: String,
+    pub as_of: Option<String>,
+    pub status: String,
+    pub reason: Option<String>,
+    pub efficiency: Option<f64>,
+    pub reversed: Option<bool>,
+    /// Older opening first.
+    pub openings: Vec<(String, f64)>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ReviewSummary {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub energy_regime: Option<EnergyRegime>,
     pub event_id: i64,
     pub result_version: String,
     pub family_id: i64,

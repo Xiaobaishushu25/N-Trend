@@ -789,6 +789,11 @@ impl RemoteApiClient {
             .await
     }
 
+    pub async fn get_latest_energy(&self) -> Result<Value, ApiErrorResponse> {
+        self.execute(self.request(Method::GET, "signals/energy-latest"))
+            .await
+    }
+
     pub async fn get_active_events(&self) -> Result<Value, ApiErrorResponse> {
         self.execute(self.request(Method::GET, "signals/active"))
             .await

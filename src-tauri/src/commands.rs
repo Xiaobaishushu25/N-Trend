@@ -781,6 +781,11 @@ pub async fn get_manual_level_events(
 }
 
 #[tauri::command]
+pub async fn get_latest_energy(state: State<'_, Arc<AppState>>) -> Result<Value, String> {
+    state.api.get_latest_energy().await.map_err(|e| e.message)
+}
+
+#[tauri::command]
 pub async fn get_active_events(state: State<'_, Arc<AppState>>) -> Result<Value, String> {
     state.api.get_active_events().await.map_err(|e| e.message)
 }

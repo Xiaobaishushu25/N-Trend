@@ -1045,7 +1045,9 @@ impl ReviewEngine {
         let row = self
             .db
             .query_one(sql(
-                "SELECT detail_json,summary_json FROM review_results WHERE event_id=? AND result_version=?",
+                "SELECT r.detail_json,r.summary_json,e.snapshot_json FROM review_results r
+                 LEFT JOIN energy_regime_observations e USING(event_id,symbol,direction,warning_ts)
+                 WHERE r.event_id=? AND r.result_version=?",
                 vec![event_id.into(), version.into()],
             ))
             .await?
@@ -1055,6 +1057,8 @@ impl ReviewEngine {
         if detail.summary.result_version.is_empty() {
             detail.summary = serde_json::from_str(&row.try_get::<String>("", "summary_json")?)?;
         }
+        detail.summary.energy_regime = row.try_get::<Option<String>>("", "snapshot_json")?
+            .and_then(|s| serde_json::from_str(&s).ok());
         if detail.quality.is_none() {
             detail.quality = self.quality_evaluation(event_id).await?;
         }

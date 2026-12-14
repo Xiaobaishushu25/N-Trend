@@ -230,7 +230,24 @@ export interface AnalysisDetail {
 }
 
 /** 前向信号事件：预警K线收盘即创建，AB端点/预警K线/入场评分落库后永不回改 */
+export interface EnergyRegime {
+  version: string
+  observed_at: string
+  as_of: string | null
+  status: 'risk' | 'normal' | 'unavailable'
+  reason: string | null
+  efficiency: number | null
+  reversed: boolean | null
+  openings: [string, number][]
+}
+
+export interface EnergyBarObservation {
+  bar_end: string
+  snapshot: EnergyRegime
+}
+
 export interface PatternEvent {
+  energy_regime?: EnergyRegime | null
   quality?: SignalQualityDto | null
   id: number
   symbol: string
@@ -367,6 +384,7 @@ export interface SingleBarEvent {
 }
 
 export interface ScanResult {
+  energy_by_event?: Record<string, EnergyRegime>
   quality_by_event?: Record<string, SignalQualityDto>
   scanned: number
   active_count: number

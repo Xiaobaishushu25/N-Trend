@@ -31,6 +31,16 @@ pub struct V2PredictionsQuery {
     pub model_id: Option<String>,
 }
 
+pub async fn get_latest_energy(
+    State(ctx): State<Arc<ServerContext>>,
+    _device: AuthDevice,
+) -> Result<Json<Option<n_core::storage::energy_regime::BarObservation>>, (StatusCode, Json<ApiErrorResponse>)> {
+    n_core::storage::energy_regime::latest(&ctx.db).await.map(Json).map_err(|e| {
+        let err = ApiErrorResponse::new("INTERNAL_ERROR", format!("获取能化收盘环境失败: {e}"), "");
+        (StatusCode::INTERNAL_SERVER_ERROR, Json(err))
+    })
+}
+
 pub async fn get_active_events(
     State(ctx): State<Arc<ServerContext>>,
     _device: AuthDevice,
@@ -38,10 +48,13 @@ pub async fn get_active_events(
     match n_core::storage::repo::active_pattern_events(&ctx.db).await {
         Ok(active) => {
             let qualities = n_core::quality::store::display(&ctx.db, &active).await;
+            let energy = n_core::storage::energy_regime::display(&ctx.db, &active).await;
             let decorated: Vec<_> = active
                 .iter()
                 .map(|event| {
                     let mut value = serde_json::to_value(event).unwrap_or_default();
+                    value["energy_regime"] =
+                        serde_json::to_value(energy.get(&event.id)).unwrap_or_default();
                     value["quality"] =
                         serde_json::to_value(qualities.get(&event.id)).unwrap_or_default();
                     value

@@ -11,6 +11,7 @@ use sea_orm::{
 use tracing::{info, warn};
 
 pub mod cache_revisions;
+pub mod energy_regime;
 pub mod entities;
 pub mod outbox;
 pub mod repo;
@@ -409,6 +410,7 @@ pub async fn migrate_with_path(db: &DatabaseConnection, path: Option<&Path>) -> 
     migrate_legacy_signal_tables(db, path).await?;
     migrate_pattern_event_unique(db).await?;
     retracement_shadow::ensure(db).await?;
+    energy_regime::ensure(db).await?;
     create_finality_tables(db).await?;
     outbox::ensure(db).await?;
     scan_jobs::ensure(db).await?;

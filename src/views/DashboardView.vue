@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, h, nextTick, onActivated, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, h, nextTick, onActivated, onDeactivated, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { singleBarBadgeStyle, singleBarTitle } from '../utils/singleBar'
 import { useRouter } from 'vue-router'
 import Sortable from 'sortablejs'
@@ -46,9 +46,10 @@ import { notify } from '../utils/notify'
 import { reportPerformance } from '../utils/performanceLog'
 import { openSymbolContextMenu } from '../utils/symbolMenu'
 import { usePlatform } from '../utils/platform'
+import EnergyRegimeBadge from '../components/EnergyRegimeBadge.vue'
 import { isV3MidFavorable, qualityText } from '../utils/signalQuality'
 import ReorderToggle from '../components/ReorderToggle.vue'
-import type { GroupRow, MarketSnapshot, PatternEvent, PrecloseCandidate, PrecloseSignal, SingleBarEvent, SymbolRow } from '../types'
+import type { EnergyBarObservation, GroupRow, MarketSnapshot, PatternEvent, PrecloseCandidate, PrecloseSignal, SingleBarEvent, SymbolRow } from '../types'
 
 // 显式声明组件名：配合 AppLayout 里的 keep-alive include 缓存本页面
 defineOptions({ name: 'DashboardView' })
@@ -836,6 +837,46 @@ function scoreTier(score: number | null | undefined) {
   return 'score-0'
 }
 
+const latestEnergy = ref<EnergyBarObservation | null>(null)
+const energyError = ref(false)
+let energyTimer: ReturnType<typeof setInterval> | undefined
+let readingEnergy = false
+async function refreshEnergy() {
+  if (readingEnergy || document.hidden) return
+  readingEnergy = true
+  try {
+    latestEnergy.value = await api.getLatestEnergy()
+    energyError.value = false
+  } catch {
+    energyError.value = true
+  } finally {
+    readingEnergy = false
+  }
+}
+function startEnergyUpdates() {
+  if (energyTimer != null) return
+  void refreshEnergy()
+  energyTimer = setInterval(refreshEnergy, 20_000)
+}
+function stopEnergyUpdates() {
+  clearInterval(energyTimer)
+  energyTimer = undefined
+}
+onMounted(startEnergyUpdates)
+onActivated(startEnergyUpdates)
+onDeactivated(stopEnergyUpdates)
+onBeforeUnmount(stopEnergyUpdates)
+
+const energyColumn: DataTableColumn<WatchRow> = {
+  title: '预警环境',
+  key: 'energy',
+  width: 84,
+  align: 'center',
+  render: (r) => r.signal
+    ? h(EnergyRegimeBadge, { symbol: r.signal.symbol, snapshot: r.signal.energy_regime })
+    : '—',
+}
+
 const columns: DataTableColumns<WatchRow> = [
   {
     title: '代码',
@@ -996,6 +1037,7 @@ const columns: DataTableColumns<WatchRow> = [
         : h('span', { class:'cell-empty' }, '—')
       // placeholder,
   },
+  energyColumn,
   {
     title: '启用',
     key: 'enabled',
@@ -1128,7 +1170,7 @@ onBeforeUnmount(() => {
 })
 
 // ── 移动端表格列配置与自定义顺序 ──
-export type MobileColumnKey = 'symbol_info' | 'latest' | 'change' | 'pattern' | 'state' | 'singleBar'
+export type MobileColumnKey = 'symbol_info' | 'latest' | 'change' | 'pattern' | 'state' | 'energy' | 'singleBar'
 
 const MOBILE_COLUMN_ORDER_KEY = 'ntrend_mobile_col_order_v1'
 const MOBILE_COLUMN_VISIBILITY_KEY = 'ntrend_mobile_col_vis_v1'
@@ -1139,6 +1181,7 @@ const DEFAULT_MOBILE_COLUMN_ORDER: MobileColumnKey[] = [
   'change',
   'pattern',
   'state',
+  'energy',
   'singleBar',
 ]
 
@@ -1148,6 +1191,7 @@ const MOBILE_COLUMN_META: Record<MobileColumnKey, { title: string; desc: string 
   change: { title: '涨跌幅', desc: '当日涨跌百分比胶囊' },
   pattern: { title: '形态', desc: 'N字/箱体形态识别信号' },
   state: { title: '状态', desc: '信号触发与时效状态' },
+  energy: { title: '预警环境', desc: '预警时冻结的板块环境，仅观察' },
   singleBar: { title: '十字星', desc: '十字星/单K形态识别' },
 }
 
@@ -1196,6 +1240,7 @@ function loadMobileColumnVisibility(): Record<MobileColumnKey, boolean> {
     change: true,
     pattern: true,
     state: true,
+    energy: true,
     singleBar: true,
   }
 }
@@ -1285,12 +1330,14 @@ function resetMobileColumns() {
     change: true,
     pattern: true,
     state: true,
+    energy: true,
     singleBar: true,
   }
   message?.success?.('已恢复默认列展现顺序')
 }
 
 const mobileColumnDefs: Record<MobileColumnKey, DataTableColumn<WatchRow>> = {
+  energy: energyColumn,
   symbol_info: {
     title: '品种',
     key: 'symbol_info',
@@ -1512,6 +1559,22 @@ const displayColumns = computed<DataTableColumns<WatchRow>>(() => {
           </div>
         </div>
       </n-popover>
+    </div>
+    <div class="energy-strip">
+      <strong>能化环境 · 15 分钟</strong>
+      <template v-if="latestEnergy">
+        <time>{{ latestEnergy.bar_end.slice(0, 16) }} 收盘</time>
+        <EnergyRegimeBadge :snapshot="latestEnergy.snapshot" />
+        <span v-if="latestEnergy.snapshot.efficiency != null">
+          路径效率 {{ (latestEnergy.snapshot.efficiency * 100).toFixed(2) }}%
+        </span>
+        <span v-if="latestEnergy.snapshot.reversed != null">
+          {{ latestEnergy.snapshot.reversed ? '两次开盘反向' : '两次开盘未反向' }}
+        </span>
+        <span v-if="latestEnergy.snapshot.reason">{{ latestEnergy.snapshot.reason }}</span>
+      </template>
+      <span v-else-if="!energyError">等待首次收盘记录</span>
+      <span v-if="energyError">更新失败</span>
     </div>
     <div class="group-bar">
       <n-tabs
@@ -1993,6 +2056,17 @@ const displayColumns = computed<DataTableColumns<WatchRow>>(() => {
   height: 100%;
   min-height: 0;
 }
+
+.energy-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  align-items: center;
+  font-size: 12px;
+  line-height: 1.6;
+  font-variant-numeric: tabular-nums;
+}
+.energy-strip time { opacity: .75; }
 
 .group-bar {
   display: flex;

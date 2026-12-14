@@ -12,6 +12,7 @@ import {
   type DataTableColumns,
 } from 'naive-ui'
 import { AlertTriangle, ArrowDown, ArrowsSort, ArrowUp, ChartLine, Columns, Download } from '@vicons/tabler'
+import EnergyRegimeBadge from '../EnergyRegimeBadge.vue'
 import { api } from '../../services/api'
 import { usePublishedReviewStore } from '../../stores/publishedReview'
 import { useReviewInstancesStore } from '../../stores/reviewInstances'
@@ -190,6 +191,13 @@ const columns = computed<DataTableColumns<ReviewSummary>>(() => [
     align: 'center',
     render: (row) =>
       h('span', { class: 'dir dir-neutral' }, row.direction === 'up' ? '多' : '空'),
+  },
+  {
+    title: '能化环境',
+    key: 'energy_regime',
+    width: 84,
+    align: 'center',
+    render: (row) => h(EnergyRegimeBadge, { symbol: row.symbol, snapshot: row.energy_regime }),
   },
   {
     title: '评分',
@@ -435,6 +443,9 @@ async function exportCsv() {
       'net_r', 'net_amount', 'display_lots', 'net_amount_display',
       'gross_r', 'bars_held', 'wait_bars', 'mfe_r', 'mae_r',
       'quality_v2', 'old_score', 'result_version',
+      'energy_status', 'energy_er23', 'energy_reversed', 'energy_as_of',
+      'energy_open1_ts', 'energy_open1_pct', 'energy_open2_ts', 'energy_open2_pct',
+      'energy_version', 'energy_observed_at', 'energy_reason',
     ]
     const lines = rows.map((row) =>
       [
@@ -447,6 +458,11 @@ async function exportCsv() {
         row.net_amount != null ? row.net_amount * lots : '',
         row.gross_r, row.bars_held, row.wait_bars, row.mfe?.r, row.mae?.r,
         row.scores?.quality_v2, row.scores?.old, row.result_version,
+        row.energy_regime?.status, row.energy_regime?.efficiency,
+        row.energy_regime?.reversed, row.energy_regime?.as_of,
+        row.energy_regime?.openings[0]?.[0], row.energy_regime?.openings[0]?.[1],
+        row.energy_regime?.openings[1]?.[0], row.energy_regime?.openings[1]?.[1],
+        row.energy_regime?.version, row.energy_regime?.observed_at, row.energy_regime?.reason,
       ].map(csvCell).join(','),
     )
     const blob = new Blob(['\uFEFF' + [header.join(','), ...lines].join('\n')], { type: 'text/csv;charset=utf-8;' })
@@ -616,7 +632,7 @@ watch(
         :loading="published.browserLoading"
         :bordered="false"
         :single-line="false"
-        :scroll-x="1130"
+        :scroll-x="1214"
         flex-height
         size="small"
         class="table"

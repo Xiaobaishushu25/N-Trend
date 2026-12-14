@@ -18,6 +18,7 @@ import { qualityText } from '../../utils/signalQuality'
 import { reviewScoreStatus } from '../../utils/reviewFilters'
 import { costExplanation, excursionText, publishedScore, reviewState } from '../../utils/reviewPresentation'
 import { fmtAmount, fmtNumber, fmtR, pnlTone } from '../../utils/format'
+import EnergyRegimeBadge from '../EnergyRegimeBadge.vue'
 import ReviewInstancePanel from './ReviewInstancePanel.vue'
 
 type DrawerTab = 'lifecycle' | 'instances' | 'scores' | 'cost'
@@ -156,6 +157,7 @@ function onShow(value: boolean) {
       </template>
 
       <div v-if="summary" class="dd-body">
+        <EnergyRegimeBadge :symbol="summary.symbol" :snapshot="summary.energy_regime" detailed />
         <n-tabs v-model:value="tab" type="line" size="small" class="dd-tabs">
           <n-tab-pane name="lifecycle" tab="生命周期">
             <n-alert type="info" :show-icon="false" class="mode-alert">

@@ -31,6 +31,7 @@ import type {
   ManualLevelEvent,
   ManualLevelInput,
   PatternEvent,
+  EnergyBarObservation,
   PrecloseCandidate,
   PrecloseSignal,
   MarketSnapshot,
@@ -137,6 +138,7 @@ export const api = {
     invoke<TrendPointDto[]>('get_trend_series', { symbol, timeframe, limit }),
 
   refreshDataNow: () => invoke<RefreshStats>('refresh_data_now'),
+  getLatestEnergy: () => invoke<EnergyBarObservation | null>('get_latest_energy'),
   getActiveEvents: () => invoke<PatternEvent[]>('get_active_events'),
   getActiveSingleBars: () => invoke<SingleBarEvent[]>('get_active_single_bars'),
   getActivePrecloseSignals: () => invoke<PrecloseSignal[]>('get_active_preclose_signals'),

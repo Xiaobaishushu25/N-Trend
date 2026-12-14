@@ -1,5 +1,5 @@
 /** New fixed-one-lot review API; mirrors n-protocol/src/review.rs. */
-import type { SignalQualityDto, ReviewScoreDto } from '../types'
+import type { EnergyRegime, SignalQualityDto, ReviewScoreDto } from '../types'
 
 export type ReviewScoreMetric = 'old' | 'quality_v1' | 'morphology_v1' | 'quality_v2' | 'morphology_v2' | 'a_score' | 'b_score' | 'v3_clean'
 export interface ReviewSession { start: string; end: string }
@@ -27,6 +27,7 @@ export interface ReviewBucket { label: string; min: number; max: number }
 export interface ReviewTimeBucket { label: string; start: string; end: string }
 export interface ReviewAggregateRequest { snapshot_id: string; dimensions: string[]; score_buckets?: ReviewBucket[]; time_buckets?: ReviewTimeBucket[] }
 export interface ReviewSummary {
+  energy_regime?: EnergyRegime | null
   event_id: number; result_version: string; family_id: number; family_size: number
   symbol: string; direction: string; level: string; grade: string; warning_ts: string
   entry_ts: string | null; exit_ts: string | null; state: string; exit_reason: string | null; terminal_reason: string | null

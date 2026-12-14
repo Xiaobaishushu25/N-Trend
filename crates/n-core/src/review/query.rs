@@ -326,7 +326,9 @@ pub(crate) fn selection(q: &ReviewQuery) -> (String, Vec<sea_orm::Value>) {
     } else {
         format!("{column_expr} IS NULL,")
     };
-    (format!("SELECT r.summary_json FROM review_current r WHERE {} ORDER BY {null_order}{column_expr} {order},r.event_id DESC",conditions.join(" AND ")),values)
+    (format!("SELECT r.summary_json, e.snapshot_json FROM review_current r
+              LEFT JOIN energy_regime_observations e USING(event_id,symbol,direction,warning_ts)
+              WHERE {} ORDER BY {null_order}{column_expr} {order},r.event_id DESC",conditions.join(" AND ")),values)
 }
 
 impl ReviewEngine {
@@ -356,21 +358,25 @@ impl ReviewEngine {
             return Ok(cached);
         }
         let (select, values) = selection(&q);
-        let payloads: Vec<String> = tx
+        let payloads: Vec<(String, Option<String>)> = tx
             .query_all(sql(&select, values))
             .await?
             .into_iter()
-            .map(|r| r.try_get("", "summary_json"))
-            .collect::<Result<_, _>>()?;
+            .map(|r| Ok((r.try_get("", "summary_json")?, r.try_get("", "snapshot_json")?)))
+            .collect::<Result<_>>()?;
         tx.commit().await?;
         let limit = q.page_size.unwrap_or(100);
         let owner = owner.to_string();
-        let payloads_bytes: usize = payloads.iter().map(|s| s.len()).sum();
+        let payloads_bytes: usize = payloads.iter().map(|(s,e)| s.len() + e.as_ref().map_or(0, String::len)).sum();
         let snapshot = tokio::task::spawn_blocking(move || -> Result<Snapshot> {
             let mut rows: Vec<ReviewSummary> = payloads
                 .iter()
-                .map(|s| serde_json::from_str(s))
-                .collect::<Result<_, _>>()?;
+                .map(|(s, e)| {
+                    let mut row: ReviewSummary = serde_json::from_str(s)?;
+                    row.energy_regime = e.as_deref().and_then(|v| serde_json::from_str(v).ok());
+                    Ok(row)
+                })
+                .collect::<Result<_>>()?;
             let raw_count = rows.len();
             let deduplicated_count = rows.iter().filter(|s| s.family_id == s.event_id).count();
             if q.filters.sample_scope.as_deref() != Some("all") {

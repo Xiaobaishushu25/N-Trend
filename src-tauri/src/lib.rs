@@ -228,6 +228,7 @@ pub fn run() {
             commands::archive_manual_level,
             commands::delete_manual_level,
             commands::get_manual_level_events,
+            commands::get_latest_energy,
             commands::get_active_events,
             commands::get_active_single_bars,
             commands::refresh_data_now,

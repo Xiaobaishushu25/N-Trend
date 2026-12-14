@@ -91,6 +91,7 @@ pub fn build_router(ctx: Arc<ServerContext>) -> Router {
         .route("/quotes", get(quotes::get_market_snapshot))
         // 信号与复盘
         .route("/signals/active", get(signals::get_active_events))
+        .route("/signals/energy-latest", get(signals::get_latest_energy))
         .route(
             "/signals/active-single-bars",
             get(signals::get_active_single_bars),
