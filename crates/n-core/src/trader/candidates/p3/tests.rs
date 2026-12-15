@@ -471,7 +471,7 @@ fn frozen_v1_definitions_keep_their_floor_and_fixed_rr_after_roundtrip() {
     altered_old.parameters["min_net_rr"] = json!(0.8);
     assert!(registry.validate(&altered_old).is_err());
     let mut unknown = current;
-    unknown.code_version = "6".into();
+    unknown.code_version = "7".into();
     assert!(registry.validate(&unknown).is_err());
     for bad in [0., -0.1, f64::NAN, f64::INFINITY] {
         let mut params = parameters();
@@ -481,10 +481,13 @@ fn frozen_v1_definitions_keep_their_floor_and_fixed_rr_after_roundtrip() {
 }
 
 #[test]
-fn v5_preset_and_registry_enforce_new_admission_and_single_lot_fixed_exit() {
+fn v6_preset_and_registry_keep_v5_admission_and_single_lot() {
     let registry = StrategyRegistry::default();
     let d: StrategyDefinition = serde_json::from_value(preset()["definition"].clone()).unwrap();
-    assert_eq!(d.code_version, V5);
+    assert_eq!(d.code_version, V6);
+    let v5 = definition_v5(P3Parameters::reference_snapshot());
+    registry.validate(&v5).unwrap();
+    assert_eq!(d.parameters, v5.parameters);
     assert_eq!(d.parameters["max_lots"], 1);
     assert_eq!(d.parameters["exit_mode"], "fixed_s1");
     assert_eq!(d.parameters["min_net_rr"], 0.6);

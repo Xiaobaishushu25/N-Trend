@@ -253,6 +253,28 @@ impl Parameters {
             .any(|(cut, reopen)| now >= *cut && now < *reopen)
             .then_some("filtered_weekend_window")
     }
+    /// Once P2 has actually closed, its shadow no longer receives holding
+    /// events. Reconstruct the original time and calendar limits at S1.
+    pub(super) fn shadow_deadline(&self, instrument: &str, opened: i64) -> Option<i64> {
+        let session = SessionCalendar::get(instrument);
+        let first = parse_time(&observation_bucket(opened, instrument)).ok()?;
+        let horizon = (first..=first + 35 * 86400)
+            .step_by(900)
+            .filter(|end| super::shadow_market::is_session_bar(&session, *end))
+            .nth(TIME_HORIZON_BARS - 1);
+        let holidays = self.calendar.windows.iter().filter_map(|window| {
+            (opened < parse_time(&window.reopen).ok()?)
+                .then(|| parse_time(&window.flat_at).ok())
+                .flatten()
+        });
+        self.weekend_windows(instrument, opened + 7 * 86400, DEFAULT_WEEKEND_LEAD_SECONDS)
+            .into_iter()
+            .filter_map(|(cutoff, reopen)| (opened < reopen).then_some(cutoff))
+            .chain(holidays)
+            .chain(horizon)
+            .min()
+    }
+
     fn flat_reason(
         &self,
         symbol: &str,

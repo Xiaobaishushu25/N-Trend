@@ -53,6 +53,7 @@ import StrategyComparisonPanel from '../components/StrategyComparisonPanel.vue'
 import RetracementShadowPanel from '../components/RetracementShadowPanel.vue'
 import P3RunnerComparisonPanel from '../components/P3RunnerComparisonPanel.vue'
 import P3V4ComparisonPanel from '../components/P3V4ComparisonPanel.vue'
+import P2AkComparisonPanel from '../components/P2AkComparisonPanel.vue'
 import P3StallComparisonPanel from '../components/P3StallComparisonPanel.vue'
 import TradePnlCalendarPopover from '../components/TradePnlCalendarPopover.vue'
 import StrategyRevisionPanel from '../components/StrategyRevisionPanel.vue'
@@ -642,6 +643,14 @@ function onCardHeadClick(event: MouseEvent, toggle: () => void) {
   toggle()
 }
 
+function akStatus(managed: LiveManagedPosition) {
+  const status = trader.strategyComparison?.p3_ak?.[managed.id]
+  if (status === 'late') return '5 分钟行情延迟，沿用现有保护价'
+  if (status === 'protected') return '5 分钟 AK 保护中'
+  if (status === 'waiting') return '保留原止损，等待首根反向 5 分钟 K'
+  return ''
+}
+
 function positionPriceMetrics(managed: LiveManagedPosition) {
   const isLong = managed.direction === 'up'
   const stopDelta = isLong
@@ -1063,7 +1072,7 @@ function getNoteTooltip(note?: string | null): string {
       s1_lock: '【S1 锁盈保护离场】持仓触及结构目标后未立即全平，按比例锁定部分浮盈；随后行情回撤触及锁盈线时全平兑现。',
       target_s1: '【结构阻力位止盈】行情冲刺触及前高/前低或战略结构位 S1，完成既定目标，全平获利了结。',
       no_follow_stop: '【软无跟随紧止损】开仓满5根15m K线最大浮盈不足0.5R后，已将止损收紧至-0.60R；行情触及该收紧止损线，控损离场。',
-      ak_stop: '【反向 K 线保护退出】+1R 前的首根完整反向 15m K 收紧了止损，价格触及该保护线后全平。',
+      ak_stop: '【反向 K 线保护退出】价格触及反向 K 线保护价后全平。P3 V6 采用开盘快速到 S1 后的 5 分钟 AK，P4 V3 采用 +1R 前的 15 分钟 AK。',
       no_follow: '【动能衰竭离场】开仓后持有满5根K线但最大浮盈依然小于0.5R，显示突破缺乏跟进动能、走势停滞，主动平仓微利或微损离场，释放资金槽位。',
       time_exit: '【时间窗口离场】持仓达到策略设定的时间周期上限（60根K线），强制退出，防范陷入无序震荡。',
       pre_close: '【日盘收盘避险】临近日盘收盘，主动平仓离场，规避休市期间外部市场异动带来的跳空风险。',
@@ -1165,7 +1174,7 @@ function exitReasonBadge(reason: string) {
     case 'no_follow_stop':
       return { text: '🛡️ 软无跟随止损', type: 'warning' as const, tip: '第5根K线浮盈不足0.5R后已收紧止损至-0.60R，触发控损平仓' }
     case 'ak_stop':
-      return { text: '反向 K 线保护退出', type: 'warning' as const, tip: '触及首根反向 15m K 设置的保护价后全平' }
+      return { text: '反向 K 线保护退出', type: 'warning' as const, tip: '触及反向 K 线保护价后全平，P3 V6 采用 5 分钟线，P4 V3 采用 15 分钟线' }
     case 'no_follow':
       return { text: '⚠️ 无跟随出场', type: 'warning' as const, tip: '入场第 5 根 K 线浮盈不足 0.5R 提前离场' }
     case 'time_exit':
@@ -1886,6 +1895,8 @@ async function handleOverviewJumpInstance(instanceId: string) {
       <template v-else>
       <section v-if="trader.activeTab === 'comparison'" class="tab-pane">
         <RetracementShadowPanel />
+        <P2AkComparisonPanel v-if="trader.strategyComparison?.p2_ak"
+          :comparison="trader.strategyComparison.p2_ak" />
         <template v-if="trader.currentStrategy?.strategy_id === 'n_p3_v1'">
           <P3V4ComparisonPanel v-if="trader.strategyComparison?.p3_v4"
             :comparison="trader.strategyComparison.p3_v4" />
@@ -2108,12 +2119,12 @@ async function handleOverviewJumpInstance(instanceId: string) {
                     逐笔 {{ pos.open_profit >= 0 ? '+' : '' }}{{ pos.open_profit.toFixed(2) }}
                   </span>
                   <span v-if="pos.managed" class="flow-sub-meta font-num">
-                    {{ positionPriceMetrics(pos.managed).stopDeltaText }} · {{ pos.managed.lot1_closed ? (pos.managed.trailing_grade > 1 ? '连续追踪 · 最高浮盈回撤0.8R' : '成本线保本 · 1.6R起连续追踪') : '初始硬止损' }}
+                    {{ positionPriceMetrics(pos.managed).stopDeltaText }} · {{ akStatus(pos.managed) || (pos.managed.lot1_closed ? (pos.managed.trailing_grade > 1 ? '连续追踪 · 最高浮盈回撤0.8R' : '成本线保本 · 1.6R起连续追踪') : '初始硬止损') }}
                   </span>
                 </div>
                 <div class="flow-arrow">➔</div>
                 <div class="flow-cell">
-                  <span class="cell-label">{{ pos.managed ? '形态第一目标位' : '占用保证金 (元)' }}</span>
+                  <span class="cell-label">{{ pos.managed ? (akStatus(pos.managed) ? '已触及 S1 · 固定止盈暂停' : '形态第一目标位') : '占用保证金 (元)' }}</span>
                   <span class="cell-val font-num">
                     {{ pos.managed ? fmtPrice(pos.managed.target_price) : (pos.margin != null ? Number(pos.margin).toLocaleString('zh-CN', { minimumFractionDigits: 2 }) : '0.00') }}
                   </span>

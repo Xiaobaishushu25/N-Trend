@@ -12,6 +12,7 @@ pub const ID: &str = "n_p3_v1";
 pub const VERSION: &str = "3";
 pub const V4: &str = "4";
 pub const V5: &str = "5";
+pub const V6: &str = "6";
 const PREVIOUS_VERSION: &str = "2";
 const ATR_FLOOR_VERSION: &str = "1";
 const MAX_TARGET_ATR: f64 = 3.5;
@@ -112,7 +113,7 @@ impl P3Strategy {
         if version != ATR_FLOOR_VERSION {
             base = base.without_atr_floor();
         }
-        if version == V5 {
+        if matches!(version, V5 | V6) {
             base = base.with_grade_ab().with_min_s1_atr_pct(0.003)?;
         }
         Ok(Self {
@@ -120,7 +121,7 @@ impl P3Strategy {
             budget: p.budget()?,
             exit_mode: p.exit_mode,
             entry_cutoffs: p.entry_cutoffs,
-            max_target_atr: matches!(version, VERSION | V4 | V5).then_some(MAX_TARGET_ATR),
+            max_target_atr: matches!(version, VERSION | V4 | V5 | V6).then_some(MAX_TARGET_ATR),
         })
     }
     #[cfg(test)]
@@ -367,15 +368,22 @@ pub fn definition_v5(mut parameters: P3Parameters) -> StrategyDefinition {
     }
 }
 
+pub fn definition_v6(parameters: P3Parameters) -> StrategyDefinition {
+    StrategyDefinition {
+        code_version: V6.into(),
+        ..definition_v5(parameters)
+    }
+}
+
 fn validate_version_parameters(version: &str, parameters: &P3Parameters) -> Result<()> {
     ensure!(
-        !matches!(version, V4 | V5)
+        !matches!(version, V4 | V5 | V6)
             || (parameters.max_lots == 1 && parameters.exit_mode == ExitMode::FixedS1),
-        "P3 V4/V5 固定最多一手，到目标全平"
+        "P3 V4/V5/V6 固定最多一手，使用单手退出"
     );
     ensure!(
-        version != V5 || (parameters.min_net_rr - 0.6).abs() < 1e-12,
-        "P3 V5 的净盈亏比门槛固定为0.6"
+        !matches!(version, V5 | V6) || (parameters.min_net_rr - 0.6).abs() < 1e-12,
+        "P3 V5/V6 的净盈亏比门槛固定为0.6"
     );
     Ok(())
 }
@@ -403,7 +411,7 @@ pub fn validate_definition(d: &StrategyDefinition) -> Result<()> {
     }
     if d.strategy_id == ID {
         ensure!(
-            [ATR_FLOOR_VERSION, PREVIOUS_VERSION, VERSION, V4, V5]
+            [ATR_FLOOR_VERSION, PREVIOUS_VERSION, VERSION, V4, V5, V6]
                 .contains(&d.code_version.as_str())
                 && d.exit_policy == EXIT
                 && d.sizing_policy == SIZING,
@@ -422,7 +430,7 @@ pub fn validate_definition(d: &StrategyDefinition) -> Result<()> {
     Ok(())
 }
 pub fn register(r: &mut StrategyRegistry) {
-    for version in [ATR_FLOOR_VERSION, PREVIOUS_VERSION, VERSION, V4, V5] {
+    for version in [ATR_FLOOR_VERSION, PREVIOUS_VERSION, VERSION, V4, V5, V6] {
         r.register_strategy(ID, version, move |p| {
             Ok(Box::new(P3Strategy::for_version(
                 serde_json::from_value(p.clone())?,
@@ -434,7 +442,7 @@ pub fn register(r: &mut StrategyRegistry) {
     r.register_exit(EXIT, Arc::new(P3Exit));
 }
 pub fn preset() -> Value {
-    json!({"label":"P3 V5 · A/B级 + S1 ATR20%≥0.30% + 净RR≥0.6","definition":definition_v5(P3Parameters::reference_snapshot())})
+    json!({"label":"P3 V6 · A/B级 + 开盘快速触及 S1 后 5m AK","definition":definition_v6(P3Parameters::reference_snapshot())})
 }
 
 #[cfg(test)]

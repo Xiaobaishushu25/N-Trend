@@ -427,10 +427,14 @@ fn spawn_execution_contract_history(ctx: Arc<ServerContext>) {
             let now = chrono::Utc::now().timestamp();
             let mut subscriptions = BTreeMap::<String, Vec<Arc<ExecutionEngine>>>::new();
             let mut history_due = BTreeSet::new();
+            let mut five_minute = BTreeSet::new();
             for engine in engines {
                 history_due.extend(engine.p3_shadow_history_due(now).await);
                 let mut symbols = engine.p3_shadow_history_symbols().await;
                 symbols.extend(engine.p4_ak_history_symbols().await);
+                let ak = engine.target_ak_history_symbols().await;
+                five_minute.extend(ak.iter().cloned());
+                symbols.extend(ak);
                 for symbol in symbols {
                     subscriptions
                         .entry(symbol)
@@ -441,12 +445,13 @@ fn spawn_execution_contract_history(ctx: Arc<ServerContext>) {
             history.retain(|symbol, _| subscriptions.contains_key(symbol));
             retry_at.retain(|symbol, _| subscriptions.contains_key(symbol));
 
-            let bucket = now - now.rem_euclid(900);
-            let before_close = chrono::DateTime::from_timestamp(bucket - 1, 0)
-                .unwrap()
-                .with_timezone(&shanghai)
-                .naive_local();
             for (symbol, watchers) in subscriptions {
+                let needs_ak = five_minute.contains(&symbol);
+                let bucket = now - now.rem_euclid(if needs_ak { 300 } else { 900 });
+                let before_close = chrono::DateTime::from_timestamp(bucket - 1, 0)
+                    .unwrap()
+                    .with_timezone(&shanghai)
+                    .naive_local();
                 let instrument = symbol
                     .split_once('.')
                     .map_or(symbol.as_str(), |(_, code)| code);
@@ -463,7 +468,14 @@ fn spawn_execution_contract_history(ctx: Arc<ServerContext>) {
                 {
                     retry_at.insert(symbol.clone(), Instant::now() + Duration::from_secs(10));
                     let fetch = ctx.services.data_source.fetch_tq_minute(&symbol, "5m", 240);
-                    if let Ok(Ok(raw)) = tokio::time::timeout(Duration::from_secs(5), fetch).await {
+                    if let Ok(Ok(mut raw)) =
+                        tokio::time::timeout(Duration::from_secs(5), fetch).await
+                    {
+                        // Cache only bars that were complete when this request started.
+                        raw.retain(|bar| {
+                            n_core::trader::candidates::parse_time(&bar.datetime)
+                                .is_ok_and(|end| end <= now)
+                        });
                         let latest = raw.last().and_then(|bar| {
                             n_core::trader::candidates::parse_time(&bar.datetime).ok()
                         });
@@ -476,6 +488,11 @@ fn spawn_execution_contract_history(ctx: Arc<ServerContext>) {
                     .get(&symbol)
                     .map_or(&[][..], |(_, bars)| bars.as_slice());
                 for engine in watchers {
+                    if needs_ak {
+                        if let Err(error) = engine.on_target_ak_history(&symbol, bars).await {
+                            tracing::warn!(%symbol, %error, "S1 反向 5 分钟 K 线保护处理失败");
+                        }
+                    }
                     if let Err(error) = engine.on_p3_shadow_history(&symbol, bars).await {
                         tracing::warn!(%symbol, %error, "P3影子收盘行情保存失败");
                     }

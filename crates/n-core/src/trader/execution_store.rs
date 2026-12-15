@@ -155,7 +155,7 @@ macro_rules! state_fields {
         $apply!(scalar: definition, active_config, paused, strategy_error,
             time_normalization_version, last_ref, account, trading_day, loss_r,
             comparison, p3_runner);
-        $apply!(scalar_default: p3_stall, shadow_gap_since, shadow_market_checkpoint);
+        $apply!(scalar_default: p3_stall, target_ak, shadow_gap_since, shadow_market_checkpoint);
         $apply!(map: strategy_states, strategy_bars, conditions, positions, closes,
             trade_times, fill_links, settlement_days, entry_timeouts, entry_stops, last_bars, overnight_snapshots, entry_funding_waits,
             quote_sequences, entry_trigger_sequences, symbol_slots, symbol_release_after,

@@ -43,6 +43,8 @@ pub use execution_retracement_shadow::RetracementExecution;
 mod execution_trade_time;
 #[path = "p3_stall.rs"]
 mod p3_stall;
+#[path = "target_ak.rs"]
+mod target_ak;
 #[path = "strategy_runtime.rs"]
 mod strategy_runtime;
 pub use execution_trade_time::normalize_archive as normalize_execution_archive;
@@ -889,6 +891,10 @@ fn p3_runner_is_empty(book: &Versioned<super::p3_comparison::P3RunnerBook>) -> b
     book.is_empty()
 }
 
+fn target_ak_is_empty(book: &Versioned<target_ak::Book>) -> bool {
+    book.is_empty()
+}
+
 fn p3_stall_is_empty(book: &Versioned<p3_stall::P3StallBook>) -> bool {
     book.is_empty()
 }
@@ -957,6 +963,10 @@ struct ExecutionState {
     p3_runner: Versioned<super::p3_comparison::P3RunnerBook>,
     #[serde(skip_serializing_if = "p3_stall_is_empty")]
     p3_stall: Versioned<p3_stall::P3StallBook>,
+    #[serde(skip_serializing_if = "target_ak_is_empty")]
+    target_ak: Versioned<target_ak::Book>,
+    #[serde(skip)]
+    ak_market: target_ak::Market,
     #[serde(skip)]
     entry_funds: Option<EntryFunds>,
     #[serde(skip)]
@@ -1148,7 +1158,8 @@ impl ExecutionState {
     }
 
     fn has_quote_shadows(&self) -> bool {
-        !self.p3_runner.contracts().is_empty()
+        self.target_ak.contracts().next().is_some()
+            || !self.p3_runner.contracts().is_empty()
             || !self.comparison.contracts().is_empty()
             || !self.p3_stall_history_symbols().is_empty()
     }
@@ -1158,6 +1169,7 @@ impl ExecutionState {
         reason: &'static str,
         gap: &super::shadow_market::QuoteGap<'_>,
     ) {
+        self.interrupt_target_ak(reason, gap);
         self.comparison.mark_gap(gap);
         self.p3_runner.invalidate_gap(reason, gap);
         self.p3_stall.interrupt_gap(&self.positions, reason, gap);
@@ -1944,6 +1956,20 @@ impl ExecutionEngine {
 
     fn comparison_summary_for_state(state: &ExecutionState) -> serde_json::Value {
         let mut summary = state.comparison.summary();
+        if !state.target_ak.is_empty() {
+            let live: std::collections::BTreeMap<_, _> = state
+                .positions
+                .iter()
+                .filter(|(_, p)| !p.is_closed)
+                .filter_map(|(id, _)| state.target_ak.live_status(id).map(|status| (id, status)))
+                .collect();
+            if !live.is_empty() {
+                summary["p3_ak"] = serde_json::json!(live);
+            }
+        }
+        if state.definition.strategy_id == super::candidates::P2 || state.target_ak.has_shadows() {
+            summary["p2_ak"] = state.target_ak.summary(&state.history);
+        }
         if state.definition.strategy_id == super::candidates::p3::ID || !state.p3_runner.is_empty()
         {
             summary["p3_runner"] = state.p3_runner.summary(state.p3_runner_eligible());
@@ -1972,6 +1998,7 @@ impl ExecutionEngine {
     pub async fn comparison_details(&self) -> serde_json::Value {
         let state = self.state.lock().await;
         serde_json::json!({"active_and_aggregate": &state.comparison, "p3_runner": &state.p3_runner,
+            "target_ak": &state.target_ak, "p2_ak": state.target_ak.summary(&state.history),
             "p3_stall": state.p3_stall_summary(), "p3_stall_observations": &state.p3_stall,
             "p3_v4": Self::p3_v4_summary(&state),
             "archive_file":self.state_path.as_ref().map(|p|p.with_file_name("strategy_comparison.jsonl")),
@@ -3667,6 +3694,7 @@ impl ExecutionEngine {
                     .map(|p| p.instrument_id.clone()),
             )
             .chain(s.comparison.contracts())
+            .chain(s.target_ak.contracts().map(str::to_owned))
             .chain(s.p3_runner.contracts().into_iter().map(str::to_owned))
             .collect::<std::collections::BTreeSet<_>>()
             .into_iter()
@@ -4128,6 +4156,7 @@ impl ExecutionEngine {
             s.quote_observations_dirty |= s.p3_runner.modify(|r| r.on_quote(quote, now));
         }
         s.quote_observations_dirty |= s.on_p3_stall_quotes(&quotes, now);
+        must_persist |= s.advance_ak_shadows(&quotes, now);
         // Normal quote batches commit ordinary observations at batch end.
         // A counter update has no such batch, so save any changes here.
         s.quote_observations_dirty |= slots_changed || comparison_changed;
@@ -4390,11 +4419,11 @@ impl ExecutionEngine {
             }
             let open_pos = s.positions.get(&cond.id).cloned().filter(|p| !p.is_closed);
             let definition = cond.frozen.as_ref().map(|f| &f.definition);
-            let managed_ak_stop = definition
-                .is_some_and(|d| d.exit_policy == super::candidates::p4::AK_EXIT)
-                && open_pos.as_ref().is_some_and(|p| {
-                    p.current_stop_price.is_finite() && p.current_stop_price > 0.0
-                });
+            let managed_ak_stop = s.target_ak.tightened_live(&cond.id)
+                || definition.is_some_and(|d| d.exit_policy == super::candidates::p4::AK_EXIT)
+                    && open_pos.as_ref().is_some_and(|p| {
+                        p.current_stop_price.is_finite() && p.current_stop_price > 0.0
+                    });
             if entry_started && exposed && stop_hit && !managed_ak_stop {
                 must_persist |= Self::latch_exit(s, &cond.id, "stop", cond.stop_price, true);
             }
@@ -4486,6 +4515,14 @@ impl ExecutionEngine {
                     s.quote_observations_dirty |= pos.trailing_grade < 2;
                     pos.trailing_grade = pos.trailing_grade.max(2);
                 }
+                if let Some(def) = definition {
+                    let target = update.close.as_ref().is_some_and(|(r, _)| r == "target_s1");
+                    let (hold, started) = s.observe_target_ak(&pos, def, &q, new_quote, target);
+                    must_persist |= started;
+                    if hold {
+                        update.close = None;
+                    }
+                }
                 if let Some((reason, volume)) = update.close {
                     let first_exit = !s.closes.contains_key(&cond.id);
                     must_persist |= Self::latch_exit_quantity(
@@ -4532,6 +4569,13 @@ impl ExecutionEngine {
                 // Neither live execution nor the time-dependent shadow policies
                 // can consume this book at the current decision time.
                 state.comparison.mark_quote_gap_for(Some(quote));
+                state.interrupt_target_ak(
+                    "quote_gap",
+                    &super::shadow_market::QuoteGap::Dropped(&HashMap::from([(
+                        quote.instrument_id.to_ascii_uppercase(),
+                        quote.timestamp,
+                    )])),
+                );
                 state
                     .p3_runner
                     .invalidate_active_for("quote_gap", Some(quote));
@@ -4564,6 +4608,9 @@ impl ExecutionEngine {
         let sign = if pos.direction == "up" { 1.0 } else { -1.0 };
         if pos.current_stop_price <= 0.0 || (quote.last - pos.current_stop_price) * sign > 0.0 {
             return None;
+        }
+        if state.target_ak.tightened_live(&pos.id) {
+            return Some(p4::AK_STOP);
         }
         if let Some(d) = definition.filter(|d| d.exit_policy == p4::AK_EXIT) {
             Some(p4::stop_reason(

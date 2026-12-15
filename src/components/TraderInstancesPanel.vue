@@ -356,16 +356,21 @@ const isP3 = computed(() => strategy.value?.strategy_id === 'n_p3_v1')
 const isP4 = computed(() => strategy.value?.strategy_id === 'n_p4_v1')
 const isP4V3 = computed(() => isP4.value && strategy.value?.code_version === '3')
 const isBudgeted = computed(() => isP3.value || isP4.value)
-const isP3V4 = computed(() => isP3.value && strategy.value?.code_version === '4')
-function lockP3V4Parameters() {
-  if (!isP3V4.value) return
+const isP3Single = computed(() => isP3.value && ['4', '5', '6'].includes(strategy.value?.code_version || ''))
+const isP3FixedRr = computed(() => isP3.value && ['5', '6'].includes(strategy.value?.code_version || ''))
+const isP3V6 = computed(() => isP3.value && strategy.value?.code_version === '6')
+function singleLotParameters(params: Record<string, unknown>) {
+  return { ...params, max_lots: 1, exit_mode: 'fixed_s1', ...(isP3FixedRr.value ? { min_net_rr: 0.6 } : {}) }
+}
+function lockP3SingleParameters() {
+  if (!isP3Single.value) return
   try {
     const next = JSON.parse(parameters.value)
-    parameters.value = JSON.stringify({ ...next, max_lots: 1, exit_mode: 'fixed_s1' }, null, 2)
+    parameters.value = JSON.stringify(singleLotParameters(next), null, 2)
   } catch { setDialogError('请先修正策略参数中的 JSON。') }
 }
 function onStrategyVersionChanged() {
-  lockP3V4Parameters()
+  lockP3SingleParameters()
   if (!strategy.value || !isP4.value) return
   strategy.value.exit_policy = isP4V3.value ? 'p4_fixed_s1_ak_exit_v1' : 'p4_exit_v1'
   if (!isP4V3.value) return
@@ -696,8 +701,8 @@ async function save() {
       ...strategy.value,
       parameters: JSON.parse(parameters.value),
     }
-    if (isP3V4.value) {
-      next.parameters = { ...next.parameters, max_lots: 1, exit_mode: 'fixed_s1' }
+    if (isP3Single.value) {
+      next.parameters = singleLotParameters(next.parameters)
     }
     // One operation commits module selection and execution parameters together.
     await trader.instanceAction({
@@ -1533,7 +1538,7 @@ watch(
                 </select>
               </div>
               <p v-if="createPreset === 'n_p4_v1'" class="field-hint">P4 V3 固定一手，默认风险预算 600 元。到原生 S1 全平，+1R 前的首根完整反向 15m K 可收紧一次止损。</p>
-              <p v-else-if="createPreset === 'n_p3_v1'" class="field-hint">P3 按 600 元含成本预算开 0～2 手，默认 S1 净盈亏比门槛 1.0，保留摩擦限制并取消 ATR 下限。创建后可调整门槛与退出模式。</p>
+              <p v-else-if="createPreset === 'n_p3_v1'" class="field-hint">P3 V6 按 600 元含成本预算最多开一手。沿用 V5 准入，符合开盘快速到价条件时转入 5 分钟 AK 保护。</p>
               <p v-else-if="createPreset === 'n_p2_v2'" class="field-hint">P2 V2 准入门槛评分为 2.5（原版 P2 为 3.0），其余固定一手、10 tick 最小风险与 ATR 过滤规则保持一致。</p>
               <p v-else-if="createPreset" class="field-hint">候选策略使用固定一手、10 tick 最小风险和半自动模式。创建后请核对费用与日历；六品种 B5 固定交易 EG、PP、PVC、JD、SR、CJ。</p>
 
@@ -1679,7 +1684,9 @@ watch(
                   </select>
                   <span v-if="isP4V3" class="field-hint">P4 V3：原生 S1 全平与首根反向 K 保护。</span>
                   <span v-else-if="isP4" class="field-hint">P4 V2：S1 锁盈与延迟追踪。</span>
-                  <span v-else-if="isP3V4" class="field-hint">固定最多一手，到目标全平。成交后自动记录两套影子对比。</span>
+                  <span v-else-if="isP3V6" class="field-hint">持仓有利跳空、开盘未达 S1，60 秒内首次触及原生 S1 时暂停固定止盈。完整反向 5 分钟 K 线极值外一跳保护，只收紧。</span>
+                  <span v-else-if="isP3FixedRr" class="field-hint">V5 固定最多一手，净盈亏比门槛 0.6，到目标全平。</span>
+                  <span v-else-if="isP3Single" class="field-hint">固定最多一手，到目标全平。成交后自动记录两套影子对比。</span>
                   <span v-else-if="isP3 && strategy.code_version === '3'" class="field-hint">计划目标距离大于 3.5 ATR 时过滤新开仓信号。</span>
                   <span v-else-if="strategy.strategy_id === 'n_p2' && strategy.code_version === '2'" class="field-hint">P2 V2：准入门槛评分为 2.5（v1 为 3.0）。</span>
                   <span v-else-if="strategy.strategy_id === 'n_p2' && strategy.code_version === '1'" class="field-hint">P2 原版：准入门槛评分为 3.0。</span>
@@ -1796,8 +1803,8 @@ watch(
               <div v-if="isP3" class="form-grid">
                 <div class="form-row">
                   <label class="form-label">P3 出场方式</label>
-                  <select v-model="p3ExitMode" class="form-select" :disabled="isP3V4">
-                    <option value="fixed_s1">模式 A：全部在目标位退出</option>
+                  <select v-model="p3ExitMode" class="form-select" :disabled="isP3Single">
+                    <option value="fixed_s1">{{ isP3V6 ? '固定目标，开盘快速到 S1 转 5 分钟 AK' : '模式 A：全部在目标位退出' }}</option>
                     <option value="hybrid_s1">模式 B：双手首手 S1，余仓保本追踪</option>
                   </select>
                   <span class="field-hint">首个执行止盈取原生 S1 与实际初始 1R 中较远的位置。</span>
@@ -1808,12 +1815,12 @@ watch(
                 </div>
                 <div class="form-row">
                   <label class="form-label">最多开仓手数</label>
-                  <select v-model.number="p3MaxLots" class="form-select" :disabled="isP3V4"><option :value="1">1 手</option><option :value="2">2 手</option></select>
+                  <select v-model.number="p3MaxLots" class="form-select" :disabled="isP3Single"><option :value="1">1 手</option><option :value="2">2 手</option></select>
                 </div>
                   <div class="form-row">
                     <label class="form-label">S1 最低净盈亏比</label>
-                    <input v-model.number="p3MinNetRr" type="number" min="0.01" step="0.01" class="form-input" :disabled="strategy.code_version === '1'" required>
-                    <span class="field-hint">调高通常减少交易。P3 代码版本 1 的门槛固定为 1.0。</span>
+                    <input v-model.number="p3MinNetRr" type="number" min="0.01" step="0.01" class="form-input" :disabled="strategy.code_version === '1' || isP3FixedRr" required>
+                    <span class="field-hint">V1 固定为 1.0，V5 和 V6 固定为 0.6。</span>
                   </div>
               </div>
 
@@ -1824,6 +1831,7 @@ watch(
 
               <p v-if="isB5" class="field-hint">六品种 B5：最近合格 A、不合并摆点、目标成本比≤10%、A 净实体同向；小时不顺向同组同向最多两单，同 A 两次原止损后停试。固定一手，独立生成新预警。</p>
               <p v-else-if="isP4" class="field-hint">固定一手，Grade A/B、S1 ATR20% ≥0.30%、净 RR ≥0.6。已有条件单和持仓由各自冻结的版本管理。</p>
+              <p v-else-if="isP3Single" class="field-hint">最多一手，原生 S1 不足 1R 时仍按实际 1R 全平。修改配置只影响之后的新信号。</p>
               <p v-else-if="isP3" class="field-hint">P3 按含成本风险预算开 0～2 手，入场委托三秒未全成撤销剩余量。双手分批模式确认首手成交后才保护余仓。S1 净盈亏比准入按原生结构计算。修改配置只影响之后的新信号。</p>
               <p v-else-if="isCandidate" class="field-hint">候选策略固定一手、原结构止损和 S1 目标。修改参数仅对保存后产生的新信号生效，已有条件单和持仓保留原版本运行。</p>
             </template>

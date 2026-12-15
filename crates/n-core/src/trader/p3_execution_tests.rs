@@ -10,6 +10,9 @@ use crate::trader::{
 };
 use std::collections::BTreeMap;
 
+#[path = "target_ak_tests.rs"]
+mod target_ak_tests;
+
 #[tokio::test]
 async fn timeout_keeps_confirmed_p3_fills_under_normal_position_management() {
     for (filled, terminal_status, trade_time, market_gap, expected_exit) in [

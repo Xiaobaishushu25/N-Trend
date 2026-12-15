@@ -1422,7 +1422,21 @@ export interface EntryFactorPair {
   estimated_net_delta: number
 }
 
+export interface P2AkLane {
+  count: number
+  active: number
+  invalid: number
+  paired: number
+  better: number
+  worse: number
+  total_delta_r: number
+  mean_delta_r: number | null
+  delta_yuan: number
+}
+
 export interface StrategyComparisonSummary {
+  p2_ak?: { opening: P2AkLane; impulse: P2AkLane; impulse_threshold_r: number }
+  p3_ak?: Record<string, 'waiting' | 'protected' | 'late'>
   p3_runner?: P3RunnerComparison
   p3_stall?: P3StallComparison
   p3_v4?: P3V4Comparison
