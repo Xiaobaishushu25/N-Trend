@@ -263,6 +263,7 @@ pub fn spawn_runtime_tasks(ctx: Arc<ServerContext>, close_scan_mode: CloseScanMo
     crate::quote_route::spawn_route_watch(ctx.clone());
     spawn_entry_factor_history(ctx.clone());
     spawn_execution_contract_history(ctx.clone());
+    spawn_continuation_observer(ctx.clone());
     crate::instance_runtime::spawn(ctx);
 }
 
@@ -365,6 +366,27 @@ fn spawn_entry_factor_history(ctx: Arc<ServerContext>) {
                         .update_entry_factor_history(&symbol.code, &bars)
                         .await;
                     applied.insert(symbol.code, bars);
+                }
+            }
+        }
+    });
+}
+
+fn spawn_continuation_observer(ctx: Arc<ServerContext>) {
+    tokio::spawn(async move {
+        let mut timer = tokio::time::interval(Duration::from_secs(15));
+        timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            timer.tick().await;
+            if ctx.is_shutting_down.load(std::sync::atomic::Ordering::Relaxed) {
+                break;
+            }
+            if let Some(manager) = ctx.instances.get() {
+                let fees = ctx.fee_schedule.read().await.fees.clone();
+                if let Err(error) = n_core::storage::continuation::refresh(
+                    &ctx.db, manager, &ctx.services.data_source, &fees,
+                ).await {
+                    tracing::warn!(%error, "浅回撤观察刷新失败，将自动重试");
                 }
             }
         }

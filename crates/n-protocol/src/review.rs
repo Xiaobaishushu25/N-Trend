@@ -29,6 +29,8 @@ pub struct ReviewFilters {
     pub time_end_inclusive: Option<bool>,
     pub sessions: Vec<ReviewSession>,
     pub sample_scope: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub continuation_group: Option<String>,
     /// 只保留至少有一个策略实例已开仓或持仓的信号。
     /// 前端只需传布尔值；服务端按实例轨迹解析为 `resolved_triggered_ids`。
     pub instance_triggered: bool,
@@ -101,6 +103,113 @@ pub struct ReviewPlan {
     pub rr: Option<f64>,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ContinuationStats {
+    pub group: String,
+    pub environment: String,
+    pub warnings: usize,
+    pub fills: usize,
+    pub excluded: usize,
+    pub waiting: usize,
+    pub missing: usize,
+    pub complete: usize,
+    pub hits: usize,
+    pub sustained: usize,
+    pub before_s1: usize,
+    pub before_s1_hits: usize,
+    pub settled: usize,
+    pub estimated: usize,
+    pub mean_r: Option<f64>,
+    pub median_r: Option<f64>,
+    pub net: Option<f64>,
+    pub without_top3: Option<f64>,
+}
+
+/// Immutable warning features. All distances use warning-time ATR14.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Continuation {
+    pub version: String,
+    pub observed_at: String,
+    pub group: String,
+    pub entry_score: f64,
+    pub reason: Option<String>,
+    pub atr14: Option<f64>,
+    pub a_atr: Option<f64>,
+    pub speed: Option<f64>,
+    pub retracement: Option<f64>,
+    pub b_bars: i64,
+    pub b_atr: Option<f64>,
+    pub space: Option<f64>,
+    pub efficiency: Option<f64>,
+    pub volume_ratio: Option<f64>,
+    pub volatility_ratio: Option<f64>,
+    pub s1: f64,
+    pub entry: f64,
+    pub stop: f64,
+    pub a_bars: i64,
+    pub follow: Option<ContinuationFollow>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ContinuationDecision {
+    pub strategy: String,
+    pub version: String,
+    pub revision: String,
+    pub status: String,
+    pub reason: String,
+    pub net_rr: Option<f64>,
+    pub failures: Vec<String>,
+    pub fill_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ContinuationFollow {
+    pub decisions: BTreeMap<String, ContinuationDecision>,
+    pub trade: Option<ContinuationTrade>,
+    pub window: String,
+    pub missing: Option<String>,
+    pub closes: Vec<ContinuationClose>,
+    pub first_hit: Option<usize>,
+    pub max_extension: Option<f64>,
+    pub eighth: Option<f64>,
+    pub hit_timing: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ContinuationClose {
+    pub ts: String,
+    pub close: f64,
+    pub extension: f64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ContinuationTrade {
+    pub contract: String,
+    pub market_symbol: Option<String>,
+    pub open_ts: String,
+    pub fill: f64,
+    pub at_s1: bool,
+    pub stop: f64,
+    pub volume: i32,
+    pub mfe_r: f64,
+    pub mae_r: f64,
+    pub peak: f64,
+    pub peak_extension: Option<f64>,
+    pub exit_ts: Option<String>,
+    pub exits: Vec<String>,
+    pub risk_cash: Option<f64>,
+    pub gross: Option<f64>,
+    pub fees: Option<f64>,
+    pub fee_source: String,
+    pub net: Option<f64>,
+    pub net_r: Option<f64>,
+    pub included: bool,
+}
+
 /// Observation only. Returns are percentage points, efficiency is a ratio.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EnergyRegime {
@@ -119,6 +228,8 @@ pub struct EnergyRegime {
 pub struct ReviewSummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub energy_regime: Option<EnergyRegime>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub continuation: Option<Continuation>,
     pub event_id: i64,
     pub result_version: String,
     pub family_id: i64,
@@ -209,6 +320,8 @@ pub struct ReviewItemsPage {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReviewQueryResponse {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub continuation_stats: Vec<ContinuationStats>,
     #[serde(flatten)]
     pub page: ReviewItemsPage,
     pub expires_at: String,

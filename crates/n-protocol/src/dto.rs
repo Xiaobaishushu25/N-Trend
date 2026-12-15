@@ -290,6 +290,8 @@ pub struct RefreshStats {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ScanResult {
     #[serde(default)]
+    pub continuation_by_event: std::collections::BTreeMap<i64, crate::review::Continuation>,
+    #[serde(default)]
     pub energy_by_event: std::collections::BTreeMap<i64, crate::review::EnergyRegime>,
     #[serde(default)]
     pub quality_by_event: std::collections::BTreeMap<i64, crate::quality::SignalQualityDto>,

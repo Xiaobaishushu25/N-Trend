@@ -141,6 +141,7 @@ export function publishedQuery(f: RecentOutcomeFilters, size: number): ReviewQue
       time_start_inclusive: f.timeBoundary !== 'left_open_right_closed',
       time_end_inclusive: f.timeBoundary === 'left_open_right_closed',
       sessions: f.hourStart || f.hourEnd ? [{ start: f.hourStart || '00:00', end: f.hourEnd || '23:59' }] : [], sample_scope: f.sampleScope || 'deduplicated',
+      continuation_group: f.continuationGroup ?? undefined,
       instance_triggered: !!f.instanceTriggered,
       triggered_sources: f.triggeredSources ?? [],
       triggered_match_all: !!f.triggeredMatchAll,

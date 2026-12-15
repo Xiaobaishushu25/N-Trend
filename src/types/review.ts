@@ -12,6 +12,7 @@ export interface ReviewFiltersV2 {
   /** 时间范围边界：默认前闭后开；两者同时切换为前开后闭。 */
   time_start_inclusive?: boolean | null; time_end_inclusive?: boolean | null
   sessions?: ReviewSession[]
+  continuation_group?: import('../utils/continuation').ContinuationFilter
   sample_scope?: 'deduplicated' | 'all'
   instance_triggered?: boolean
   triggered_sources?: string[]
@@ -27,6 +28,7 @@ export interface ReviewBucket { label: string; min: number; max: number }
 export interface ReviewTimeBucket { label: string; start: string; end: string }
 export interface ReviewAggregateRequest { snapshot_id: string; dimensions: string[]; score_buckets?: ReviewBucket[]; time_buckets?: ReviewTimeBucket[] }
 export interface ReviewSummary {
+  continuation?: import('../utils/continuation').Continuation | null
   energy_regime?: EnergyRegime | null
   event_id: number; result_version: string; family_id: number; family_size: number
   symbol: string; direction: string; level: string; grade: string; warning_ts: string
@@ -50,6 +52,7 @@ export interface ReviewGroup { key: string[]; statistics: ReviewStatistics }
 export interface ReviewEquityPoint { event_id: number; exit_ts: string; gross_amount: number | null; net_amount: number | null; gross_r: number | null; net_r: number | null }
 export interface ReviewItemsPage { snapshot_id: string; revision: number; total: number; items: ReviewSummary[]; next_cursor: number | null }
 export interface ReviewQueryResponse extends ReviewItemsPage {
+  continuation_stats?: import('../utils/continuation').ContinuationStats[]
   expires_at: string; raw_count: number; deduplicated_count: number; scored: number; unscored: number; overview: ReviewStatistics
   groups: Record<string, ReviewGroup[]>; equity: ReviewEquityPoint[]
 }

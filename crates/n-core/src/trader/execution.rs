@@ -1773,6 +1773,30 @@ impl ExecutionEngine {
             strategy_states: state.strategy_states.0.clone(),
         }
     }
+    /// Read-only contract identity and confirmed charges for the continuation study.
+    pub(crate) async fn continuation_metadata(
+        &self,
+        contract: &str,
+        condition: &str,
+        ids: &[&str],
+    ) -> (Option<String>, Option<i64>) {
+        let fees = self.settlement_projection.read().await.clone();
+        let state = self.state.lock().await;
+        let exchange = state.quotes.get(&contract.to_ascii_uppercase())
+            .map(|q| q.exchange_id.as_str()).filter(|s| !s.is_empty())
+            .or_else(|| state.orders.values()
+                .filter(|o| o.condition_id == condition && o.request.offset == "open")
+                .find_map(|o| o.request.exchange_id.as_deref().filter(|s| !s.is_empty())))
+            .map(str::to_ascii_uppercase);
+        let commission = fees.filter(|p| p.belongs_to(state.account.as_deref())).and_then(|p| {
+            ids.iter().try_fold(0i64, |total, id| {
+                let fee = p.rows.get(*id)?;
+                if fee.status != "confirmed" { return None; }
+                total.checked_add(fee.commission_cents?)
+            })
+        });
+        (exchange, commission)
+    }
     pub async fn list_conditions(&self) -> Vec<ConditionOrder> {
         self.state
             .lock()

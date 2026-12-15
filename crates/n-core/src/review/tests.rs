@@ -1774,6 +1774,50 @@ async fn missing_staged_result_fails_once_without_replacing_published_heads() {
 }
 
 #[tokio::test]
+async fn continuation_forward_only_join_filter_and_revision() {
+    use crate::storage::continuation;
+    use sea_orm::{ConnectionTrait, EntityTrait};
+    let db = db().await;
+    seed(&db, "RB0", 1).await;
+    seed(&db, "MA0", 2).await;
+    let mut e = pattern_events::Entity::find_by_id(1).one(&db).await.unwrap().unwrap();
+    e.state = "pending".into();
+    let c = Continuation { version: "continuation_v1".into(), group:"candidate".into(), ..Default::default() };
+    continuation::save(&db,&e,&c).await.unwrap();
+    let mut different = c.clone();
+    different.group = "regular".into();
+    continuation::save(&db,&e,&different).await.unwrap();
+    assert_eq!(continuation::display(&db,std::slice::from_ref(&e)).await[&1], c);
+    let engine = ReviewEngine::new(db.clone());
+    let j = engine.rebuild(ReviewRebuildRequest::default()).await.unwrap();
+    install_job_calendar(&db, &j.id).await;
+    for _ in 0..3 { engine.worker_step().await.unwrap(); }
+    let mut q = ReviewQuery::default();
+    q.filters.continuation_group = Some("small".into());
+    let snapshot = engine.query("device", q.clone()).await.unwrap();
+    assert_eq!(snapshot.page.total,1);
+    assert_eq!(snapshot.page.items[0].continuation.as_ref(),Some(&c));
+    assert_eq!(snapshot.continuation_stats[0].complete,0);
+    let f = ContinuationFollow {
+        window:"complete".into(),first_hit:Some(3),closes:vec![ContinuationClose::default();8],
+        trade:Some(ContinuationTrade {included:true,net_r:Some(1.2),net:Some(120.),exit_ts:Some("2026-01-05 10:00:00".into()),..Default::default()}),
+        ..Default::default()
+    };
+    db.execute(store::sql("UPDATE continuation_warnings SET follow_json=?",vec![serde_json::to_string(&f).unwrap().into()])).await.unwrap();
+    let fresh = engine.query("device",q).await.unwrap();
+    assert!(fresh.page.revision>snapshot.page.revision);
+    assert_eq!(fresh.continuation_stats[0].complete,1);
+    assert_eq!(fresh.continuation_stats[0].hits,1);
+    assert_eq!(fresh.continuation_stats[0].mean_r,Some(1.2));
+    let row=&fresh.page.items[0];
+    let detail=engine.detail(row.event_id,&row.result_version).await.unwrap();
+    assert_eq!(detail.summary.continuation,row.continuation);
+    assert_eq!(row.continuation.as_ref().unwrap().follow.as_ref(),Some(&f));
+    db.execute_unprepared("UPDATE pattern_events SET created_at='2099-01-01 00:00:00' WHERE id=1").await.unwrap();
+    assert!(continuation::display(&db,&[e]).await.is_empty());
+}
+
+#[tokio::test]
 async fn energy_regime_is_shared_and_published_without_recomputation() {
     use crate::storage::energy_regime;
     use sea_orm::{ConnectionTrait, EntityTrait};

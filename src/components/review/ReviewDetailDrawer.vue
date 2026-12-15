@@ -18,6 +18,7 @@ import { qualityText } from '../../utils/signalQuality'
 import { reviewScoreStatus } from '../../utils/reviewFilters'
 import { costExplanation, excursionText, publishedScore, reviewState } from '../../utils/reviewPresentation'
 import { fmtAmount, fmtNumber, fmtR, pnlTone } from '../../utils/format'
+import ContinuationBadge from '../ContinuationBadge.vue'
 import EnergyRegimeBadge from '../EnergyRegimeBadge.vue'
 import ReviewInstancePanel from './ReviewInstancePanel.vue'
 
@@ -158,6 +159,7 @@ function onShow(value: boolean) {
 
       <div v-if="summary" class="dd-body">
         <EnergyRegimeBadge :symbol="summary.symbol" :snapshot="summary.energy_regime" detailed />
+        <ContinuationBadge v-if="summary.continuation" :snapshot="detail?.summary?.continuation ?? summary.continuation" detailed />
         <n-tabs v-model:value="tab" type="line" size="small" class="dd-tabs">
           <n-tab-pane name="lifecycle" tab="生命周期">
             <n-alert type="info" :show-icon="false" class="mode-alert">

@@ -11,6 +11,7 @@ use sea_orm::{
 use tracing::{info, warn};
 
 pub mod cache_revisions;
+pub mod continuation;
 pub mod energy_regime;
 pub mod entities;
 pub mod outbox;
@@ -419,6 +420,7 @@ pub async fn migrate_with_path(db: &DatabaseConnection, path: Option<&Path>) -> 
     create_v2_tables(db).await?;
     crate::quality::store::ensure(db).await?;
     crate::review::store::ensure(db).await?;
+    continuation::ensure(db).await?;
     db.execute_unprepared(
         "DELETE FROM signal_snapshots WHERE event_id NOT IN (SELECT id FROM pattern_events)",
     )

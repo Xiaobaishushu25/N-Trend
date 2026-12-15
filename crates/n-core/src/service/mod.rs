@@ -66,6 +66,7 @@ pub struct ScanResult {
     pub summary: String,
     pub signals: Vec<pattern_events::Model>,
     pub quality_by_event: HashMap<i64, n_protocol::quality::SignalQualityDto>,
+    pub continuation_by_event: HashMap<i64, n_protocol::review::Continuation>,
     pub energy_by_event: HashMap<i64, n_protocol::review::EnergyRegime>,
     /// 本轮扫描新识别出的预警事件
     pub new_warnings: Vec<pattern_events::Model>,
@@ -5092,6 +5093,7 @@ impl Services {
             .cloned()
             .collect();
         Ok(ScanResult {
+            continuation_by_event: crate::storage::continuation::display(&self.db, &signals).await,
             energy_by_event: crate::storage::energy_regime::display(&self.db, &signals).await,
             summary: format!(
                 "15m 定时兜底完成，检查 {scanned} 个品种，活跃事件 {active_count} 条。"
@@ -5436,6 +5438,7 @@ impl Services {
                 let model = insert_warning_event(&self.db, &sym.code, &bars15, &c).await?;
                 // Keep the read-only factor out of event rebuilds and research replays.
                 crate::storage::energy_regime::observe_live(&self.db, &model).await;
+                crate::storage::continuation::observe_live(&self.db, &model, &bars15[..=c.warning_index]).await;
                 warning_insert_ms += insert_started.elapsed().as_millis();
                 seen.insert(key);
                 events.push(model.clone());
@@ -5643,6 +5646,7 @@ impl Services {
             "[R4C_RESULT] scan result assembled"
         );
         Ok(ScanResult {
+            continuation_by_event: crate::storage::continuation::display(&self.db, &signals).await,
             energy_by_event: crate::storage::energy_regime::display(&self.db, &signals).await,
             quality_by_event,
             scanned,
@@ -7320,6 +7324,7 @@ mod tests {
 
     fn scan_result(scores: &[f64]) -> ScanResult {
         ScanResult {
+            continuation_by_event: HashMap::new(),
             energy_by_event: HashMap::new(),
             quality_by_event: HashMap::new(),
             scanned: 0,

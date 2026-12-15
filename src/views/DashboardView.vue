@@ -46,6 +46,7 @@ import { notify } from '../utils/notify'
 import { reportPerformance } from '../utils/performanceLog'
 import { openSymbolContextMenu } from '../utils/symbolMenu'
 import { usePlatform } from '../utils/platform'
+import ContinuationBadge from '../components/ContinuationBadge.vue'
 import EnergyRegimeBadge from '../components/EnergyRegimeBadge.vue'
 import { isV3MidFavorable, qualityText } from '../utils/signalQuality'
 import ReorderToggle from '../components/ReorderToggle.vue'
@@ -867,6 +868,14 @@ onActivated(startEnergyUpdates)
 onDeactivated(stopEnergyUpdates)
 onBeforeUnmount(stopEnergyUpdates)
 
+const continuationColumn: DataTableColumn<WatchRow> = {
+  title: '延续形态',
+  key: 'continuation',
+  width: 98,
+  align: 'center',
+  render: (r) => r.signal ? h(ContinuationBadge, { snapshot: r.signal.continuation }) : '—',
+}
+
 const energyColumn: DataTableColumn<WatchRow> = {
   title: '预警环境',
   key: 'energy',
@@ -1038,6 +1047,7 @@ const columns: DataTableColumns<WatchRow> = [
       // placeholder,
   },
   energyColumn,
+  continuationColumn,
   {
     title: '启用',
     key: 'enabled',
@@ -1170,7 +1180,7 @@ onBeforeUnmount(() => {
 })
 
 // ── 移动端表格列配置与自定义顺序 ──
-export type MobileColumnKey = 'symbol_info' | 'latest' | 'change' | 'pattern' | 'state' | 'energy' | 'singleBar'
+export type MobileColumnKey = 'symbol_info' | 'latest' | 'change' | 'pattern' | 'state' | 'energy' | 'continuation' | 'singleBar'
 
 const MOBILE_COLUMN_ORDER_KEY = 'ntrend_mobile_col_order_v1'
 const MOBILE_COLUMN_VISIBILITY_KEY = 'ntrend_mobile_col_vis_v1'
@@ -1182,6 +1192,7 @@ const DEFAULT_MOBILE_COLUMN_ORDER: MobileColumnKey[] = [
   'pattern',
   'state',
   'energy',
+  'continuation',
   'singleBar',
 ]
 
@@ -1191,6 +1202,7 @@ const MOBILE_COLUMN_META: Record<MobileColumnKey, { title: string; desc: string 
   change: { title: '涨跌幅', desc: '当日涨跌百分比胶囊' },
   pattern: { title: '形态', desc: 'N字/箱体形态识别信号' },
   state: { title: '状态', desc: '信号触发与时效状态' },
+  continuation: { title: '延续形态', desc: '强趋势浅回撤 V1，仅观察' },
   energy: { title: '预警环境', desc: '预警时冻结的板块环境，仅观察' },
   singleBar: { title: '十字星', desc: '十字星/单K形态识别' },
 }
@@ -1241,6 +1253,7 @@ function loadMobileColumnVisibility(): Record<MobileColumnKey, boolean> {
     pattern: true,
     state: true,
     energy: true,
+    continuation: true,
     singleBar: true,
   }
 }
@@ -1331,6 +1344,7 @@ function resetMobileColumns() {
     pattern: true,
     state: true,
     energy: true,
+    continuation: true,
     singleBar: true,
   }
   message?.success?.('已恢复默认列展现顺序')
@@ -1338,6 +1352,7 @@ function resetMobileColumns() {
 
 const mobileColumnDefs: Record<MobileColumnKey, DataTableColumn<WatchRow>> = {
   energy: energyColumn,
+  continuation: continuationColumn,
   symbol_info: {
     title: '品种',
     key: 'symbol_info',

@@ -107,7 +107,7 @@ export function defaultReviewFilters(): RecentOutcomeFilters {
     scoreMin: null, scoreMax: null, qualityMetric: 'quality_v2', qualityMin: null, qualityMax: null,
     qualityStatus: 'all', timeField: 'warning', timeStart: null, timeEnd: null,
     timeBoundary: 'left_closed_right_open',
-    hourStart: null, hourEnd: null, sortBy: 'time_desc', instanceTriggered: false, triggeredSources: [], triggeredMatchAll: false }
+    hourStart: null, hourEnd: null, continuationGroup: null, sortBy: 'time_desc', instanceTriggered: false, triggeredSources: [], triggeredMatchAll: false }
 }
 export function reviewFilterQuery(f: RecentOutcomeFilters = {}) {
   return {

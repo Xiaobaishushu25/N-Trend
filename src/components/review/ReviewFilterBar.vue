@@ -31,6 +31,14 @@ function isStageStates(states?: string[]): boolean {
   return STAGE_STATE_KEYS.has([...states].sort().join(','))
 }
 
+const continuationOptions = [
+  { label: '已记录形态', value: 'observed' },
+  { label: '候选与对照', value: 'small' },
+  { label: '强趋势浅回撤', value: 'candidate' },
+  { label: '普通小空间', value: 'control' },
+  { label: '常规空间', value: 'regular' },
+  { label: '形态数据不足', value: 'unavailable' },
+]
 const directionOptions = [
   { label: '做多', value: 'up' },
   { label: '做空', value: 'down' },
@@ -191,7 +199,7 @@ const hasFilters = computed(() => {
   const value = filters.value
   const stateFilter = props.hideStageStates && isStageStates(value.states) ? false : value.states?.length
   return !!(
-    value.symbol || value.symbols?.length || value.direction || value.outcome ||
+    value.continuationGroup || value.symbol || value.symbols?.length || value.direction || value.outcome ||
     value.qualityMin != null || value.qualityMax != null ||
     (value.qualityStatus && value.qualityStatus !== 'all') ||
     value.timeStart || value.timeEnd || value.hourStart || value.hourEnd ||
@@ -281,6 +289,15 @@ onBeforeUnmount(() => {
         :options="sortOptions"
         style="width: 96px"
         @update:value="(value) => apply({ sortBy: value })"
+      />
+      <n-select
+        :value="filters.continuationGroup ?? null"
+        size="tiny"
+        placeholder="延续形态"
+        clearable
+        :options="continuationOptions"
+        style="width: 130px"
+        @update:value="(value) => apply({ continuationGroup: value })"
       />
       <div class="scope-switch" title="去重：同族信号仅保留锚点；全量：包含全部重复预警">
         <button

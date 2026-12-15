@@ -116,6 +116,10 @@ pub(crate) fn validate(q: &ReviewQuery) -> Result<()> {
         "unknown time field"
     );
     anyhow::ensure!(
+        f.continuation_group.as_deref().is_none_or(|v| matches!(v, "observed" | "small" | "candidate" | "control" | "regular" | "unavailable")),
+        "unknown continuation group"
+    );
+    anyhow::ensure!(
         ["deduplicated", "all"].contains(&f.sample_scope.as_deref().unwrap_or("deduplicated")),
         "unknown sample scope"
     );
@@ -272,6 +276,16 @@ pub(crate) fn selection(q: &ReviewQuery) -> (String, Vec<sea_orm::Value>) {
             }
         }
     }
+    if let Some(group) = &f.continuation_group {
+        match group.as_str() {
+            "observed" => conditions.push("c.event_id IS NOT NULL".into()),
+            "small" => conditions.push("json_extract(c.observation,'$.group') IN ('candidate','control')".into()),
+            _ => {
+                conditions.push("json_extract(c.observation,'$.group')=?".into());
+                values.push(group.clone().into());
+            }
+        }
+    }
     let score_column = score_expr(metric);
     for (value, op) in [(f.score_min, ">="), (f.score_max, "<=")] {
         if let Some(v) = value {
@@ -326,7 +340,8 @@ pub(crate) fn selection(q: &ReviewQuery) -> (String, Vec<sea_orm::Value>) {
     } else {
         format!("{column_expr} IS NULL,")
     };
-    (format!("SELECT r.summary_json, e.snapshot_json FROM review_current r
+    (format!("SELECT r.summary_json, e.snapshot_json, c.observation FROM review_current r
+              LEFT JOIN continuation_live_v1 c USING(event_id,symbol,direction,warning_ts)
               LEFT JOIN energy_regime_observations e USING(event_id,symbol,direction,warning_ts)
               WHERE {} ORDER BY {null_order}{column_expr} {order},r.event_id DESC",conditions.join(" AND ")),values)
 }
@@ -358,21 +373,22 @@ impl ReviewEngine {
             return Ok(cached);
         }
         let (select, values) = selection(&q);
-        let payloads: Vec<(String, Option<String>)> = tx
+        let payloads: Vec<(String, Option<String>, Option<String>)> = tx
             .query_all(sql(&select, values))
             .await?
             .into_iter()
-            .map(|r| Ok((r.try_get("", "summary_json")?, r.try_get("", "snapshot_json")?)))
+            .map(|r| Ok((r.try_get("", "summary_json")?, r.try_get("", "snapshot_json")?, r.try_get("", "observation")?)))
             .collect::<Result<_>>()?;
         tx.commit().await?;
         let limit = q.page_size.unwrap_or(100);
         let owner = owner.to_string();
-        let payloads_bytes: usize = payloads.iter().map(|(s,e)| s.len() + e.as_ref().map_or(0, String::len)).sum();
+        let payloads_bytes: usize = payloads.iter().map(|(s,e,c)| s.len() + e.as_ref().map_or(0, String::len) + c.as_ref().map_or(0, String::len)).sum();
         let snapshot = tokio::task::spawn_blocking(move || -> Result<Snapshot> {
             let mut rows: Vec<ReviewSummary> = payloads
                 .iter()
-                .map(|(s, e)| {
+                .map(|(s, e, c)| {
                     let mut row: ReviewSummary = serde_json::from_str(s)?;
+                    row.continuation = c.as_deref().and_then(|v| serde_json::from_str(v).ok());
                     row.energy_regime = e.as_deref().and_then(|v| serde_json::from_str(v).ok());
                     Ok(row)
                 })
@@ -607,6 +623,58 @@ fn page(id: &str, s: &Snapshot, cursor: usize, limit: usize) -> ReviewItemsPage 
         next_cursor: (next < s.rows.len()).then_some(next),
     }
 }
+fn continuation_stats(rows: &[ReviewSummary]) -> Vec<ContinuationStats> {
+    let mut groups = BTreeMap::<_, Vec<_>>::new();
+    for row in rows {
+        let Some(c) = &row.continuation else { continue };
+        groups.entry((c.group.as_str(), "all")).or_default().push(c);
+        if let Some(env) = &row.energy_regime {
+            groups.entry((c.group.as_str(), env.status.as_str())).or_default().push(c);
+        }
+    }
+    groups.into_iter().map(|((group, environment), rows)| {
+        let mut s = ContinuationStats {
+            group: group.into(), environment: environment.into(), warnings: rows.len(), ..Default::default()
+        };
+        let mut returns = Vec::new();
+        let mut amounts = Vec::new();
+        for f in rows.iter().filter_map(|c| c.follow.as_ref()) {
+            let Some(t) = &f.trade else { continue };
+            s.fills += 1;
+            if !t.included { s.excluded += 1; continue }
+            match f.window.as_str() {
+                "complete" if f.closes.len() == 8 => {
+                    s.complete += 1;
+                    s.hits += usize::from(f.first_hit.is_some());
+                    s.sustained += usize::from(f.eighth >= Some(1.));
+                    if !t.at_s1 {
+                        s.before_s1 += 1;
+                        s.before_s1_hits += usize::from(f.first_hit.is_some());
+                    }
+                }
+                "missing" => s.missing += 1,
+                _ => s.waiting += 1,
+            }
+            if let (Some(r), Some(net), Some(_)) = (t.net_r, t.net, &t.exit_ts) {
+                returns.push(r);
+                amounts.push(net);
+                s.estimated += usize::from(t.fee_source.starts_with("estimate:"));
+            }
+        }
+        let n = returns.len();
+        if n != 0 {
+            returns.sort_by(f64::total_cmp);
+            amounts.sort_by(f64::total_cmp);
+            s.settled = n;
+            s.mean_r = Some(returns.iter().sum::<f64>() / n as f64);
+            s.median_r = Some((returns[n/2] + returns[(n-1)/2]) / 2.);
+            s.net = Some(amounts.iter().sum());
+            s.without_top3 = (n > 3).then(|| amounts[..n-3].iter().sum());
+        }
+        s
+    }).collect()
+}
+
 fn response(id: &str, s: &Snapshot, limit: usize) -> ReviewQueryResponse {
     let scored = s
         .rows
@@ -620,6 +688,7 @@ fn response(id: &str, s: &Snapshot, limit: usize) -> ReviewQueryResponse {
         deduplicated_count: s.deduplicated_count,
         scored,
         unscored: s.rows.len() - scored,
+        continuation_stats: continuation_stats(&s.rows),
         overview: s.overview.clone(),
         groups: s.groups.clone(),
         equity: s.equity.clone(),

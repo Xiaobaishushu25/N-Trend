@@ -48,11 +48,13 @@ pub async fn get_active_events(
     match n_core::storage::repo::active_pattern_events(&ctx.db).await {
         Ok(active) => {
             let qualities = n_core::quality::store::display(&ctx.db, &active).await;
+            let continuation = n_core::storage::continuation::display(&ctx.db, &active).await;
             let energy = n_core::storage::energy_regime::display(&ctx.db, &active).await;
             let decorated: Vec<_> = active
                 .iter()
                 .map(|event| {
                     let mut value = serde_json::to_value(event).unwrap_or_default();
+                    value["continuation"] = serde_json::to_value(continuation.get(&event.id)).unwrap_or_default();
                     value["energy_regime"] =
                         serde_json::to_value(energy.get(&event.id)).unwrap_or_default();
                     value["quality"] =

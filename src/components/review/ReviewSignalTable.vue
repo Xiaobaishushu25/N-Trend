@@ -12,6 +12,9 @@ import {
   type DataTableColumns,
 } from 'naive-ui'
 import { AlertTriangle, ArrowDown, ArrowsSort, ArrowUp, ChartLine, Columns, Download } from '@vicons/tabler'
+import ContinuationBadge from '../ContinuationBadge.vue'
+import ContinuationSummary from './ContinuationSummary.vue'
+import { continuationExport } from '../../utils/continuation'
 import EnergyRegimeBadge from '../EnergyRegimeBadge.vue'
 import { api } from '../../services/api'
 import { usePublishedReviewStore } from '../../stores/publishedReview'
@@ -191,6 +194,13 @@ const columns = computed<DataTableColumns<ReviewSummary>>(() => [
     align: 'center',
     render: (row) =>
       h('span', { class: 'dir dir-neutral' }, row.direction === 'up' ? '多' : '空'),
+  },
+  {
+    title: '延续形态',
+    key: 'continuation',
+    width: 104,
+    align: 'center',
+    render: (row) => h(ContinuationBadge, { snapshot: row.continuation, progress: true }),
   },
   {
     title: '能化环境',
@@ -446,6 +456,7 @@ async function exportCsv() {
       'energy_status', 'energy_er23', 'energy_reversed', 'energy_as_of',
       'energy_open1_ts', 'energy_open1_pct', 'energy_open2_ts', 'energy_open2_pct',
       'energy_version', 'energy_observed_at', 'energy_reason',
+      'family_id', ...Object.keys(continuationExport()),
     ]
     const lines = rows.map((row) =>
       [
@@ -463,6 +474,7 @@ async function exportCsv() {
         row.energy_regime?.openings[0]?.[0], row.energy_regime?.openings[0]?.[1],
         row.energy_regime?.openings[1]?.[0], row.energy_regime?.openings[1]?.[1],
         row.energy_regime?.version, row.energy_regime?.observed_at, row.energy_regime?.reason,
+        row.family_id, ...Object.values(continuationExport(row.continuation)),
       ].map(csvCell).join(','),
     )
     const blob = new Blob(['\uFEFF' + [header.join(','), ...lines].join('\n')], { type: 'text/csv;charset=utf-8;' })
@@ -495,6 +507,7 @@ watch(
 
 <template>
   <section class="signal-table">
+    <ContinuationSummary v-if="published.result?.continuation_stats?.length" :rows="published.result.continuation_stats" />
     <div class="table-head">
       <div class="head-left">
         <div class="stage-switch">
@@ -632,7 +645,7 @@ watch(
         :loading="published.browserLoading"
         :bordered="false"
         :single-line="false"
-        :scroll-x="1214"
+        :scroll-x="1318"
         flex-height
         size="small"
         class="table"

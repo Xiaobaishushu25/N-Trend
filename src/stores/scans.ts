@@ -115,6 +115,7 @@ export const useScansStore = defineStore('scans', {
       const decorated = result.signals.map(e => ({
         ...e,
         quality: result.quality_by_event?.[String(e.id)] ?? e.quality,
+        continuation: result.continuation_by_event?.[String(e.id)] ?? e.continuation,
         energy_regime: result.energy_by_event?.[String(e.id)] ?? e.energy_regime,
       }))
       this.latest = { ...result, signals: decorated }
@@ -184,6 +185,7 @@ export const useScansStore = defineStore('scans', {
         .filter(e => e.symbol === delta.symbol)
         .map(e => ({
           ...e,
+          continuation: delta.result.continuation_by_event?.[String(e.id)] ?? e.continuation,
           energy_regime: delta.result.energy_by_event?.[String(e.id)] ?? e.energy_regime,
           quality: delta.result.quality_by_event?.[String(e.id)] ?? e.quality,
         }))
@@ -203,6 +205,7 @@ export const useScansStore = defineStore('scans', {
           ...this.latest,
           signals: merged,
           active_count: delta.result.active_count,
+          continuation_by_event: { ...this.latest.continuation_by_event, ...delta.result.continuation_by_event },
           energy_by_event: { ...this.latest.energy_by_event, ...delta.result.energy_by_event },
           quality_by_event: {
             ...this.latest.quality_by_event,

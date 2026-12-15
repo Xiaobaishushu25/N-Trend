@@ -247,6 +247,7 @@ export interface EnergyBarObservation {
 }
 
 export interface PatternEvent {
+  continuation?: import('./utils/continuation').Continuation | null
   energy_regime?: EnergyRegime | null
   quality?: SignalQualityDto | null
   id: number
@@ -384,6 +385,7 @@ export interface SingleBarEvent {
 }
 
 export interface ScanResult {
+  continuation_by_event?: Record<string, import('./utils/continuation').Continuation>
   energy_by_event?: Record<string, EnergyRegime>
   quality_by_event?: Record<string, SignalQualityDto>
   scanned: number
@@ -739,6 +741,7 @@ export interface RecentOutcomeFilters {
   hourStart?: string | null
   hourEnd?: string | null
   sortBy?: 'score_desc' | 'score_asc' | 'time_desc' | 'time_asc' | 'net_r_desc' | 'net_r_asc' | 'net_amount_desc' | 'net_amount_asc' | 'bars_held_desc' | 'bars_held_asc'
+  continuationGroup?: import('./utils/continuation').ContinuationFilter | null
   sampleScope?: 'deduplicated' | 'all'
   /** 只看至少有一个策略实例已开仓或持仓的信号（服务端按实例轨迹解析）。 */
   instanceTriggered?: boolean
