@@ -2573,12 +2573,14 @@ async fn publish_scan_signals(ctx: &Arc<ServerContext>, res: &ScanResult) {
                     let _ = n_core::notify::email::send_summary(&subject, &body, &email_cfg);
                 });
             }
-            for sb in &res.single_bars {
-                let (subject, body) = single_bar_email_payload(sb);
-                let email_cfg = cfg.email.clone();
-                tokio::task::spawn_blocking(move || {
-                    let _ = n_core::notify::email::send_summary(&subject, &body, &email_cfg);
-                });
+            if cfg.email.signal_single_bar_enabled {
+                for sb in &res.single_bars {
+                    let (subject, body) = single_bar_email_payload(sb);
+                    let email_cfg = cfg.email.clone();
+                    tokio::task::spawn_blocking(move || {
+                        let _ = n_core::notify::email::send_summary(&subject, &body, &email_cfg);
+                    });
+                }
             }
         }
     } // Legacy publisher, disabled while R4a Outbox is active.
@@ -2586,7 +2588,7 @@ async fn publish_scan_signals(ctx: &Arc<ServerContext>, res: &ScanResult) {
     // Single-bar notices are not pattern_events and remain on the old path.
     if !n_core::storage::outbox::LEGACY_DIRECT_PUBLISH {
         let cfg = ctx.services.config().await;
-        if cfg.email.enabled && cfg.email.sendable() {
+        if cfg.email.enabled && cfg.email.sendable() && cfg.email.signal_single_bar_enabled {
             for sb in &res.single_bars {
                 let (subject, body) = single_bar_email_payload(sb);
                 let email_cfg = cfg.email.clone();

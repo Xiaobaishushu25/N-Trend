@@ -508,6 +508,7 @@ async function loadServerSettings() {
         signal_warning_enabled: true,
         signal_trigger_enabled: true,
         signal_preclose_enabled: true,
+        signal_single_bar_enabled: true,
         trade_open_enabled: true,
         trade_close_enabled: true,
         ...s.email,
@@ -1333,6 +1334,13 @@ onMounted(async () => {
                     <Tip text="在日盘/夜盘各节收盘前推演候选形态时发送邮件提示。" />
                   </div>
                   <n-switch v-model:value="serverSettingsUpdate.email.signal_preclose_enabled" />
+                </div>
+                <div class="setting-card-row is-switch-row">
+                  <div class="row-label">
+                    单K锤/针邮件提醒
+                    <Tip text="扫描发现 15m 单K锤形态（下影锤/上影锤）或针形态时发送邮件通知。关闭后不再发送此类邮件，不影响其它邮件。" />
+                  </div>
+                  <n-switch v-model:value="serverSettingsUpdate.email.signal_single_bar_enabled" />
                 </div>
                 <div class="setting-card-row" v-if="serverSettingsUpdate.notify">
                   <div class="row-label">

@@ -22,6 +22,7 @@ pub struct EmailSettings {
     pub signal_warning_enabled: bool,
     pub signal_trigger_enabled: bool,
     pub signal_preclose_enabled: bool,
+    pub signal_single_bar_enabled: bool,
 
     // 实盘类通知
     pub trade_open_enabled: bool,
@@ -42,6 +43,7 @@ impl Default for EmailSettings {
             signal_warning_enabled: true,
             signal_trigger_enabled: true,
             signal_preclose_enabled: true,
+            signal_single_bar_enabled: true,
             trade_open_enabled: true,
             trade_close_enabled: true,
             trade_instances: vec!["default".to_string()],

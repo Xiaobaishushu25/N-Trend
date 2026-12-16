@@ -423,6 +423,7 @@ export interface EmailSettings {
   signal_warning_enabled?: boolean
   signal_trigger_enabled?: boolean
   signal_preclose_enabled?: boolean
+  signal_single_bar_enabled?: boolean
   trade_open_enabled?: boolean
   trade_close_enabled?: boolean
   trade_instances?: string[]

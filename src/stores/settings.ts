@@ -54,6 +54,7 @@ const defaultConfig = (): Config => ({
     signal_warning_enabled: true,
     signal_trigger_enabled: true,
     signal_preclose_enabled: true,
+    signal_single_bar_enabled: true,
     trade_open_enabled: true,
     trade_close_enabled: true,
     trade_instances: ['default'],

@@ -80,6 +80,7 @@ pub async fn get_server_settings(
             signal_warning_enabled: cfg.email.signal_warning_enabled,
             signal_trigger_enabled: cfg.email.signal_trigger_enabled,
             signal_preclose_enabled: cfg.email.signal_preclose_enabled,
+            signal_single_bar_enabled: cfg.email.signal_single_bar_enabled,
             trade_open_enabled: cfg.email.trade_open_enabled,
             trade_close_enabled: cfg.email.trade_close_enabled,
             trade_instances: cfg.email.trade_instances,
@@ -218,6 +219,9 @@ pub async fn update_server_settings(
         }
         if let Some(p) = em.signal_preclose_enabled {
             current_cfg.email.signal_preclose_enabled = p;
+        }
+        if let Some(sb) = em.signal_single_bar_enabled {
+            current_cfg.email.signal_single_bar_enabled = sb;
         }
         if let Some(o) = em.trade_open_enabled {
             current_cfg.email.trade_open_enabled = o;

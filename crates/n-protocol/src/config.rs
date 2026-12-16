@@ -108,6 +108,8 @@ pub struct EmailSettingsDto {
     pub signal_trigger_enabled: bool,
     #[serde(default = "default_true", alias = "signalPrecloseEnabled")]
     pub signal_preclose_enabled: bool,
+    #[serde(default = "default_true", alias = "signalSingleBarEnabled")]
+    pub signal_single_bar_enabled: bool,
 
     #[serde(default = "default_true", alias = "tradeOpenEnabled")]
     pub trade_open_enabled: bool,
@@ -198,6 +200,8 @@ pub struct EmailSettingsUpdateDto {
     pub signal_trigger_enabled: Option<bool>,
     #[serde(default, alias = "signalPrecloseEnabled")]
     pub signal_preclose_enabled: Option<bool>,
+    #[serde(default, alias = "signalSingleBarEnabled")]
+    pub signal_single_bar_enabled: Option<bool>,
 
     #[serde(default, alias = "tradeOpenEnabled")]
     pub trade_open_enabled: Option<bool>,
