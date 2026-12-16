@@ -741,6 +741,55 @@ fn session_reopening_quote_cannot_trigger_no_follow_one_bucket_early() {
 }
 
 #[test]
+fn preopen_quote_does_not_add_phantom_bucket_before_fifth_held_bar() {
+    let s = CandidateStrategy::new(parameters()).unwrap();
+    let mut p = position();
+    p.open_ts = "2026-12-15 14:16:31".into();
+    let mut state = Value::Null;
+    run(
+        &s,
+        StrategyEvent::Quote(quote(parse_time("2026-12-15 14:17:00").unwrap(), 1005.)),
+        &mut state,
+        &[p.clone()],
+    );
+    for end in ["14:30:00", "14:45:00", "15:00:00"] {
+        assert!(run(
+            &s,
+            closed(&format!("2026-12-15 {end}")),
+            &mut state,
+            &[p.clone()]
+        )
+        .is_empty());
+    }
+    // Pre-open night auction quote (20:59) previously rounded into a phantom
+    // "21:00:00" bucket even though the first night bar ends at 21:15.
+    assert!(run(
+        &s,
+        StrategyEvent::Quote(quote(parse_time("2026-12-15 20:59:00").unwrap(), 1050.,)),
+        &mut state,
+        &[p.clone()]
+    )
+    .is_empty());
+    assert!(state["holding"]["position"]["buckets"]
+        .get("2026-12-15 21:00:00")
+        .is_none());
+    assert!(run(
+        &s,
+        StrategyEvent::Quote(quote(parse_time("2026-12-15 21:00:05").unwrap(), 1004.,)),
+        &mut state,
+        &[p.clone()]
+    )
+    .is_empty());
+    // 14:30 (entry), 14:45, 15:00, 21:15 = 4 buckets: no-follow must wait.
+    assert!(run(&s, closed("2026-12-15 21:15:00"), &mut state, &[p.clone()]).is_empty());
+    let actions = run(&s, closed("2026-12-15 21:30:00"), &mut state, &[p]);
+    assert!(matches!(
+        &actions[..],
+        [TradeIntent::Close { reason, .. }] if reason == "no_follow"
+    ));
+}
+
+#[test]
 fn pending_expiry_counts_observed_buckets_without_filling_session_gaps() {
     let s = CandidateStrategy::new(parameters()).unwrap();
     let mut state = Value::Null;

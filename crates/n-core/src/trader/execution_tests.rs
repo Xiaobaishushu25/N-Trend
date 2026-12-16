@@ -205,6 +205,51 @@ async fn incident_batch_is_idempotent_and_marks_open_position_for_inheritance() 
 }
 
 #[tokio::test]
+async fn catch_up_bars_before_open_do_not_increment_bars_held() {
+    let counter = Counter::new();
+    let engine = counter.engine(ExecutionMode::FullAuto, 1);
+    engine
+        .set_definition(StrategyDefinition::default())
+        .await
+        .unwrap();
+    let position: ManagedPosition = serde_json::from_value(json!({
+        "id":"catchup-position","condition_order_id":"catchup-position","symbol":"FU0",
+        "instrument_id":"fu2701","direction":"down","tier":"small","fill_price":3585.0,
+        "initial_stop_price":3614.545,"target_price":3551.0,"risk":29.545,"volume":1,
+        "open_ts":"2026-12-15 14:15:42","bars_held":0,"max_mfe_r":0.0,"max_mae_r":0.0,
+        "trailing_grade":0,"current_stop_price":3614.545,"lot1_closed":false,
+        "exit_reason":null,"exit_price":null,"is_closed":false,
+        "realized_pnl_pts":null,"r_multiple":null
+    }))
+    .unwrap();
+    {
+        let mut state = engine.state.lock().await;
+        state
+            .last_bars
+            .insert("FU0".into(), "2026-12-11 09:00:00".into());
+        state.positions.insert("catchup-position".into(), position);
+    }
+    // Backlog bars from the previous FU session must not advance the new position's counter;
+    // the entry bar (ends 14:30) and later bars count normally.
+    for (ts, expected) in [
+        ("2026-12-11 09:15:00", 0),
+        ("2026-12-15 14:15:00", 0),
+        ("2026-12-15 14:30:00", 1),
+        ("2026-12-15 14:45:00", 2),
+    ] {
+        engine
+            .on_price_update("FU0", 3600.0, 3580.0, 3590.0, ts, true)
+            .await
+            .unwrap();
+        assert_eq!(
+            engine.state.lock().await.positions["catchup-position"].bars_held,
+            expected,
+            "{ts}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn operator_override_changes_only_strategy_eligibility() {
     let counter = Counter::new();
     let engine = counter.engine(ExecutionMode::MonitorOnly, 1);

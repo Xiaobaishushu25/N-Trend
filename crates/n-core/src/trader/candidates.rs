@@ -1,6 +1,9 @@
 //! Frozen P2 decisions on the common multi-account executor.
 //! Live book execution is versioned separately from research-v5 OHLC replay.
-use super::{model::max_entry_price_deviation, strategy::*, ConditionState, ManagedPosition};
+use super::{
+    model::max_entry_price_deviation, shadow_market::is_trading_instant, strategy::*,
+    ConditionState, ManagedPosition,
+};
 use crate::{
     analyze::outcome::{NO_FOLLOW_BAR, NO_FOLLOW_MFE_R, TIME_HORIZON_BARS},
     fetch::kline::Kline,
@@ -1060,6 +1063,10 @@ impl Strategy for CandidateStrategy {
                     }
                     if q.timestamp < cond.created_at
                         || parse_time(&cond.warning_bar_ts).map_or(true, |t| q.timestamp <= t)
+                        || !is_trading_instant(
+                            &SessionCalendar::get(&cond.instrument_id),
+                            q.timestamp,
+                        )
                     {
                         continue;
                     }
@@ -1082,7 +1089,9 @@ impl Strategy for CandidateStrategy {
                 for p in c.positions.iter().filter(|p| {
                     !p.is_closed && p.instrument_id.eq_ignore_ascii_case(&q.instrument_id)
                 }) {
-                    if parse_time(&p.open_ts).is_ok_and(|t| q.timestamp >= t) {
+                    if parse_time(&p.open_ts).is_ok_and(|t| q.timestamp >= t)
+                        && is_trading_instant(&SessionCalendar::get(&p.instrument_id), q.timestamp)
+                    {
                         let r = (q.last - p.fill_price)
                             * if p.direction == "up" { 1. } else { -1. }
                             / p.risk;

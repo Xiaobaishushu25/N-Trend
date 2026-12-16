@@ -5571,10 +5571,19 @@ impl ExecutionEngine {
         for id in expired {
             s.abort_entry(&id, "bars_expired");
         }
+        // Historical catch-up may replay bars that closed before a position opened.
+        // Only count completed bars ending strictly after the fill (entry bar included).
+        let bar_end = super::candidates::parse_time(bar_ts).ok();
         let ids = s
             .positions
             .values()
-            .filter(|p| p.symbol == symbol && !p.is_closed)
+            .filter(|p| {
+                p.symbol == symbol
+                    && !p.is_closed
+                    && bar_end.is_some_and(|end| {
+                        super::candidates::parse_time(&p.open_ts).is_ok_and(|open| open < end)
+                    })
+            })
             .map(|p| p.id.clone())
             .collect::<Vec<_>>();
         for id in ids {
