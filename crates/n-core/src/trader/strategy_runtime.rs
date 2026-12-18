@@ -554,7 +554,10 @@ impl ExecutionEngine {
         for c in s
             .conditions
             .values()
-            .filter(|c| s.wants_quotes(c) || s.positions.get(&c.id).is_some_and(|p| !p.is_closed))
+            .filter(|c| {
+                self.condition_wants_quotes(c, s.authorized_entries.contains(&c.id))
+                    || s.positions.get(&c.id).is_some_and(|p| !p.is_closed)
+            })
         {
             if let Some(f) = &c.frozen {
                 definitions.insert(f.definition.revision.clone(), f.definition.clone());
@@ -718,7 +721,8 @@ impl ExecutionEngine {
                 let mult = self.client.multiplier(&p.instrument_id);
                 let exit_price = s
                     .quotes
-                    .get(&p.symbol)
+                    .get(&p.instrument_id.to_uppercase())
+                    .or_else(|| s.quotes.get(&p.symbol))
                     .map(|q| q.last)
                     .unwrap_or(p.fill_price);
                 let points =
@@ -836,7 +840,8 @@ impl ExecutionEngine {
             let mult = self.client.multiplier(&p.instrument_id);
             let exit_price = s
                 .quotes
-                .get(&p.symbol)
+                .get(&p.instrument_id.to_uppercase())
+                .or_else(|| s.quotes.get(&p.symbol))
                 .map(|q| q.last)
                 .unwrap_or(p.fill_price);
             let points = (exit_price - p.fill_price) * if p.direction == "up" { 1.0 } else { -1.0 };
@@ -953,7 +958,8 @@ impl ExecutionEngine {
                 let mult = self.client.multiplier(&p.instrument_id);
                 let exit_price = s
                     .quotes
-                    .get(&p.symbol)
+                    .get(&p.instrument_id.to_uppercase())
+                    .or_else(|| s.quotes.get(&p.symbol))
                     .map(|q| q.last)
                     .unwrap_or(p.fill_price);
                 let points =

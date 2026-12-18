@@ -1571,6 +1571,74 @@ async fn p3_main_contract_roll_cancels_stale_pending_plan() {
 }
 
 #[tokio::test]
+async fn p3_old_contract_quote_under_main_alias_cannot_cancel_new_main_plan() {
+    let counter = Counter::new();
+    let e = engine(&counter, ExitMode::FixedS1).await;
+    // Signal already bound to the new main contract (pb2612), while the old
+    // contract (pb2611) is still ticking under the same continuous alias PB0.
+    let mut payload = signal("old-alias-pollution", false, 20., 30.);
+    payload["instrument_id"] = json!("pb2612");
+    send(&e, payload).await;
+    let id = e.list_conditions().await[0].id.clone();
+    assert_eq!(e.list_conditions().await[0].instrument_id, "pb2612");
+    let now = e.now_utc().timestamp();
+    let mut q = ExecutionQuote {
+        instrument_id: "pb2611".into(),
+        exchange_id: "SHFE".into(),
+        underlying_symbol: "PB0".into(),
+        last: 1000.,
+        bid: 999.,
+        ask: 1001.,
+        tick: 1.,
+        lower: 500.,
+        upper: 2000.,
+        timestamp: now,
+    };
+    e.on_quotes([("PB0".into(), q.clone())].into_iter().collect())
+        .await
+        .unwrap();
+    {
+        let s = e.state.lock().await;
+        let condition = &s.conditions[&id];
+        assert_eq!(condition.state, ConditionState::Pending);
+        assert_ne!(condition.note, "contract_rollover");
+        assert!(s.quotes.contains_key("PB2611"));
+        assert!(
+            s.quotes.get("PB0").is_none_or(|q| q.instrument_id != "pb2611"),
+            "old contract tick must not overwrite the continuous alias book"
+        );
+    }
+    // The new contract itself still updates the alias and keeps the plan alive.
+    q.instrument_id = "pb2612".into();
+    e.on_quotes([("PB0".into(), q)].into_iter().collect())
+        .await
+        .unwrap();
+    {
+        let s = e.state.lock().await;
+        let condition = &s.conditions[&id];
+        assert_ne!(condition.note, "contract_rollover");
+        assert_eq!(s.quotes["PB0"].instrument_id, "pb2612");
+    }
+    // A stale Rejected+authorized old condition from a terminal-rejection
+    // strategy (P3) must not pull the old contract back into subscriptions.
+    {
+        let mut s = e.state.lock().await;
+        let mut old = s.conditions[&id].clone();
+        old.id = "stale-old-rejected".into();
+        old.symbol = "PB0".into();
+        old.instrument_id = "pb2611".into();
+        old.state = ConditionState::Rejected;
+        old.note = "unfilled".into();
+        s.authorized_entries.insert(old.id.clone());
+        s.conditions.insert(old.id.clone(), old);
+    }
+    let requested = e.requested_contracts().await;
+    assert!(!requested.iter().any(|c| c.eq_ignore_ascii_case("pb2611")));
+    assert!(requested.iter().any(|c| c.eq_ignore_ascii_case("pb2612")));
+    assert!(!e.contract_symbol_map().await.contains_key("PB2611"));
+}
+
+#[tokio::test]
 async fn p3_paper_s1_account_balance_matches_gross_less_actual_fees() {
     let counter = Counter::new();
     let paper = Arc::new(

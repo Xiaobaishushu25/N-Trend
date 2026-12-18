@@ -1353,16 +1353,77 @@ impl ExecutionState {
         candidates
     }
 
-    /// 这条条件是否仍需要实时行情。
+    /// 主连别名键 `quotes[alias]` 是否允许由该合约盘口写入。
     ///
-    /// 终态一律不要，只有一个例外：**已授权但停在 `Rejected`** 的遗留记录——
-    /// 它们仍可能被 `drive` 重报，需要盘口。`authorized_entries` 只增不减
-    /// （默认实例累计 1294 条历史 id），把它当成一般性豁免会让每条终态历史
-    /// 重新索要行情：2026-12-04 的 BU2611/EB2611/EG2611/MA611/PB2612/SS2612
-    /// 就是这样被重新收回 L1 的。
-    pub(super) fn wants_quotes(&self, o: &ConditionOrder) -> bool {
-        !o.state.is_terminal()
-            || (o.state == ConditionState::Rejected && self.authorized_entries.contains(&o.id))
+    /// 同一实例可能因遗留条件或影子对照同时订阅同品种多个合约。别名键只允许
+    /// 由不早于当前有效绑定（未终结条件，其次未平仓持仓）的合约更新：新主力
+    /// 报价仍能覆盖别名并触发 `contract_rollover` 撤销旧合约条件，但旧合约
+    /// Tick 不能再覆盖新主力别名盘口，否则 `contract_guard` 会误撤新主力条件单。
+    fn alias_quote_admitted(&self, alias: &str, instrument_id: &str, now: i64) -> bool {
+        let now_year = {
+            use chrono::Datelike;
+            super::candidates::local(now).year()
+        };
+        let rank = |instrument: &str| Self::contract_roll_rank(instrument, now_year);
+        let mut bound: Option<i32> = None;
+        for c in self.conditions.values() {
+            if c.state.is_terminal() || !c.symbol.eq_ignore_ascii_case(alias) {
+                continue;
+            }
+            if let Some(r) = rank(&c.instrument_id) {
+                bound = Some(bound.map_or(r, |b| b.max(r)));
+            }
+        }
+        if let Some(bound) = bound {
+            return rank(instrument_id).is_none_or(|r| r >= bound);
+        }
+        let mut has_position = false;
+        let mut position_bound: Option<i32> = None;
+        for p in self.positions.values() {
+            if (p.is_closed && p.volume <= 0) || !p.symbol.eq_ignore_ascii_case(alias) {
+                continue;
+            }
+            has_position = true;
+            if let Some(r) = rank(&p.instrument_id) {
+                position_bound = Some(position_bound.map_or(r, |b| b.max(r)));
+            } else if p.instrument_id.eq_ignore_ascii_case(instrument_id) {
+                return true;
+            }
+        }
+        if has_position {
+            if let Some(bound) = position_bound {
+                return rank(instrument_id).is_none_or(|r| r >= bound);
+            }
+        }
+        true
+    }
+
+    /// 三位/四位月份合约的先后序号（年*12+月）。
+    fn contract_roll_rank(instrument: &str, now_year: i32) -> Option<i32> {
+        let bytes = instrument.as_bytes();
+        let start = bytes.iter().position(|b| b.is_ascii_digit())?;
+        let digits = &bytes[start..];
+        if digits.is_empty() || !digits.iter().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let (year, month) = match digits.len() {
+            4 => {
+                let yy = i32::from(digits[0] - b'0') * 10 + i32::from(digits[1] - b'0');
+                let mm = i32::from(digits[2] - b'0') * 10 + i32::from(digits[3] - b'0');
+                (2000 + yy, mm)
+            }
+            3 => {
+                let digit = i32::from(digits[0] - b'0');
+                let mm = i32::from(digits[1] - b'0') * 10 + i32::from(digits[2] - b'0');
+                let mut year = now_year - now_year.rem_euclid(10) + digit;
+                if year < now_year - 1 {
+                    year += 10;
+                }
+                (year, mm)
+            }
+            _ => return None,
+        };
+        (1..=12).contains(&month).then_some(year * 12 + month)
     }
 
     fn timeout_entry(&mut self, id: &str, timeout: EntryTimeout) -> bool {
@@ -3679,13 +3740,32 @@ impl ExecutionEngine {
         Ok((events, durable_changed))
     }
 
+    /// 这条条件是否仍应参与本实例的实时行情订阅与路由。
+    ///
+    /// 终态一律不要。唯一的例外是**已授权但停在 `Rejected`** 的旧策略遗留记录
+    /// （它们仍可能被 `drive` 重报）；但声明了 `terminal_rejections` 的策略
+    /// （P3/P4/B5 等）拒单就是终态，残留授权不得再把旧合约重新拉进订阅，否则
+    /// 旧合约 Tick 会与同品种新主力共用一个主连别名（2026-12-18 串台误撤）。
+    pub(super) fn condition_wants_quotes(&self, o: &ConditionOrder, authorized: bool) -> bool {
+        if !o.state.is_terminal() {
+            return true;
+        }
+        if o.state != ConditionState::Rejected || !authorized {
+            return false;
+        }
+        !o.frozen.as_ref().is_some_and(|f| {
+            self.registry
+                .shared_strategy(&f.definition)
+                .is_ok_and(|strategy| strategy.entry_constraints().terminal_rejections)
+        })
+    }
+
     pub async fn requested_contracts(&self) -> Vec<String> {
         let s = self.state.lock().await;
         s.conditions
             .values()
-            // A terminal condition never trades again; see `wants_quotes` for the one
-            // legacy exception (`Rejected` that still holds an authorization).
-            .filter(|o| s.wants_quotes(o))
+            // A terminal condition never trades again; see `condition_wants_quotes`.
+            .filter(|o| self.condition_wants_quotes(o, s.authorized_entries.contains(&o.id)))
             .map(|o| o.instrument_id.clone())
             .chain(
                 s.positions
@@ -3731,7 +3811,11 @@ impl ExecutionEngine {
     pub async fn contract_symbol_map(&self) -> HashMap<String, String> {
         let s = self.state.lock().await;
         let mut map = HashMap::new();
-        for o in s.conditions.values().filter(|o| s.wants_quotes(o)) {
+        for o in s
+            .conditions
+            .values()
+            .filter(|o| self.condition_wants_quotes(o, s.authorized_entries.contains(&o.id)))
+        {
             if !o.instrument_id.is_empty() && !o.symbol.is_empty() {
                 map.insert(o.instrument_id.to_uppercase(), o.symbol.to_uppercase());
             }
@@ -3804,7 +3888,7 @@ impl ExecutionEngine {
         let s = self.state.lock().await;
         s.conditions
             .values()
-            .filter(|o| s.wants_quotes(o))
+            .filter(|o| self.condition_wants_quotes(o, s.authorized_entries.contains(&o.id)))
             .map(|o| o.symbol.clone())
             .chain(
                 s.positions
@@ -4106,7 +4190,18 @@ impl ExecutionEngine {
         for (code, q) in &quotes {
             Self::remember_last_good(&mut s.last_good_quotes, q, quote_now);
             s.quotes.insert(q.instrument_id.to_uppercase(), q.clone());
-            s.quotes.insert(code.to_uppercase(), q.clone());
+            let alias = code.to_uppercase();
+            if s.alias_quote_admitted(code, &q.instrument_id, quote_now) {
+                s.quotes.insert(alias, q.clone());
+            } else {
+                let stale = match s.quotes.get(&alias) {
+                    Some(old) => !s.alias_quote_admitted(code, &old.instrument_id, quote_now),
+                    None => false,
+                };
+                if stale {
+                    s.quotes.remove(&alias);
+                }
+            }
         }
         let mut must_persist = false;
         for quote in quotes.values().filter(|q| q.valid_at(quote_now)) {

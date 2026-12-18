@@ -17,6 +17,10 @@ pub const MAX_AGE: Duration = Duration::from_secs(10);
 const REFRESH_INTERVAL: Duration = Duration::from_secs(5);
 const CALIBRATION_MAX_AGE: Duration = Duration::from_secs(30);
 const INTEREST_TTL: Duration = Duration::from_secs(30);
+/// 同一合约内实时 Tick 相对当前图表价的允许偏差比例；用于挡住换月串线/错合约 Tick。
+const CTP_MAX_DEVIATION_PCT: f64 = 0.005;
+/// CTP 实时 Tick 有效期内，天勤轮询报价不得覆盖实时柱收盘价，避免双源来回跳变。
+const CTP_QUOTE_PRIORITY: Duration = Duration::from_secs(3);
 
 struct Interest {
     seen: Instant,
@@ -37,6 +41,8 @@ struct Published {
     bars: HashMap<String, KlineDto>,
     quote: Option<QuoteUpdate>,
     volume_tracker: Option<VolumeTracker>,
+    /// 最近一次成功应用 CTP 实时 Tick 的时刻（用于双源优先级）。
+    last_ctp_at: Option<Instant>,
 }
 
 #[derive(Clone)]
@@ -45,6 +51,8 @@ struct QuoteUpdate {
     latest: f64,
     high: f64,
     low: f64,
+    /// 该报价是否来自 CTP 极速 Tick（跨合约时需要用价格域体检拦住）。
+    from_ctp: bool,
 }
 
 fn apply_quote(bars: &mut HashMap<String, KlineDto>, quote: &QuoteUpdate) {
@@ -57,10 +65,25 @@ fn apply_quote(bars: &mut HashMap<String, KlineDto>, quote: &QuoteUpdate) {
     }
 }
 
+/// 行情价格与当前图表基准价是否属于同一价格域（同一合约、同一时段）。
+fn price_matches_chart(reference: f64, price: f64) -> bool {
+    if !reference.is_finite() || !price.is_finite() || reference <= 0.0 || price <= 0.0 {
+        return false;
+    }
+    let tolerance = (reference * CTP_MAX_DEVIATION_PCT).max(2.0);
+    (price - reference).abs() <= tolerance
+}
+
+fn bars_accept_price(bars: &HashMap<String, KlineDto>, price: f64) -> bool {
+    bars.values().all(|bar| price_matches_chart(bar.close, price))
+}
+
 #[derive(Default)]
 pub struct LiveChartCache {
     interests: Mutex<HashMap<String, Interest>>,
     published: Mutex<HashMap<String, Published>>,
+    /// 当前每个连续品种应当接收的 CTP 实际合约（大写），与图表所代表合约保持一致。
+    contracts: Mutex<HashMap<String, String>>,
     pub wake: Notify,
 }
 
@@ -111,10 +134,60 @@ impl LiveChartCache {
     pub fn remove(&self, symbol: &str) {
         self.interests.lock().unwrap().remove(symbol);
         self.published.lock().unwrap().remove(symbol);
+        self.contracts.lock().unwrap().remove(symbol);
     }
 
     pub fn clear(&self) {
         self.published.lock().unwrap().clear();
+        self.contracts.lock().unwrap().clear();
+    }
+
+    /// 同步每个连续品种当前应当接收的实际合约（如 FU0 -> FU2705）。
+    /// 合约切换时清掉内存实时柱，强制用新合约重新以天勤 K 线校准，避免旧合约价格残留。
+    pub fn sync_contracts(&self, contracts: &HashMap<String, String>) {
+        let normalized: HashMap<String, String> = contracts
+            .iter()
+            .map(|(symbol, contract)| (symbol.clone(), contract.to_uppercase()))
+            .collect();
+        let changed: Vec<String> = {
+            let mut current = self.contracts.lock().unwrap();
+            let mut changed = Vec::new();
+            for (symbol, contract) in &normalized {
+                if current.get(symbol) != Some(contract) {
+                    changed.push(symbol.clone());
+                }
+            }
+            for symbol in current.keys() {
+                if !normalized.contains_key(symbol) {
+                    changed.push(symbol.clone());
+                }
+            }
+            *current = normalized;
+            changed
+        };
+        if changed.is_empty() {
+            return;
+        }
+        {
+            let mut published = self.published.lock().unwrap();
+            for symbol in &changed {
+                published.remove(symbol);
+            }
+        }
+        {
+            let mut interests = self.interests.lock().unwrap();
+            for symbol in &changed {
+                if let Some(entry) = interests.get_mut(symbol) {
+                    entry.attempted = None;
+                    entry.rebase_bucket = None;
+                }
+            }
+        }
+        self.wake.notify_one();
+    }
+
+    fn expected_contract(&self, symbol: &str) -> Option<String> {
+        self.contracts.lock().unwrap().get(symbol).cloned()
     }
 
     pub fn get(&self, symbol: &str, timeframe: Timeframe, now: NaiveDateTime) -> Option<KlineDto> {
@@ -179,7 +252,10 @@ impl LiveChartCache {
             .get(symbol)
             .filter(|entry| entry.base_end == base_end)
             .and_then(|entry| entry.quote.clone())
-            .filter(|quote| quote.at > requested_at);
+            .filter(|quote| quote.at > requested_at)
+            // 粗粒度天勤报价与校准基准同源，可直接采用；CTP 报价若与校准基准价差
+            // 过大则说明来自不同合约/异常源，宁可不套用。
+            .filter(|quote| !quote.from_ctp || bars_accept_price(&bars, quote.latest));
         if let Some(quote) = &quote {
             apply_quote(&mut bars, quote);
         }
@@ -187,6 +263,10 @@ impl LiveChartCache {
             .get(symbol)
             .filter(|entry| entry.base_end == base_end)
             .and_then(|entry| entry.volume_tracker.clone());
+        let last_ctp_at = published
+            .get(symbol)
+            .filter(|entry| entry.base_end == base_end)
+            .and_then(|entry| entry.last_ctp_at);
         let result = bars.values().cloned().collect();
         published.insert(
             symbol.into(),
@@ -197,6 +277,7 @@ impl LiveChartCache {
                 bars,
                 quote,
                 volume_tracker,
+                last_ctp_at,
             },
         );
         result
@@ -225,16 +306,26 @@ impl LiveChartCache {
                 rebase.push(snapshot.code.clone());
                 continue;
             }
+            // CTP 极速 Tick 正在供数时不拿（可能略滞后的）天勤轮询报价覆盖收盘价，
+            // 否则同一根实时柱会在两个来源之间周期性来回跳变。
+            if entry
+                .last_ctp_at
+                .is_some_and(|at| at.elapsed() < CTP_QUOTE_PRIORITY)
+            {
+                continue;
+            }
             let quote = entry.quote.get_or_insert(QuoteUpdate {
                 at: Instant::now(),
                 latest,
                 high: latest,
                 low: latest,
+                from_ctp: false,
             });
             quote.at = Instant::now();
             quote.latest = latest;
             quote.high = quote.high.max(latest);
             quote.low = quote.low.min(latest);
+            quote.from_ctp = false;
             apply_quote(&mut entry.bars, quote);
             entry.received = Instant::now();
             updated.extend(entry.bars.values().cloned());
@@ -260,13 +351,22 @@ impl LiveChartCache {
     pub fn update_ctp_tick(
         &self,
         symbol: &str,
+        instrument_id: &str,
         price: f64,
         cumulative_volume: u64,
         open_interest: f64,
         trading_day: &str,
         now: NaiveDateTime,
     ) -> Vec<KlineDto> {
-        if !price.is_finite() || price <= 0.0 {
+        if !price.is_finite() || price <= 0.0 || instrument_id.is_empty() {
+            return Vec::new();
+        }
+        // 只有与当前图表实际合约一致的 CTP Tick 才能进入该连续品种的实时柱；
+        // 换月期间旧主力合约仍在推 Tick，绝不能与新品种价格混在一起。
+        let Some(expected) = self.expected_contract(symbol) else {
+            return Vec::new();
+        };
+        if !instrument_id.eq_ignore_ascii_case(&expected) {
             return Vec::new();
         }
         let base_end = live_5m_end(now);
@@ -279,6 +379,12 @@ impl LiveChartCache {
             symbol,
             NaiveDateTime::parse_from_str(&base_end, FORMAT).unwrap_or(now),
         ) {
+            return Vec::new();
+        }
+
+        // 价格域体检：Tick 相对当前已校准实时柱偏离过大时，视为错合约/脏数据丢弃。
+        // 检查放在成交量/极值/报价状态之前，避免脏 Tick 污染任何后续状态。
+        if !bars_accept_price(&entry.bars, price) {
             return Vec::new();
         }
 
@@ -325,11 +431,13 @@ impl LiveChartCache {
             latest: price,
             high: price,
             low: price,
+            from_ctp: true,
         });
         quote.at = Instant::now();
         quote.latest = price;
         quote.high = quote.high.max(price);
         quote.low = quote.low.min(price);
+        quote.from_ctp = true;
 
         for bar in entry.bars.values_mut() {
             bar.high = bar.high.max(price);
@@ -341,6 +449,7 @@ impl LiveChartCache {
             }
             bar.source = "ctp_live_partial".into();
         }
+        entry.last_ctp_at = Some(Instant::now());
         entry.received = Instant::now();
         entry.bars.values().cloned().collect()
     }
@@ -645,6 +754,7 @@ mod tests {
     fn test_update_ctp_tick_continuous_volume_and_extremes() {
         let cache = LiveChartCache::default();
         let now = dt("2026-10-29 09:02:00");
+        cache.sync_contracts(&HashMap::from([("JD0".into(), "jd2701".into())]));
         // Initial seed from Tianqin 5m partial bar with volume 50.0
         cache.publish(
             "JD0",
@@ -653,28 +763,77 @@ mod tests {
         );
 
         // First CTP tick establishes baseline (cumulative volume 1000)
-        let bars1 = cache.update_ctp_tick("JD0", 106.0, 1000, 500.0, "20261029", now);
+        let bars1 = cache.update_ctp_tick("JD0", "jd2701", 106.0, 1000, 500.0, "20261029", now);
         assert!(!bars1.is_empty());
         let bar_5m = cache.get("JD0", Timeframe::M5, now).unwrap();
         assert_eq!(bar_5m.close, 106.0);
         assert_eq!(bar_5m.volume, 50.0); // Baseline established, no delta added yet
 
         // Second CTP tick with cumulative volume 1012 -> delta = +12
-        let bars2 = cache.update_ctp_tick("JD0", 112.0, 1012, 510.0, "20261029", now);
+        let bars2 = cache.update_ctp_tick("JD0", "jd2701", 107.0, 1012, 510.0, "20261029", now);
         assert!(!bars2.is_empty());
         let bar_5m = cache.get("JD0", Timeframe::M5, now).unwrap();
-        assert_eq!(bar_5m.high, 112.0); // High updated
-        assert_eq!(bar_5m.close, 112.0);
+        assert_eq!(bar_5m.high, 110.0); // Official seed high stays authoritative
+        assert_eq!(bar_5m.close, 107.0);
         assert_eq!(bar_5m.volume, 62.0); // 50 + 12 = 62
 
-        // Third CTP tick with cumulative volume 1015 -> delta = +3, low dropped to 95.0
-        let bars3 = cache.update_ctp_tick("JD0", 95.0, 1015, 520.0, "20261029", now);
+        // Third CTP tick with cumulative volume 1015 -> delta = +3
+        let bars3 = cache.update_ctp_tick("JD0", "JD2701", 106.2, 1015, 520.0, "20261029", now);
         assert!(!bars3.is_empty());
         let bar_5m = cache.get("JD0", Timeframe::M5, now).unwrap();
-        assert_eq!(bar_5m.low, 95.0); // Low updated
-        assert_eq!(bar_5m.close, 95.0);
+        assert_eq!(bar_5m.low, 99.0); // Official seed low stays authoritative
+        assert_eq!(bar_5m.close, 106.2);
         assert_eq!(bar_5m.volume, 65.0); // 62 + 3 = 65
         assert_eq!(bar_5m.hold, 520.0);
         assert_eq!(bar_5m.source, "ctp_live_partial");
+    }
+
+    #[test]
+    fn wrong_contract_or_wrong_price_ticks_never_contaminate_the_chart_candle() {
+        let cache = LiveChartCache::default();
+        let now = dt("2026-10-29 09:02:00");
+        cache.sync_contracts(&HashMap::from([("FU0".into(), "fu2705".into())]));
+        cache.publish(
+            "FU0",
+            vec![row("2026-10-29 09:05:00", 3660., 3680., 3655., 3668., 100.)],
+            now,
+        );
+
+        // 旧主力合约（价格水平不同）的 Tick 必须被彻底丢弃
+        let stale = cache.update_ctp_tick("FU0", "fu2701", 3758.0, 9000, 500.0, "20261029", now);
+        assert!(stale.is_empty());
+        let bar = cache.get("FU0", Timeframe::M15, now).unwrap();
+        assert_eq!((bar.high, bar.low, bar.close, bar.volume), (3680., 3655., 3668., 100.));
+
+        // 合约名对但价格明显不在当前图表价格域，也视为脏 Tick 丢弃
+        let spike = cache.update_ctp_tick("FU0", "fu2705", 3950.0, 9000, 500.0, "20261029", now);
+        assert!(spike.is_empty());
+        let bar = cache.get("FU0", Timeframe::M15, now).unwrap();
+        assert_eq!((bar.high, bar.low, bar.close, bar.volume), (3680., 3655., 3668., 100.));
+
+        // 正确合约的 Tick 正常生效
+        let ok = cache.update_ctp_tick("FU0", "fu2705", 3671.0, 9010, 505.0, "20261029", now);
+        assert!(!ok.is_empty());
+        let bar = cache.get("FU0", Timeframe::M15, now).unwrap();
+        assert_eq!((bar.close, bar.volume, bar.source.as_str()), (3671., 100., "ctp_live_partial"));
+    }
+
+    #[test]
+    fn contract_switch_clears_previous_contract_state() {
+        let cache = LiveChartCache::default();
+        let now = dt("2026-10-29 09:02:00");
+        cache.sync_contracts(&HashMap::from([("FU0".into(), "fu2701".into())]));
+        cache.publish(
+            "FU0",
+            vec![row("2026-10-29 09:05:00", 3700., 3720., 3690., 3710., 100.)],
+            now,
+        );
+        cache.update_ctp_tick("FU0", "fu2701", 3712.0, 1000, 500.0, "20261029", now);
+        assert!(cache.get("FU0", Timeframe::M15, now).is_some());
+
+        // 换月：合约切换后旧缓存立即作废，旧合约 Tick 不再写入
+        cache.sync_contracts(&HashMap::from([("FU0".into(), "fu2705".into())]));
+        assert!(cache.get("FU0", Timeframe::M15, now).is_none());
+        assert!(cache.update_ctp_tick("FU0", "fu2701", 3712.0, 1005, 505.0, "20261029", now).is_empty());
     }
 }

@@ -1003,10 +1003,29 @@ async fn collect_ctp_subscriptions(
         }
     }
 
-    // Resolve continuous symbols (e.g. EB0 -> eb2701) via cache -> live TQ -> rollovers.
-    // Never treat held/old position contracts in `contract_to_symbol` as the main contract.
+    // Resolve continuous symbols (e.g. EB0 -> eb2701).
+    // 优先使用已确认换月记录：它正是图表连续序列实际拼接的合约，天勤主连报价的
+    // underlying_symbol 在换月窗口可能滞后，若优先采用会把旧合约 Tick 注入新主连。
+    // 没有确认换月记录时再走缓存 -> 实时天勤报价兜底。
+    let rollover_contracts = match n_core::storage::repo::all_rollovers(&quote_ctx.db).await {
+        Ok(rows) => latest_rollover_contracts(&rows),
+        Err(error) => {
+            tracing::warn!(%error, "读取换月合约失败，暂用行情报价解析主连");
+            HashMap::new()
+        }
+    };
     let mut unresolved = Vec::new();
     for sym in &continuous_symbols {
+        if let Some(contract) = rollover_contracts.get(sym) {
+            let upper = contract.to_uppercase();
+            continuous_cache.insert(sym.clone(), (contract.clone(), Instant::now()));
+            contracts_by_upper
+                .entry(upper.clone())
+                .or_insert_with(|| contract.clone());
+            contract_to_symbol.insert(upper.clone(), sym.clone());
+            main_contract_to_symbol.insert(upper, sym.clone());
+            continue;
+        }
         if let Some((contract, cached_at)) = continuous_cache.get(sym) {
             if cached_at.elapsed() < Duration::from_secs(300) {
                 let upper = contract.to_uppercase();
@@ -1041,23 +1060,14 @@ async fn collect_ctp_subscriptions(
         }
     }
 
-    if !unresolved.is_empty() {
-        if let Ok(rollovers) = n_core::storage::repo::all_rollovers(&quote_ctx.db).await {
-            let latest_by_sym = latest_rollover_contracts(&rollovers);
-            let now_inst = Instant::now();
-            for sym in unresolved {
-                if let Some(contract) = latest_by_sym.get(&sym) {
-                    let upper = contract.to_uppercase();
-                    continuous_cache.insert(sym.clone(), (contract.clone(), now_inst));
-                    contracts_by_upper
-                        .entry(upper.clone())
-                        .or_insert_with(|| contract.clone());
-                    contract_to_symbol.insert(upper.clone(), sym.clone());
-                    main_contract_to_symbol.insert(upper, sym);
-                }
-            }
-        }
-    }
+    let chart_contracts: std::collections::HashMap<String, String> = main_contract_to_symbol
+        .iter()
+        .map(|(contract, symbol)| (symbol.clone(), contract.clone()))
+        .collect();
+    quote_ctx
+        .services
+        .live_chart
+        .sync_contracts(&chart_contracts);
 
     CtpSubscriptionPlan {
         subscribe_contracts: contracts_by_upper.into_values().collect(),
@@ -1853,6 +1863,7 @@ fn spawn_execution(ctx: Arc<ServerContext>) {
                                                         let now_dt = chrono::Local::now().naive_local();
                                                         let updated_bars = quote_ctx.services.live_chart.update_ctp_tick(
                                                             chart_symbol,
+                                                            &inst_upper,
                                                             last_price,
                                                             volume,
                                                             open_interest,
