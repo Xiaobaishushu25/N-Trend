@@ -724,3 +724,71 @@ fn contract_expiry_and_delivery_month_guards_enforce_cutoffs() {
         Some("delivery_month")
     );
 }
+
+#[test]
+fn v4_atr_ratio_gate_is_version_scoped_and_audited() {
+    let r = StrategyRegistry::default();
+    let mut p = parameters();
+    p.min_atr_ratio = 1.0;
+    let d = definition_v4(p.clone());
+    r.validate(&d).unwrap();
+    assert_eq!(d.code_version, V4);
+    assert_eq!(d.exit_policy, AK_EXIT);
+    assert_eq!(d.parameters["min_atr_ratio"], 1.0);
+    for key in V2_EXIT_PARAMETERS {
+        assert!(d.parameters.get(key).is_none());
+    }
+
+    // V2/V3 cannot opt into the V4 gate.
+    let mut legacy = definition_v3(parameters());
+    legacy.parameters["min_atr_ratio"] = json!(1.0);
+    assert!(r.validate(&legacy).is_err());
+    let mut legacy_v2 = definition(parameters());
+    legacy_v2.parameters["min_atr_ratio"] = json!(1.0);
+    assert!(r.validate(&legacy_v2).is_err());
+
+    let strategy = P4Strategy::for_version(p.clone(), V4).unwrap();
+    let mut low = signal();
+    low["atr_ratio"] = json!(0.95);
+    let (actions, decision) = signal_decision(&strategy, low);
+    assert!(actions.is_empty());
+    assert_eq!(decision["reason"], "atr_ratio_below_min");
+    assert_eq!(decision["values"]["atr_ratio"], 0.95);
+    assert_eq!(decision["values"]["min_atr_ratio"], 1.0);
+
+    let mut missing = signal();
+    missing.as_object_mut().unwrap().remove("atr_ratio");
+    let (actions, decision) = signal_decision(&strategy, missing);
+    assert!(actions.is_empty());
+    assert_eq!(decision["reason"], "atr_ratio_unavailable");
+
+    let mut ok = signal();
+    ok["atr_ratio"] = json!(1.05);
+    let (actions, decision) = signal_decision(&strategy, ok);
+    assert!(matches!(actions.first(), Some(TradeIntent::Open(_))), "{decision}");
+
+    // V3 stays unchanged even when a low ratio is present, and still records it for shadow stats.
+    let v3 = P4Strategy::for_version(parameters(), V3).unwrap();
+    let mut shadow = signal();
+    shadow["atr_ratio"] = json!(0.5);
+    let (actions, decision) = signal_decision(&v3, shadow);
+    assert!(matches!(actions.first(), Some(TradeIntent::Open(_))), "{decision}");
+    assert_eq!(decision["values"]["atr_ratio"], 0.5);
+    assert_eq!(decision["values"]["min_atr_ratio"], 0.0);
+
+    // min_atr_ratio=0 means record-only, never reject for ratio.
+    let mut shadow_v4 = parameters();
+    shadow_v4.min_atr_ratio = 0.0;
+    let strategy = P4Strategy::for_version(shadow_v4, V4).unwrap();
+    let mut low = signal();
+    low["atr_ratio"] = json!(0.2);
+    let (actions, _) = signal_decision(&strategy, low);
+    assert!(matches!(actions.first(), Some(TradeIntent::Open(_))));
+
+    // Range validation.
+    for bad in [-0.1, 5.1, f64::NAN] {
+        let mut bad_p = parameters();
+        bad_p.min_atr_ratio = bad;
+        assert!(P4Strategy::for_version(bad_p, V4).is_err());
+    }
+}

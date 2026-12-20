@@ -354,7 +354,8 @@ const isCandidate = computed(() => ['n_p2', 'n_b5_six', 'n_p3_v1', 'n_p4_v1'].in
 const isB5 = computed(() => strategy.value?.strategy_id === 'n_b5_six')
 const isP3 = computed(() => strategy.value?.strategy_id === 'n_p3_v1')
 const isP4 = computed(() => strategy.value?.strategy_id === 'n_p4_v1')
-const isP4V3 = computed(() => isP4.value && strategy.value?.code_version === '3')
+const isP4V3 = computed(() => isP4.value && ['3', '4'].includes(strategy.value?.code_version || ''))
+const isP4V4 = computed(() => isP4.value && strategy.value?.code_version === '4')
 const isBudgeted = computed(() => isP3.value || isP4.value)
 const isP3Single = computed(() => isP3.value && ['4', '5', '6'].includes(strategy.value?.code_version || ''))
 const isP3FixedRr = computed(() => isP3.value && ['5', '6'].includes(strategy.value?.code_version || ''))
@@ -373,12 +374,14 @@ function onStrategyVersionChanged() {
   lockP3SingleParameters()
   if (!strategy.value || !isP4.value) return
   strategy.value.exit_policy = isP4V3.value ? 'p4_fixed_s1_ak_exit_v1' : 'p4_exit_v1'
-  if (!isP4V3.value) return
   try {
     const next = JSON.parse(parameters.value)
-    delete next.s1_lock_ratio
-    delete next.trail_activate_r
-    delete next.trail_distance_r
+    if (!isP4V4.value) delete next.min_atr_ratio
+    if (isP4V3.value) {
+      delete next.s1_lock_ratio
+      delete next.trail_activate_r
+      delete next.trail_distance_r
+    }
     parameters.value = JSON.stringify(next, null, 2)
   } catch { setDialogError('请先修正策略参数中的 JSON。') }
 }
@@ -399,6 +402,7 @@ const p3MinNetRr = computed({ get: () => Number(p3Parameter('min_net_rr', 1)), s
 const p4MinV3Clean = computed({ get: () => Number(p3Parameter('min_v3_clean', 38)), set: (v: number) => updateP3Parameter('min_v3_clean', v) })
 const p4MaxTargetAtr = computed({ get: () => Number(p3Parameter('max_target_atr', 3.5)), set: (v: number) => updateP3Parameter('max_target_atr', v) })
 const p4NoFollowStopR = computed({ get: () => Number(p3Parameter('no_follow_stop_r', -0.6)), set: (v: number) => updateP3Parameter('no_follow_stop_r', v) })
+const p4MinAtrRatio = computed({ get: () => Number(p3Parameter('min_atr_ratio', 0)), set: (v: number) => updateP3Parameter('min_atr_ratio', v) })
 const p4S1LockRatio = computed({ get: () => Number(p3Parameter('s1_lock_ratio', 0.7)), set: (v: number) => updateP3Parameter('s1_lock_ratio', v) })
 const p4TrailActivateR = computed({ get: () => Number(p3Parameter('trail_activate_r', 1.8)), set: (v: number) => updateP3Parameter('trail_activate_r', v) })
 const p4TrailDistanceR = computed({ get: () => Number(p3Parameter('trail_distance_r', 0.8)), set: (v: number) => updateP3Parameter('trail_distance_r', v) })
@@ -1682,7 +1686,8 @@ watch(
                   <select v-model="strategy.code_version" class="form-select" @change="onStrategyVersionChanged">
                     <option v-for="s in trader.instanceCatalog?.modules.strategies.filter(s => s.id === strategy?.strategy_id)" :key="s.version" :value="s.version">{{ s.version }}</option>
                   </select>
-                  <span v-if="isP4V3" class="field-hint">P4 V3：原生 S1 全平与首根反向 K 保护。</span>
+                  <span v-if="isP4V4" class="field-hint">P4 V4（开发中）：V3 基础 + ATR20/ATR60 扩张态门槛；0=仅记录，&gt;0 拦截低于门槛的信号。</span>
+                  <span v-else-if="isP4V3" class="field-hint">P4 V3：原生 S1 全平与首根反向 K 保护。</span>
                   <span v-else-if="isP4" class="field-hint">P4 V2：S1 锁盈与延迟追踪。</span>
                   <span v-else-if="isP3V6" class="field-hint">持仓有利跳空、开盘未达 S1，60 秒内首次触及原生 S1 时暂停固定止盈。完整反向 5 分钟 K 线极值外一跳保护，只收紧。</span>
                   <span v-else-if="isP3FixedRr" class="field-hint">V5 固定最多一手，净盈亏比门槛 0.6，到目标全平。</span>
@@ -1785,6 +1790,10 @@ watch(
                 <div class="form-row">
                   <label class="form-label">软无跟随收紧止损（R）</label>
                   <input v-model.number="p4NoFollowStopR" type="number" min="-0.99" max="-0.01" step="0.01" class="form-input" required>
+                </div>
+                <div v-if="isP4V4" class="form-row">
+                  <label class="form-label">ATR20/ATR60 扩张态门槛（0=仅记录）</label>
+                  <input v-model.number="p4MinAtrRatio" type="number" min="0" max="5" step="0.01" class="form-input" required>
                 </div>
                 <div v-if="!isP4V3" class="form-row">
                   <label class="form-label">S1 锁盈比例（T）</label>

@@ -982,3 +982,50 @@ fn refresh_reference_fees_rejects_strategies_without_fee_profile() {
     };
     assert!(refresh_reference_fees(&native).is_err());
 }
+
+#[test]
+fn atr_ratio_uses_only_completed_bars_before_warning_bar() {
+    use crate::analyze::model::{Bar, DT};
+    let mut dt = DT::from_bar_ts("2026-11-12 09:00:00").unwrap();
+    let mut bars = Vec::new();
+    for i in 0..61 {
+        let tr = if i < 45 {
+            10.0
+        } else if i < 60 {
+            20.0
+        } else {
+            1000.0 // warning bar itself must not affect the ratio
+        };
+        bars.push(Bar {
+            dt,
+            open: 100.,
+            high: 100. + tr,
+            low: 100.,
+            close: 100.,
+            volume: 1.,
+            hold: 0.,
+            rollover: false,
+        });
+        dt = dt.add_minutes(15);
+    }
+    let warning = bars[60].dt.to_bar_ts();
+    let ratio = atr_ratio_before_warning(&bars, &warning).unwrap();
+    // ATR60 at bar 59 = (45*10 + 15*20)/60 = 12.5;
+    // ATR20 = (5*10 + 15*20)/20 = 17.5 -> 1.4
+    assert!((ratio - 1.4).abs() < 1e-9, "{ratio}");
+    // Future bars after warning must not change it.
+    let mut extended = bars.clone();
+    extended.push(Bar {
+        dt: bars[60].dt.add_minutes(15),
+        open: 100.,
+        high: 10000.,
+        low: 100.,
+        close: 100.,
+        volume: 1.,
+        hold: 0.,
+        rollover: false,
+    });
+    assert!((atr_ratio_before_warning(&extended, &warning).unwrap() - ratio).abs() < 1e-12);
+    // Fewer than 60 completed bars before warning -> unavailable.
+    assert!(atr_ratio_before_warning(&bars[2..], &warning).is_none());
+}

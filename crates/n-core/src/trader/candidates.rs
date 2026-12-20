@@ -458,6 +458,27 @@ pub fn warning_context(raw: &[Kline], warning_ts: &str) -> Result<Option<Warning
     }))
 }
 
+pub const ATR_RATIO_FAST: usize = 20;
+pub const ATR_RATIO_SLOW: usize = 60;
+
+/// 预警K线之前（不含预警K线本身）的 15m ATR20/ATR60，口径与 2026-12-20 复核脚本一致。
+/// 只使用预警K线之前已经收盘的 bar；历史不足 60 根时返回 None。
+pub fn atr_ratio_before_warning(
+    bars: &[crate::analyze::model::Bar],
+    warning_ts: &str,
+) -> Option<f64> {
+    let warning = crate::analyze::model::DT::from_bar_ts(warning_ts)?;
+    let end = bars.partition_point(|bar| bar.dt < warning);
+    if end < ATR_RATIO_SLOW {
+        return None;
+    }
+    let history = &bars[..end];
+    let idx = end - 1;
+    let fast = crate::analyze::indicators::atr(history, ATR_RATIO_FAST)[idx]?;
+    let slow = crate::analyze::indicators::atr(history, ATR_RATIO_SLOW)[idx]?;
+    (fast.is_finite() && fast > 0. && slow.is_finite() && slow > 0.).then_some(fast / slow)
+}
+
 /// 前一交易日的日线趋势快照。只使用预警日之前的完整交易日，供 P4 的强势延续判断使用。
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct DailyTrend {
@@ -637,6 +658,7 @@ pub struct CandidateStrategy {
     min_net_rr: f64,
     require_grade_ab: bool,
     min_s1_atr_pct: f64,
+    min_atr_ratio: f64,
     no_follow_mode: NoFollowMode,
     weekend_exit_lead_seconds: i64,
     #[cfg(test)]
@@ -669,6 +691,7 @@ impl CandidateStrategy {
             min_net_rr: 1.,
             require_grade_ab: false,
             min_s1_atr_pct: 0.,
+            min_atr_ratio: 0.,
             no_follow_mode: NoFollowMode::Close,
             weekend_exit_lead_seconds: DEFAULT_WEEKEND_LEAD_SECONDS,
             #[cfg(test)]
@@ -688,6 +711,7 @@ impl CandidateStrategy {
             min_net_rr: 1.,
             require_grade_ab: false,
             min_s1_atr_pct: 0.,
+            min_atr_ratio: 0.,
             no_follow_mode: NoFollowMode::Close,
             weekend_exit_lead_seconds: DEFAULT_WEEKEND_LEAD_SECONDS,
             #[cfg(test)]
@@ -717,6 +741,14 @@ impl CandidateStrategy {
             "S1 ATR20/入场价门槛必须在 (0, 0.05) 区间"
         );
         self.min_s1_atr_pct = min_s1_atr_pct;
+        Ok(self)
+    }
+    fn with_min_atr_ratio(mut self, min_atr_ratio: f64) -> Result<Self> {
+        ensure!(
+            min_atr_ratio.is_finite() && (0.0..=5.0).contains(&min_atr_ratio),
+            "ATR扩张态门槛必须在 [0, 5] 区间（0为关闭/仅记录）"
+        );
+        self.min_atr_ratio = min_atr_ratio;
         Ok(self)
     }
     fn with_soft_no_follow(mut self, stop_r: f64) -> Result<Self> {
@@ -873,6 +905,9 @@ impl CandidateStrategy {
             + s.fees
                 .bound(forecast, s.stop - s.sign() * s.tick, s.multiplier);
         let v3_clean = extract_v3_clean(p);
+        let atr_ratio = p["atr_ratio"]
+            .as_f64()
+            .filter(|v| v.is_finite() && *v > 0.);
         let score_reason = match self.score_rule {
             ScoreRule::LegacyMin(min_score) => (s.score < min_score).then_some("score_below_min"),
             ScoreRule::V3CleanMin(min_v3) => match v3_clean {
@@ -906,6 +941,12 @@ impl CandidateStrategy {
             Some("atr_unavailable")
         } else if !(self.min_risk_atr..=2.5).contains(&(s.risk / s.atr14)) {
             Some("atr_out_of_range")
+        } else if self.min_atr_ratio > 0. && atr_ratio.is_none() {
+            Some("atr_ratio_unavailable")
+        } else if self.min_atr_ratio > 0.
+            && atr_ratio.is_some_and(|v| v + 1e-12 < self.min_atr_ratio)
+        {
+            Some("atr_ratio_below_min")
         } else if !s.net_space(forecast, self.min_net_rr) {
             Some("filtered_net_rr_plan")
         } else {
@@ -922,6 +963,8 @@ impl CandidateStrategy {
         values["s1_atr20"] = json!(s.s1_atr20);
         values["s1_atr_pct"] = json!(s1_atr_pct);
         values["min_s1_atr_pct"] = json!(self.min_s1_atr_pct);
+        values["atr_ratio"] = json!(atr_ratio);
+        values["min_atr_ratio"] = json!(self.min_atr_ratio);
         match self.score_rule {
             ScoreRule::LegacyMin(min_score) => {
                 values["min_score"] = json!(min_score);

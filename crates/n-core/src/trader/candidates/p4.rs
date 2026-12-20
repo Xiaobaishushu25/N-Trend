@@ -10,6 +10,7 @@ pub const ID: &str = "n_p4_v1";
 pub const VERSION: &str = "2";
 pub const EXIT: &str = "p4_exit_v1";
 pub const V3: &str = "3";
+pub const V4: &str = "4";
 pub const AK_EXIT: &str = "p4_fixed_s1_ak_exit_v1";
 pub const SIZING: &str = "p4_risk_budget_v1";
 const MAX_TARGET_ATR: f64 = 3.5;
@@ -44,8 +45,15 @@ pub struct P4Parameters {
     pub trail_activate_r: f64,
     #[serde(default = "default_trail_distance_r")]
     pub trail_distance_r: f64,
+    /// 15m ATR20/ATR60 下限；0 表示关闭（仅记录，供影子观察）。仅 P4 V4 支持。
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub min_atr_ratio: f64,
     #[serde(default)]
     pub entry_cutoffs: BTreeMap<String, String>,
+}
+
+fn is_zero(v: &f64) -> bool {
+    *v == 0.0
 }
 
 fn default_risk_budget_yuan() -> f64 {
@@ -97,6 +105,7 @@ impl P4Parameters {
             s1_lock_ratio: default_s1_lock_ratio(),
             trail_activate_r: default_trail_activate_r(),
             trail_distance_r: default_trail_distance_r(),
+            min_atr_ratio: 0.,
             entry_cutoffs: BTreeMap::new(),
         }
     }
@@ -152,6 +161,10 @@ impl P4Parameters {
                 && self.trail_distance_r < self.trail_activate_r,
             "P4 追踪回撤距离必须为正且小于激活阈值"
         );
+        ensure!(
+            self.min_atr_ratio.is_finite() && (0.0..=5.0).contains(&self.min_atr_ratio),
+            "P4 ATR扩张态门槛必须在 [0, 5] 区间（0为关闭/仅记录）"
+        );
         ContractGuard::validate_cutoffs(&self.entry_cutoffs, "P4")?;
         Ok(())
     }
@@ -164,6 +177,7 @@ pub struct P4Strategy {
     min_v3_clean: f64,
     min_net_rr: f64,
     max_target_atr: f64,
+    min_atr_ratio: f64,
     entry_cutoffs: BTreeMap<String, String>,
 }
 
@@ -174,20 +188,28 @@ impl P4Strategy {
 
     fn for_version(p: P4Parameters, version: &str) -> Result<Self> {
         p.validate()?;
+        ensure!(
+            version == V4 || p.min_atr_ratio == 0.,
+            "只有 P4 V4 支持 ATR 扩张态门槛"
+        );
         let mut base = CandidateStrategy::with_min_v3_clean(p.common(), p.min_v3_clean)?
             .without_atr_floor()
             .with_min_net_rr(p.min_net_rr)?
             .with_grade_ab()
             .with_min_s1_atr_pct(0.003)?
             .with_soft_no_follow(p.no_follow_stop_r)?;
+        if version == V4 {
+            base = base.with_min_atr_ratio(p.min_atr_ratio)?;
+        }
         base.weekend_exit_lead_seconds = WEEKEND_EXIT_LEAD_SECONDS;
         Ok(Self {
             base,
-            first_ak: version == V3,
+            first_ak: version == V3 || version == V4,
             budget: p.budget()?,
             min_v3_clean: p.min_v3_clean,
             min_net_rr: p.min_net_rr,
             max_target_atr: p.max_target_atr,
+            min_atr_ratio: p.min_atr_ratio,
             entry_cutoffs: p.entry_cutoffs,
         })
     }
@@ -291,6 +313,7 @@ impl Strategy for P4Strategy {
                     decision["reason"] = json!(reason);
                     decision["values"]["risk_budget_yuan"] = json!(self.budget.yuan());
                     decision["values"]["min_v3_clean"] = json!(self.min_v3_clean);
+                    decision["values"]["min_atr_ratio"] = json!(self.min_atr_ratio);
                     decision["values"]["target_atr"] = json!(target_atr);
                     decision["values"]["max_target_atr"] = json!(self.max_target_atr);
                     decision["values"]["planned_net_rr"] = json!(net_rr);
@@ -312,6 +335,7 @@ impl Strategy for P4Strategy {
                 "max_lots": self.budget.max_lots,
                 "approved_lots": lots,
                 "min_v3_clean": self.min_v3_clean,
+                "min_atr_ratio": self.min_atr_ratio,
                 "max_target_atr": self.max_target_atr,
                 "net_rr": net_rr,
                 "exit_mode": if self.first_ak { "fixed_s1_ak" } else { "s1" },
@@ -432,6 +456,19 @@ pub fn definition_v3(parameters: P4Parameters) -> StrategyDefinition {
     d
 }
 
+/// V4：准入与 V3 相同，额外支持 `min_atr_ratio` 门槛（0=关闭仅记录）。
+pub fn definition_v4(parameters: P4Parameters) -> StrategyDefinition {
+    let mut d = definition(parameters);
+    d.code_version = V4.into();
+    d.exit_policy = AK_EXIT.into();
+    if let Some(parameters) = d.parameters.as_object_mut() {
+        for key in V2_EXIT_PARAMETERS {
+            parameters.remove(key);
+        }
+    }
+    d
+}
+
 const V2_EXIT_PARAMETERS: [&str; 3] = ["s1_lock_ratio", "trail_activate_r", "trail_distance_r"];
 
 pub fn validate_definition(d: &StrategyDefinition) -> Result<()> {
@@ -445,19 +482,23 @@ pub fn validate_definition(d: &StrategyDefinition) -> Result<()> {
         ensure!(
             matches!(
                 (d.code_version.as_str(), d.exit_policy.as_str()),
-                (VERSION, EXIT) | (V3, AK_EXIT)
+                (VERSION, EXIT) | (V3, AK_EXIT) | (V4, AK_EXIT)
             ) && d.sizing_policy == SIZING,
             "P4必须使用与代码版本配套的退出模块及单手金额预算"
         );
         ensure!(
-            d.code_version != V3
+            !matches!(d.code_version.as_str(), V3 | V4)
                 || V2_EXIT_PARAMETERS
                     .iter()
                     .all(|key| d.parameters.get(key).is_none()),
-            "P4 V3 不接受 V2 的锁盈与追踪参数"
+            "P4 V3/V4 不接受 V2 的锁盈与追踪参数"
         );
         let parameters = serde_json::from_value::<P4Parameters>(d.parameters.clone())?;
         parameters.validate()?;
+        ensure!(
+            d.code_version == V4 || parameters.min_atr_ratio == 0.,
+            "只有 P4 V4 支持 ATR 扩张态门槛"
+        );
     }
     Ok(())
 }
@@ -472,6 +513,12 @@ pub fn register(r: &mut StrategyRegistry) {
         Ok(Box::new(P4Strategy::for_version(
             serde_json::from_value(p.clone())?,
             V3,
+        )?))
+    });
+    r.register_strategy(ID, V4, |p| {
+        Ok(Box::new(P4Strategy::for_version(
+            serde_json::from_value(p.clone())?,
+            V4,
         )?))
     });
     r.register_sizing(SIZING, Arc::new(RiskBudget));

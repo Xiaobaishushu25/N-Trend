@@ -685,6 +685,9 @@ pub async fn register_execution_signals(
             .and_then(|i| {
                 n_core::analyze::indicators::atr(bars, n_core::analyze::model::ATR_PERIOD)[i]
             });
+        // 预警K线之前（不含预警K线）的 15m ATR20/ATR60；与 2026-12-20 复核脚本同口径。
+        let atr_ratio =
+            n_core::trader::candidates::atr_ratio_before_warning(bars, &signal.warning_ts);
         let quality = quality_by_event.get(&signal.id);
         let v3_clean = quality.and_then(|q| q.v3.as_ref().and_then(|v| v.v3_clean));
         for target in &targets {
@@ -699,6 +702,7 @@ pub async fn register_execution_signals(
             let mut payload = serde_json::to_value(signal).unwrap_or_default();
             payload["s1_wick_ratio"] = serde_json::json!(s1_wick_ratio);
             payload["s1_atr20"] = serde_json::json!(s1_atr20);
+            payload["atr_ratio"] = serde_json::json!(atr_ratio);
             if let Some(v3) = v3_clean {
                 payload["v3_clean"] = serde_json::json!(v3);
             }
