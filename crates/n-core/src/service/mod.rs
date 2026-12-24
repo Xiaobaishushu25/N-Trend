@@ -6753,6 +6753,9 @@ mod tests {
         assert!(Arc::ptr_eq(&derived_before, &derived_after));
         let raw_after = services.shared_raw_for("RB0").await.unwrap();
         assert_eq!(raw_after.len(), raw_before.len() + 2);
+        assert_eq!(raw_after.capacity(), raw_after.len());
+        assert_eq!(raw_before.len(), 26);
+        assert_eq!(raw_before.last().unwrap().close, 125.);
         assert_eq!(raw_after[raw_after.len() - 2].close, 126.);
         assert_eq!(raw_after.last().unwrap().close, 127.);
         repo::upsert_klines(
@@ -6778,6 +6781,27 @@ mod tests {
                 .collect::<Vec<_>>(),
         );
         assert_eq!(derived_before[3].close, 103.);
+        repo::upsert_klines(
+            &db,
+            vec![fetch_to_model("RB0", "15m", "derived", &bar(390, 128.))],
+        )
+        .await
+        .unwrap();
+        // A derived bar is invisible until the raw 5m cutoff reaches it.
+        let pending = services.shared_bars_for("RB0", "15m").await.unwrap();
+        assert_eq!(pending.len(), corrected.len());
+        repo::upsert_klines(
+            &db,
+            vec![fetch_to_model("RB0", "5m", "raw", &bar(390, 128.))],
+        )
+        .await
+        .unwrap();
+        let appended = services.shared_bars_for("RB0", "15m").await.unwrap();
+        assert_eq!(appended.len(), corrected.len() + 1);
+        assert_eq!(appended.capacity(), appended.len());
+        assert_eq!(appended[3].close, 105.5);
+        assert_eq!(appended.last().unwrap().close, 128.);
+        assert_eq!(corrected.last().unwrap().close, 125.);
     }
 
     #[tokio::test]

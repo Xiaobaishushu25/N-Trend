@@ -313,12 +313,59 @@ pub async fn login(
 ) -> Json<ApiResponse<Value>> {
     response(crate::ctp_login::login(&ctx, &id, input).await)
 }
-pub async fn snapshot(
+#[derive(Deserialize)]
+pub struct SnapshotQuery {
+    live: Option<u8>,
+}
+
+pub async fn archive(
     State(ctx): State<Arc<ServerContext>>,
     _: AuthDevice,
     Path(id): Path<String>,
+    Query(query): Query<crate::trader_view::ArchiveQuery>,
 ) -> Json<ApiResponse<Value>> {
-    response(async { manager(&ctx)?.snapshot(&id).await }.await)
+    response(
+        async {
+            let runtime = manager(&ctx)?.get(&id).await?;
+            let published = runtime.published.read().await.clone();
+            anyhow::ensure!(!published.is_empty(), "交易快照正在同步");
+            tokio::task::spawn_blocking(move || crate::trader_view::archive(&published, query))
+                .await?
+        }
+        .await,
+    )
+}
+
+pub async fn snapshot(
+    Query(query): Query<SnapshotQuery>,
+    State(ctx): State<Arc<ServerContext>>,
+    _: AuthDevice,
+    Path(id): Path<String>,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let result: anyhow::Result<_> = async {
+        let manager = manager(&ctx)?;
+        let runtime = manager.get(&id).await?;
+        let mut published = runtime.published.read().await.clone();
+        if published.is_empty() {
+            published = manager
+                .build_shared_snapshot(&id, &mut Default::default())
+                .await?;
+        }
+        // Serialize the immutable baseline directly, outside the async workers.
+        // Both the live and legacy endpoints retain the same response envelope.
+        Ok(tokio::task::spawn_blocking(move || {
+            let snapshot = if query.live == Some(1) {
+                crate::trader_view::live(published)
+            } else {
+                published
+            };
+            Json(ApiResponse::ok(snapshot)).into_response()
+        })
+        .await?)
+    }
+    .await;
+    result.unwrap_or_else(|error| response(Err(error)).into_response())
 }
 #[derive(Deserialize)]
 pub struct Page {
@@ -715,6 +762,82 @@ mod tests {
             .unwrap();
         (status, serde_json::from_slice(&bytes).unwrap())
     }
+    // Use the actual handshake, auth middleware and a loopback-only socket.
+    async fn scoped_stream_roundtrip(router: axum::Router, ctx: &Arc<ServerContext>) {
+        use futures_util::{SinkExt, StreamExt};
+        use n_protocol::ws::WsClientMessage;
+        use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}/api/v2/ws", listener.local_addr().unwrap());
+        let task = tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+        *ctx.trader_snapshot.write().await =
+            n_protocol::trader_stream::SharedTraderSnapshot::from_value(
+                json!({"history":[{"id":"must_not_leak"}]}),
+            );
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            for _ in 0..2 {
+                let mut request = url.as_str().into_client_request().unwrap();
+                for (key, value) in [
+                    ("authorization", "Bearer read-test"),
+                    ("X-Ntrend-Trader-Scoped", "1"),
+                    (
+                        n_protocol::version::RELEASE_HEADER,
+                        n_protocol::CURRENT_SERVER_VERSION,
+                    ),
+                    (n_protocol::version::API_HEADER, n_protocol::API_VERSION),
+                ] {
+                    request.headers_mut().insert(key, value.parse().unwrap());
+                }
+                let (mut socket, _) = tokio_tungstenite::connect_async(request).await.unwrap();
+                for enabled in [true, false] {
+                    let msg = WsClientMessage::TraderSubscribe {
+                        instances: if enabled {
+                            vec!["default".into()]
+                        } else {
+                            vec![]
+                        },
+                        overview: vec![],
+                    };
+                    socket
+                        .send(Message::Text(serde_json::to_string(&msg).unwrap()))
+                        .await
+                        .unwrap();
+                    let next = socket.next().await.unwrap().unwrap();
+                    assert_eq!(
+                        serde_json::from_str::<Value>(next.to_text().unwrap()).unwrap()["topic"],
+                        "trader.subscribed"
+                    );
+                    ctx.realtime_hub
+                        .broadcast(1, "trader.heartbeat", json!({"revision":5}))
+                        .await;
+                    ctx.realtime_hub
+                        .broadcast_kline(2, "kline.partial", "PB0", "15m", json!({"close":101}))
+                        .await;
+                    if enabled {
+                        let next = socket.next().await.unwrap().unwrap();
+                        assert_eq!(
+                            serde_json::from_str::<Value>(next.to_text().unwrap()).unwrap()
+                                ["topic"],
+                            "trader.heartbeat"
+                        );
+                    }
+                    let chart = socket.next().await.unwrap().unwrap();
+                    assert_eq!(
+                        serde_json::from_str::<Value>(chart.to_text().unwrap()).unwrap()["topic"],
+                        "kline.partial"
+                    );
+                }
+                socket.close(None).await.unwrap();
+            }
+        })
+        .await
+        .expect("subscription must not wait for a baseline frame");
+        task.abort();
+        *ctx.trader_snapshot.write().await = Default::default();
+    }
+
     #[tokio::test]
     async fn http_routes_authenticate_and_legacy_config_always_targets_default() {
         let root =
@@ -758,6 +881,7 @@ mod tests {
         .unwrap();
         ctx.instances.set(manager).ok().unwrap();
         let router = crate::api::build_router(ctx.clone());
+        scoped_stream_roundtrip(router.clone(), &ctx).await;
         assert_eq!(
             call(
                 &router,
@@ -839,6 +963,29 @@ mod tests {
             let decoded: Value = serde_json::from_slice(&bytes).unwrap();
             assert_eq!(decoded["data"], fixture);
         }
+        *runtime.published.write().await =
+            n_protocol::trader_stream::SharedTraderSnapshot::from_value(json!({
+                "instance_id":id,"history_version":"abc","history":[{"id":"one","signal_evidence":{"id":12}}],
+                "conditions":[{"id":"ended","state":"expired"},{"id":"a","state":"working"}]
+            }));
+        let (_, live) = call(
+            &router,
+            "GET",
+            &format!("/api/v2/trader/instances/{id}/snapshot?live=1"),
+            Some("read-test"),
+            Value::Null,
+        )
+        .await;
+        assert!(live["data"].get("history").is_none());
+        assert_eq!(live["data"]["conditions"].as_array().unwrap().len(), 1);
+        let path =
+            format!("/api/v2/trader/instances/{id}/archive?kind=history&version=abc&indices=0");
+        assert_eq!(
+            call(&router, "GET", &path, None, Value::Null).await.0,
+            StatusCode::UNAUTHORIZED
+        );
+        let (_, page) = call(&router, "GET", &path, Some("read-test"), Value::Null).await;
+        assert_eq!(page["data"]["items"][0]["signal_evidence"]["id"], 12);
         *runtime.published.write().await = Default::default();
         let (_, snapshot) = call(
             &router,
@@ -998,7 +1145,9 @@ mod tests {
         assert_eq!(empty_ov["success"], true);
         let rows = empty_ov["data"]["instances"].as_array().unwrap();
         assert_eq!(rows.len(), 3);
-        assert!(rows.iter().all(|row| row["overview_ready"] == false && row["account"].is_null()));
+        assert!(rows
+            .iter()
+            .all(|row| row["overview_ready"] == false && row["account"].is_null()));
 
         // Populate r.published for the paper instance and verify strict whitelist projection & ids filter.
         let mut pub_snap = n_protocol::trader_stream::SharedTraderSnapshot::default();
@@ -1006,18 +1155,38 @@ mod tests {
         pub_snap.insert("_revision", json!(7));
         pub_snap.insert("paused", json!(false));
         pub_snap.insert("bridge_online", json!(true));
-        pub_snap.insert("health", json!({ "ready": true, "sync_pending": false, "account_updated_at": 100.0 }));
+        pub_snap.insert(
+            "health",
+            json!({ "ready": true, "sync_pending": false, "account_updated_at": 100.0 }),
+        );
         pub_snap.insert("account", json!({ "balance": 200000.0, "available": 180000.0, "margin": 20000.0, "position_profit": 350.0, "updated_at": 100.0 }));
-        pub_snap.insert("broker_positions", json!([{ "instrument_id": "pb2611", "direction": "buy", "position": 2 }]));
+        pub_snap.insert(
+            "broker_positions",
+            json!([{ "instrument_id": "pb2611", "direction": "buy", "position": 2 }]),
+        );
         pub_snap.insert("managed_positions", json!([
             { "id": "active-1", "instrument_id": "pb2611", "direction": "up", "volume": 2, "fill_price": 16000.0, "is_closed": false },
             { "id": "closed-1", "instrument_id": "pb2611", "direction": "up", "volume": 0, "fill_price": 15900.0, "is_closed": true }
         ]));
-        pub_snap.insert("position_quotes", json!({ "PB2611": { "price": 16050.0, "timestamp": 100, "valid": true } }));
-        pub_snap.insert("statistics", json!({ "total_trades": 5, "today_closed_count": 2 }));
+        pub_snap.insert(
+            "position_quotes",
+            json!({ "PB2611": { "price": 16050.0, "timestamp": 100, "valid": true } }),
+        );
+        pub_snap.insert(
+            "statistics",
+            json!({ "total_trades": 5, "today_closed_count": 2 }),
+        );
         pub_snap.insert("history", json!([{ "id": "should-not-appear" }]));
         pub_snap.insert("conditions", json!([{ "id": "cond-should-not-appear" }]));
-        *ctx.instances.get().unwrap().get(id).await.unwrap().published.write().await = pub_snap;
+        *ctx.instances
+            .get()
+            .unwrap()
+            .get(id)
+            .await
+            .unwrap()
+            .published
+            .write()
+            .await = pub_snap;
 
         let (_, filtered_ov) = call(
             &router,

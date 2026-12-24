@@ -18,6 +18,7 @@ pub async fn ws_handler(
 ) -> impl IntoResponse {
     let enabled = |name| headers.get(name).is_some_and(|value| value == "1");
     let capabilities = ClientCapabilities {
+        scoped_trader: enabled("X-Ntrend-Trader-Scoped"),
         trader_delta: enabled("X-Ntrend-Trader-Delta"),
         gzip: enabled("X-Ntrend-Ws-Gzip"),
         compact_diagnostics: enabled("X-Ntrend-Trader-Compact-Diagnostics"),
@@ -33,7 +34,11 @@ async fn handle_socket(
     capabilities: ClientCapabilities,
 ) {
     // Keep the baseline before all deltas published to this client.
-    let (client_id, mut rx, disconnect) = {
+    let (client_id, mut rx, disconnect) = if capabilities.scoped_trader {
+        ctx.realtime_hub
+            .register_with_baseline(device.id.clone(), device.role.clone(), capabilities, None)
+            .await
+    } else {
         let _slot = ctx.realtime_hub.baseline_slot().await;
         let snapshot = ctx.trader_snapshot.read().await;
         let baseline = (!snapshot.is_empty()).then(|| (ctx.next_event_seq(), &*snapshot));
@@ -80,6 +85,14 @@ async fn handle_socket(
                 Message::Text(text) => {
                     if let Ok(client_msg) = serde_json::from_str::<WsClientMessage>(&text) {
                         match client_msg {
+                            WsClientMessage::TraderSubscribe {
+                                instances,
+                                overview,
+                            } => {
+                                hub_clone
+                                    .subscribe_trader(client_id, instances, overview)
+                                    .await;
+                            }
                             WsClientMessage::Subscribe {
                                 symbols,
                                 timeframes,

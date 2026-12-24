@@ -92,6 +92,8 @@ struct PositionQuoteSnapshot {
 pub struct ExecutionSnapshotCache {
     conditions: SharedState<HashMap<String, ConditionOrder>>,
     condition_rows: Arc<ConditionRows>,
+    history_version: String,
+    rejected_version: Option<String>,
     positions: Option<CachedField<SharedState<HashMap<String, ManagedPosition>>>>,
     position_quotes: Option<CachedField<BTreeMap<String, PositionQuoteSnapshot>>>,
     history: Option<
@@ -107,9 +109,20 @@ pub struct ExecutionSnapshotCache {
     comparison_summary: Option<CachedField<ComparisonSummaryKey>>,
     calendar_health: Option<CachedField<CalendarHealthKey>>,
     strategy_revisions: Option<CachedField<RevisionSource>>,
-    strategy_states: Option<CachedField<SharedState<HashMap<String, Value>>>>,
-    entry_decisions: Option<CachedField<SharedState<HashMap<String, Value>>>>,
     symbol_slots: Option<CachedField<SharedState<HashMap<String, String>>>>,
+}
+
+// Project only the display fields. Never change the execution or persistence type.
+fn display_condition(row: &ConditionOrder) -> serde_json::Result<Arc<serde_json::value::RawValue>> {
+    let mut display = row.clone();
+    let plan = display.frozen.take();
+    let mut value = serde_json::to_value(display)?;
+    if let Some(plan) = plan {
+        value["frozen"] = json!({"definition": {
+            "strategy_id": plan.definition.strategy_id, "revision": plan.definition.revision
+        }});
+    }
+    Ok(Arc::from(serde_json::value::to_raw_value(&value)?))
 }
 
 impl ExecutionState {
@@ -344,8 +357,8 @@ impl ExecutionEngine {
                 s.definition.clone(),
                 s.paused,
                 close_progress,
-                FieldUpdate::capture(&cache.strategy_states, &s.strategy_states),
-                FieldUpdate::capture(&cache.entry_decisions, &s.entry_decisions),
+                s.strategy_states.0.clone(),
+                s.entry_decisions.0.clone(),
                 FieldUpdate::capture(&cache.symbol_slots, &s.symbol_slots),
             ))
         } else {
@@ -379,9 +392,26 @@ impl ExecutionEngine {
             let updates = conditions
                 .iter()
                 .filter(|(id, row)| cache.conditions.get(*id) != Some(*row))
-                .map(|(id, row)| Ok((id.clone(), Arc::from(serde_json::value::to_raw_value(row)?))))
+                .map(|(id, row)| Ok((id.clone(), display_condition(row)?)))
                 .collect::<Result<Vec<_>>>()?;
             if !updates.is_empty() || cache.conditions.len() != conditions.len() {
+                // Rejections remain visible in the UI but may accumulate indefinitely.
+                // Invalidate their HTTP list only on a change to a rejected row.
+                let rejection_changed =
+                    |before: &SharedState<HashMap<String, ConditionOrder>>,
+                     after: &SharedState<HashMap<String, ConditionOrder>>| {
+                        before.iter().any(|(id, row)| {
+                            row.state == ConditionState::Rejected && after.get(id) != Some(row)
+                        })
+                    };
+                if rejection_changed(&conditions, &cache.conditions)
+                    || rejection_changed(&cache.conditions, &conditions)
+                {
+                    cache.rejected_version = conditions
+                        .values()
+                        .any(|c| c.state == ConditionState::Rejected)
+                        .then(|| uuid::Uuid::new_v4().to_string());
+                }
                 let rows = Arc::make_mut(&mut cache.condition_rows);
                 rows.retain(|id, _| conditions.contains_key(id));
                 rows.extend(updates);
@@ -389,6 +419,7 @@ impl ExecutionEngine {
             cache.conditions = conditions;
         }
         fields.insert_conditions(cache.condition_rows.clone());
+        fields.insert("rejected_version", json!(cache.rejected_version));
         fields.insert_shared(
             "managed_positions",
             positions.render(&mut cache.positions, |items| {
@@ -399,6 +430,10 @@ impl ExecutionEngine {
             "position_quotes",
             position_quotes.render_json(&mut cache.position_quotes)?,
         );
+        if matches!(&history, FieldUpdate::Changed(_)) {
+            cache.history_version = uuid::Uuid::new_v4().to_string();
+        }
+        fields.insert("history_version", json!(cache.history_version));
         let history = history.render(&mut cache.history, |(data, fees, today)| {
             let mut history = serde_json::to_value(data)?;
             let mut statistics = serde_json::to_value(Self::trade_statistics(data))?;
@@ -483,11 +518,10 @@ impl ExecutionEngine {
             fields.insert("strategy", serde_json::to_value(&definition)?);
             fields.insert("paused", json!(paused));
             fields.insert("close_progress", close_progress);
-            diagnostics.insert_shared("states", states.render_json(&mut cache.strategy_states)?);
-            diagnostics.insert_shared(
-                "entry_decisions",
-                entry_decisions.render_json(&mut cache.entry_decisions)?,
-            );
+            // These maps already contain JSON. SharedState uses copy-on-write,
+            // so an outstanding REST request still observes its original revision.
+            diagnostics.insert_shared_map("states", states);
+            diagnostics.insert_shared_map("entry_decisions", entry_decisions);
             diagnostics.insert_shared(
                 "symbol_slots",
                 symbol_slots.render_json(&mut cache.symbol_slots)?,

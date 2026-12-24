@@ -1324,6 +1324,8 @@ export interface CtpConnectionSettings {
   auth_code_saved?: boolean
 }
 export interface LiveTraderSnapshot {
+  history_version?: string
+  rejected_version?: string | null
   instance_id?: string
   account_id?: string
   account_kind?: 'ctp' | 'paper'
@@ -1608,7 +1610,7 @@ export interface LiveConditionOrder extends StrategyOriginFields {
   id: string
   signal_key?: string
   origin?: StrategyOriginFields & { signal_id?: string }
-  frozen?: { definition: StrategyDefinition; execution: ExecutionConfig } | null
+  frozen?: { definition: Pick<StrategyDefinition, 'strategy_id' | 'revision'>; execution?: ExecutionConfig } | null
   event_id?: number | null
   symbol: string
   instrument_id: string
@@ -1691,6 +1693,7 @@ export interface LiveManagedPosition extends StrategyOriginFields {
 }
 
 export interface LiveTradeRecord extends StrategyOriginFields {
+  _index?: number
   signal_evidence?: {
     origin?: string
     event_id?: number

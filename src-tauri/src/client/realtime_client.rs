@@ -3,7 +3,7 @@ use n_protocol::dto::*;
 use n_protocol::trader_stream::{TraderDelta, TraderSnapshotCache};
 use n_protocol::ws::*;
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -34,6 +34,37 @@ fn decode_gzip_message(bytes: &[u8]) -> std::io::Result<String> {
 mod compression_tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn subscriptions_are_the_union_of_visible_windows_and_restore_on_reconnect() {
+        let mut scopes = WindowScopes::default();
+        scopes.replace("overview".into(), vec![], vec!["a".into(), "b".into()]);
+        scopes.replace("popout".into(), vec!["a".into()], vec![]);
+        scopes.replace("extra".into(), vec!["a".into()], vec![]);
+        let detail = WsClientMessage::TraderSubscribe {
+            instances: vec!["a".into()],
+            overview: vec!["b".into()],
+        };
+        assert_eq!(scopes.message(), detail);
+        scopes.replace("popout".into(), vec![], vec![]);
+        assert_eq!(scopes.clone().message(), detail);
+        scopes.replace("extra".into(), vec![], vec![]);
+        assert_eq!(
+            scopes.message(),
+            WsClientMessage::TraderSubscribe {
+                instances: vec![],
+                overview: vec!["a".into(), "b".into()]
+            }
+        );
+        scopes.replace("overview".into(), vec![], vec![]);
+        assert_eq!(
+            scopes.message(),
+            WsClientMessage::TraderSubscribe {
+                instances: vec![],
+                overview: vec![]
+            }
+        );
+    }
 
     fn encode(text: &[u8]) -> Vec<u8> {
         let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
@@ -69,6 +100,37 @@ pub struct ConnectionStateDto {
     pub last_event_seq: u64,
 }
 
+#[derive(Default, Clone, PartialEq, Eq)]
+struct WindowScopes(BTreeMap<String, (Vec<String>, Vec<String>)>);
+
+impl WindowScopes {
+    fn replace(&mut self, label: String, instances: Vec<String>, overview: Vec<String>) -> bool {
+        if instances.is_empty() && overview.is_empty() {
+            return self.0.remove(&label).is_some();
+        }
+        let next = (instances, overview);
+        if self.0.get(&label) == Some(&next) {
+            return false;
+        }
+        self.0.insert(label, next);
+        true
+    }
+
+    fn message(&self) -> WsClientMessage {
+        let mut instances = BTreeSet::new();
+        let mut overview = BTreeSet::new();
+        for (detail, summary) in self.0.values() {
+            instances.extend(detail.iter().cloned());
+            overview.extend(summary.iter().cloned());
+        }
+        overview.retain(|id| !instances.contains(id));
+        WsClientMessage::TraderSubscribe {
+            instances: instances.into_iter().collect(),
+            overview: overview.into_iter().collect(),
+        }
+    }
+}
+
 pub struct RealtimeClient {
     app: AppHandle,
     credentials: Arc<CredentialStore>,
@@ -81,6 +143,7 @@ pub struct RealtimeClient {
     quote_delay_ms: Arc<AtomicU64>,
     reconnect: Notify,
     trader_cache: RwLock<TraderSnapshotCache>,
+    trader_scopes: tokio::sync::watch::Sender<WindowScopes>,
 }
 
 impl RealtimeClient {
@@ -101,6 +164,7 @@ impl RealtimeClient {
             quote_delay_ms: Arc::new(AtomicU64::new(0)),
             reconnect: Notify::new(),
             trader_cache: RwLock::new(TraderSnapshotCache::default()),
+            trader_scopes: tokio::sync::watch::channel(WindowScopes::default()).0,
         });
 
         // Spawn background connection worker
@@ -183,6 +247,15 @@ impl RealtimeClient {
             },
             last_event_seq: self.last_event_seq.load(Ordering::Relaxed),
         }
+    }
+
+    pub fn trader_scope(&self, label: String, instances: Vec<String>, overview: Vec<String>) {
+        self.trader_scopes
+            .send_if_modified(|scopes| scopes.replace(label, instances, overview));
+    }
+
+    fn recover_trader(&self) {
+        let _ = self.app.emit("trader-resync-needed", ());
     }
 
     pub fn reconnect(&self) {
@@ -291,6 +364,8 @@ impl RealtimeClient {
                 }
             }
 
+            req.headers_mut()
+                .insert("X-Ntrend-Trader-Scoped", HeaderValue::from_static("1"));
             let mut reconnect_requested = false;
             req.headers_mut().insert(
                 n_protocol::version::RELEASE_HEADER,
@@ -336,7 +411,8 @@ impl RealtimeClient {
                     self.trader_cache.write().await.reset();
                     tracing::info!("✅ 实时 WebSocket 连接已建立");
                     self.set_status(ConnectionStatus::Connected).await;
-                    let _ = self.app.emit("trader-resync-needed", ());
+                    let mut scopes = self.trader_scopes.subscribe();
+                    scopes.mark_changed();
                     backoff_idx = 0;
 
                     let (mut write, mut read) = ws_stream.split();
@@ -378,6 +454,12 @@ impl RealtimeClient {
                     loop {
                         tokio::select! {
                             _ = &mut reconnect => { reconnect_requested = true; break; }
+                            Ok(()) = scopes.changed() => {
+                                let sub = scopes.borrow_and_update().message();
+                                if let Ok(text) = serde_json::to_string(&sub) {
+                                    if write.send(Message::Text(text)).await.is_err() { break; }
+                                }
+                            }
                             _ = ping_interval.tick() => {
                                 if last_received.elapsed() > Duration::from_secs(75) {
                                     tracing::warn!("WebSocket 心跳超时，重新连接");
@@ -408,7 +490,11 @@ impl RealtimeClient {
                                     Some(Ok(Message::Binary(bytes))) => {
                                         match decode_gzip_message(&bytes) {
                                             Ok(text) => self.handle_incoming_text(&text).await,
-                                            Err(error) => { tracing::warn!("实时压缩消息无效: {error}"); break; }
+                                            Err(error) => {
+                                                tracing::warn!("实时压缩消息无效，保持行情连接并重同步交易: {error}");
+                                                self.recover_trader();
+                                                let _ = self.app.emit("sequence-gap-detected", self.last_event_seq.load(Ordering::Relaxed));
+                                            }
                                         }
                                     }
                                     Some(Ok(Message::Close(_))) | None => {
@@ -488,6 +574,10 @@ impl RealtimeClient {
     }
 
     async fn handle_incoming_text(&self, text: &str) {
+        if text.len() > 16 * 1024 * 1024 {
+            self.recover_trader();
+            return;
+        }
         if let Ok(msg) = serde_json::from_str::<WsServerMessage>(text) {
             match msg {
                 WsServerMessage::Pong {
@@ -517,6 +607,19 @@ impl RealtimeClient {
                     topic,
                     payload,
                 } => {
+                    if topic == "trader.subscribed" || topic == "trader.resync" {
+                        self.recover_trader();
+                        return;
+                    }
+                    if topic == "trader.instance.delta" {
+                        // The per-window cache is seeded by REST after subscription.
+                        if payload["instance_id"].as_str().is_none()
+                            || TraderDelta::deserialize(&payload["delta"]).is_err()
+                        {
+                            self.recover_trader();
+                            return;
+                        }
+                    }
                     let prev_seq = self.last_event_seq.swap(event_seq, Ordering::Relaxed);
                     // 服务端先分配全局序号，再按订阅过滤 K 线事件。
                     // 已订阅客户端看到的跳号是正常现象，不能当作丢包。
@@ -550,8 +653,8 @@ impl RealtimeClient {
                                 }
                                 Ok(false) => {}
                                 Err(error) => {
-                                    tracing::warn!(error, "交易状态增量不连续，重新连接获取基线");
-                                    self.reconnect.notify_one();
+                                    tracing::warn!(error, "交易状态增量不连续，单独重同步交易");
+                                    self.recover_trader();
                                 }
                             }
                         }
@@ -637,6 +740,9 @@ impl RealtimeClient {
                     }
                 }
             }
+        } else {
+            tracing::warn!("实时消息格式错误，保持连接并请求交易同步");
+            self.recover_trader();
         }
     }
 }

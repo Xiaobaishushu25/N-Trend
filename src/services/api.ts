@@ -253,6 +253,7 @@ export const api = {
   openBackupDirectory: () => invoke<void>('open_backup_directory'),
 
   // ---- Live Trader ----
+  setTraderScope: (instances: string[], overview: string[]) => invoke<void>('set_trader_scope', { instances, overview }),
   traderInstanceRequest: <T = any>(operation: string, instanceId?: string, payload?: unknown) => invoke<T>('trader_instance_request', { operation, instanceId, payload }),
   /** 手动切换并钉死行情源（写入 forced_source / forced_ctp_port，立即生效）。 */
   switchQuoteRoute: (kind: 'ctp' | 'tianqin', port?: number) =>

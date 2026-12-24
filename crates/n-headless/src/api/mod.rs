@@ -201,6 +201,10 @@ pub fn build_router(ctx: Arc<ServerContext>) -> Router {
             get(instances::snapshot).layer(CompressionLayer::new()),
         )
         .route(
+            "/trader/instances/:id/archive",
+            get(instances::archive).layer(CompressionLayer::new()),
+        )
+        .route(
             "/trader/instances/:id/orders",
             get(instances::orders).layer(CompressionLayer::new()),
         )

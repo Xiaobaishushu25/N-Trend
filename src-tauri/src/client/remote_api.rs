@@ -1392,7 +1392,11 @@ impl RemoteApiClient {
                 (Method::GET, url)
             }
             "create" => (Method::POST, "trader/instances".into()),
-            "snapshot" => (Method::GET, format!("trader/instances/{id}/snapshot")),
+            "snapshot" => (
+                Method::GET,
+                format!("trader/instances/{id}/snapshot?live=1"),
+            ),
+            "archive" => (Method::GET, format!("trader/instances/{id}/archive")),
             "connection" => (Method::GET, format!("trader/instances/{id}/connection")),
             "login" => (Method::POST, format!("trader/instances/{id}/login")),
             "orders" => (
@@ -1428,7 +1432,10 @@ impl RemoteApiClient {
                 ))
             }
         };
-        let request = self.request(method.clone(), &path);
+        let mut request = self.request(method.clone(), &path);
+        if operation == "archive" {
+            request = request.query(&payload);
+        }
         // Creation is not retried automatically: the client may have missed a successful response.
         let response: Value = self
             .execute_with_retry(

@@ -27,6 +27,7 @@ import {
   Clock,
   Database,
   DotsVertical,
+  EyeOff, // [TEMP] signal-blind-review
   History,
   Plus,
   Refresh,
@@ -85,7 +86,9 @@ const isStandaloneWindow = computed(
     route.name === 'review' ||
     route.name === 'review-chart' ||
     route.name === 'live-trader' ||
-    route.name === 'notifications',
+    route.name === 'notifications' ||
+    // [TEMP] signal-blind-review
+    route.name === 'signal-blind-review',
 )
 const windowTitle = computed(() => {
   if (isTauri() && getCurrentWindow().label === 'history-chart') {
@@ -103,7 +106,9 @@ const windowTitle = computed(() => {
             traderStore.instanceCatalog?.instances.find(r => r.instance.id === traderStore.selectedInstanceId)?.instance.name || (typeof route.query.instance_id === 'string' ? route.query.instance_id : undefined))
           : route.name === 'notifications'
             ? '历史通知'
-            : ''
+            : route.name === 'signal-blind-review' // [TEMP] signal-blind-review
+              ? '信号盲测复盘（临时）'
+              : ''
 })
 const activeNotifyCount = computed(() => notifyItems.length)
 
@@ -285,6 +290,12 @@ const mobileActionOptions = computed<DropdownOption[]>(() => [
     key: 'review',
     icon: () => h(NIcon, { component: History, size: 16 }),
   },
+  // [TEMP] signal-blind-review
+  {
+    label: '信号盲测复盘',
+    key: 'signal-blind-review',
+    icon: () => h(NIcon, { component: EyeOff, size: 16, color: '#d97706' }),
+  },
   {
     label: '历史通知',
     key: 'notifications',
@@ -303,6 +314,8 @@ function onMobileActionSelect(key: string) {
   if (key === 'live-trader') openLiveTraderWindow()
   else if (key === 'trade-review') openReviewWindow('tickets')
   else if (key === 'review') openReviewWindow()
+  // [TEMP] signal-blind-review
+  else if (key === 'signal-blind-review') void router.push({ name: 'signal-blind-review' })
   else if (key === 'notifications') openNotificationsWindow()
   else if (key === 'settings') openSettingsWindow()
   else onActionSelect(key)
@@ -465,7 +478,7 @@ onBeforeUnmount(() => {
   <n-layout position="absolute" style="--app-header-h: calc(40px + env(safe-area-inset-top, 0px))">
     <TitleBar :title="windowTitle">
       <template v-if="isStandaloneWindow" #left>
-        <div v-if="isMobile" class="standalone-tb-left">
+        <div v-if="isMobile || route.name === 'signal-blind-review'" class="standalone-tb-left">
           <n-button
             quaternary
             circle
@@ -751,6 +764,19 @@ onBeforeUnmount(() => {
           >
             <template #icon>
               <n-icon :component="History" size="18" />
+            </template>
+          </n-button>
+          <!-- [TEMP] signal-blind-review -->
+          <n-button
+            quaternary
+            circle
+            size="small"
+            title="信号盲测复盘（临时）"
+            class="signal-blind-review-button"
+            @click="router.push({ name: 'signal-blind-review' })"
+          >
+            <template #icon>
+              <n-icon :component="EyeOff" size="18" color="#d97706" />
             </template>
           </n-button>
           <n-button

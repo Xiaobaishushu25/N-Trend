@@ -1514,3 +1514,178 @@ test('combinedPositions computes open_profit alongside mark-to-market profit for
   assert.equal(oiCounter.open_profit, 1490)
   assert.equal(oiCounter.has_overnight_basis_diff, true)
 })
+
+test('scoped default uses a paged versioned index and retrieves only the requested full rows', async () => {
+  const { store, api, events } = setup()
+  store.instancesSupported = true
+  const requests = []
+  api.traderInstanceRequest = async (op, id, query) => {
+    assert.equal(id, 'default')
+    assert.equal(op, 'archive')
+    requests.push(query)
+    if (query.kind === 'index') {
+      const n = query.page - 1
+      return { version: 'v1', total: 2, items: [{ _index: n, id: String(n), condition_order_id: 'c' + n,
+        exit_reason: n ? 'stop' : 'target', exit_ts: '2026-12-23 12:00:00', realized_pnl_amount: n ? 20 : 10 }] }
+    }
+    return { version: 'v1', total: 2, items: [{ id: '1', condition_order_id: 'c1', user_note: 'proof' }],
+      conditions: [{ id: 'c1', event_id: 128 }] }
+  }
+  await store.startRealtime()
+  store.applySnapshot({ ...snapshot(), _stream_id: 's', _revision: 1, history_version: 'v1', conditions: [{ id: 'live', state: 'pending' }] })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(store.totalRealizedPnlAmount, 30)
+  store.filterReason = 'stop'
+  assert.equal(store.filteredHistory.length, 1)
+  assert.equal(requests.length, 2)
+  await store.loadHistoryDetails(store.filteredHistory)
+  assert.equal(requests[2].indices, '1')
+  assert.equal(store.detailRows['1'].user_note, 'proof')
+  assert.equal(store.resolveEventId(store.detailRows['1']), 128)
+  events.get('trader.instance.delta')({payload:{ instance_id: 'default', delta: {stream_id:'s', base_revision:1, revision:2,
+    changes:{ account:{ balance: 2000 } }, conditions_patch:{remove:['live'],upsert:[]} } }})
+  assert.equal(store.conditions.length, 0)
+  assert.equal(store.history.length, 2)
+  assert.equal(store.account.balance, 2000)
+  assert.equal(requests.length, 3)
+  store.stopRealtime()
+})
+
+test('late archive responses cannot mix instance generations or roll back a newer history version', async () => {
+  const { store, api } = setup()
+  store.instancesSupported = true
+  let release
+  api.traderInstanceRequest = async (op, id, q) => {
+    if (op === 'snapshot') return { ...snapshot(), instance_id: id }
+    if (q.version === 'old') return new Promise(resolve => { release = resolve })
+    return { version: q.version, total: 1, items: [{ id: 'new', _index: 0 }] }
+  }
+  const old = store.loadHistoryIndex('old')
+  await store.loadHistoryIndex('new')
+  release({ version: 'old', total: 1, items: [{ id: 'old', _index: 0 }] })
+  await old
+  assert.equal(store.history[0].id, 'new')
+  const stale = store.loadHistoryIndex('old')
+  await store.selectInstance('other')
+  release({ version: 'old', total: 1, items: [{ id: 'old', _index: 0 }] })
+  await stale
+  assert.equal(store.history.length, 0)
+  assert.equal(store.historyVersion, '')
+})
+
+test('missing revision isolates trader, rejects new entry and keeps emergency cancellation available', async () => {
+  const { store, api, events } = setup()
+  store.instancesSupported = true
+  const actions = []
+  let release
+  api.traderInstanceRequest = async (op, id, q) => {
+    if (op === 'snapshot') return new Promise(resolve => { release = resolve })
+    actions.push(q.action)
+  }
+  await store.startRealtime()
+  store.applySnapshot({ ...snapshot(), _stream_id: 's', _revision: 2 })
+  events.get('trader.instance.delta')({payload:{ instance_id: 'default', delta: {stream_id:'s', base_revision:4, revision:5,changes:{} } }})
+  assert.equal(store.tradeStale, true)
+  assert.equal(store.isReady, false)
+  await store.confirmCondition('unsafe')
+  await assert.rejects(store.instanceAction({ action: 'resume' }, false))
+  await store.instanceAction({ action: 'cancel_all' }, false)
+  assert.deepEqual(actions, ['cancel_all'])
+  release({ ...snapshot(), _stream_id: 's', _revision: 5 })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(store.isReady, true)
+  assert.equal(store.tradeStale, false)
+  assert.equal(store.instanceRevision, 5)
+  store.stopRealtime()
+})
+
+test('absence from the live set is never enough to confirm a close', async () => {
+  const { store, api } = setup()
+  store.historyTarget = 'v1'
+  store.closeRequest = { status: 'accepted', positionIds: ['a', 'b'] }
+  let calls = 0
+  api.traderInstanceRequest = async (op, id, q) => {
+    assert.equal(q.kind, 'closed_ids')
+    return { items: ++calls === 1 ? ['a'] : ['a','b'], total: 2 }
+  }
+  await store.verifyClosed()
+  assert.equal(store.confirmedClosed.includes('b'), false)
+  await store.verifyClosed()
+  assert.equal(store.confirmedClosed.includes('b'), true)
+})
+
+test('summary-only updates never overwrite the detail cache and hidden windows do no recovery reads', async () => {
+  const { store, api, events } = setup()
+  let reads = 0
+  api.getTraderSnapshot = async () => { reads++; return { ...snapshot(), _stream_id: 's', _revision: 2 } }
+  await store.startRealtime()
+  store.applySnapshot({ ...snapshot(), _stream_id:'s', _revision:1 })
+  store.suspended = true
+  events.get('trader-resync-needed')({})
+  assert.equal(reads, 0)
+  store.suspended = false
+  events.get('trader.instance.delta')({payload:{instance_id:'default',overview_only:true,
+    delta:{stream_id:'s',base_revision:1,revision:2,changes:{account:{balance:0}}}}})
+  assert.equal(reads, 1)
+  assert.equal(store.account.balance, 1000)
+  store.stopRealtime()
+})
+
+test('rejections leave the live stream but stay visible once in the condition pool', async () => {
+  const { store, api } = setup()
+  let reads = 0
+  api.traderInstanceRequest = async (op, instance, query) => {
+    assert.equal(query.kind, 'rejected')
+    reads++
+    return { version: 'r1', total: 1, items: [{id:'rejected',state:'rejected'}] }
+  }
+  store.applySnapshot({ ...snapshot(), conditions: [{ id:'pending', state:'pending' }], rejected_version:'r1' })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(store.activeConditions.length,2)
+  assert.equal(store.conditions.length,1)
+  await store.loadRejections('r1')
+  assert.equal(reads,1)
+  await store.loadRejections(null)
+  assert.equal(store.activeConditions.length,1)
+})
+
+test('a failed second index page preserves the previous complete version and retries cleanly', async () => {
+  const { store, api } = setup()
+  store.history = [{ id:'prior' }]
+  store.historyVersion = 'prior'
+  let fail = true
+  api.traderInstanceRequest = async (op, id, q) => {
+    if (q.page === 2 && fail) throw Error('read failed')
+    return { version:q.version, total:2, items:[{ id:String(q.page), _index:q.page-1 }] }
+  }
+  await store.loadHistoryIndex('next')
+  assert.equal(store.historyVersion, 'prior')
+  assert.equal(store.history[0].id, 'prior')
+  assert.match(store.historyError, /read failed/)
+  fail = false
+  await store.loadHistoryIndex('next')
+  assert.equal(store.historyVersion, 'next')
+  assert.equal(store.history.length, 2)
+  assert.equal(store.historyError, '')
+})
+
+test('invalidated server cache never starts an archive read with a temporary version', async () => {
+  const { store, api } = setup()
+  store.instancesSupported = true
+  const requests = []
+  api.traderInstanceRequest = async op => {
+    requests.push(op)
+    return { ...snapshot(), history_version:'temporary' }
+  }
+  await store.refresh()
+  assert.equal(store.tradeStale, true)
+  assert.deepEqual(requests, ['snapshot'])
+  assert.equal(store.historyTarget, '')
+  api.traderInstanceRequest = async op => op === 'snapshot'
+    ? { ...snapshot(), _stream_id:'real', _revision:3, history_version:'published' }
+    : { version:'published',total:0,items:[] }
+  await store.refresh()
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(store.tradeStale, false)
+  assert.equal(store.historyVersion, 'published')
+})

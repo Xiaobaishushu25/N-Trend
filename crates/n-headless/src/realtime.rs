@@ -29,11 +29,14 @@ pub struct ClientSession {
     disconnect: Arc<Notify>,
     pub subscribed_symbols: HashSet<String>,
     pub subscribed_timeframes: HashSet<String>,
+    trader_instances: HashSet<String>,
+    trader_overview: HashSet<String>,
     capabilities: ClientCapabilities,
 }
 
 #[derive(Clone, Copy, Default)]
 pub struct ClientCapabilities {
+    pub scoped_trader: bool,
     pub trader_delta: bool,
     pub gzip: bool,
     pub compact_diagnostics: bool,
@@ -44,6 +47,108 @@ pub struct ClientCapabilities {
 mod tests {
     use super::*;
     use futures_util::FutureExt;
+
+    fn event(queued: QueuedMessage) -> serde_json::Value {
+        let (message, _permit) = queued.into_parts();
+        serde_json::from_str(message.to_text().unwrap()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn scoped_socket_starts_empty_filters_accounts_and_releases_on_hide() {
+        use serde_json::json;
+        let hub = RealtimeHub::new();
+        let snapshot = SharedTraderSnapshot::from_value(json!({"history":[{"id":1}]}));
+        let (id, mut rx, _) = hub
+            .register_with_baseline(
+                "test".into(),
+                "read".into(),
+                ClientCapabilities {
+                    scoped_trader: true,
+                    ..Default::default()
+                },
+                Some((1, &snapshot)),
+            )
+            .await;
+        let delta = TraderDelta{stream_id:"test".into(),base_revision:1,revision:2,
+            changes: json!({"history":[{"id":"private"}],"config":{"mode":"manual"},"account":{"balance":10},
+                "managed_positions":[{"is_closed":true,"volume":0},{"id":"live","is_closed":false,"volume":1}],
+                "conditions":[{"id":"old","state":"closed"},{"id":"live","state":"pending"}]}).as_object().unwrap().clone(),
+            conditions_patch:None};
+        hub.broadcast_trader(2, &delta, &snapshot).await;
+        hub.broadcast(3, "trader.heartbeat", json!({})).await;
+        assert!(rx.try_recv().is_err());
+        hub.subscribe_trader(id, vec!["a".into()], vec!["default".into()])
+            .await;
+        assert_eq!(event(rx.try_recv().unwrap())["topic"], "trader.subscribed");
+        hub.broadcast_instance_delta(4, "b", delta.clone(), None, &snapshot)
+            .await;
+        hub.broadcast(5, "trader.instance.heartbeat", json!({"instance_id":"b"}))
+            .await;
+        assert!(rx.try_recv().is_err());
+        hub.broadcast_trader(6, &delta, &snapshot).await;
+        let summary = event(rx.try_recv().unwrap());
+        let changes = &summary["payload"]["delta"]["changes"];
+        assert_eq!(changes["account"]["balance"], 10);
+        assert_eq!(changes["managed_positions"].as_array().unwrap().len(), 1);
+        for k in ["conditions", "history", "config"] {
+            assert!(changes.get(k).is_none());
+        }
+        hub.broadcast_instance_delta(7, "a", delta.clone(), None, &snapshot)
+            .await;
+        let detail = event(rx.try_recv().unwrap());
+        let changes = &detail["payload"]["delta"]["changes"];
+        assert_eq!(
+            changes["conditions"],
+            json!([{"id":"live","state":"pending"}])
+        );
+        assert!(changes.get("history").is_none());
+        assert_eq!(changes["config"]["mode"], "manual");
+        hub.subscribe_trader(id, vec![], vec![]).await;
+        rx.try_recv().unwrap();
+        hub.broadcast_instance_delta(8, "a", delta, None, &snapshot)
+            .await;
+        hub.broadcast(9, "trader.heartbeat", json!({})).await;
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn oversized_trader_delta_cannot_disconnect_market_stream() {
+        use serde_json::json;
+        let hub = RealtimeHub::new();
+        let (id, mut rx, disconnect) = hub
+            .register_with_baseline(
+                "test".into(),
+                "read".into(),
+                ClientCapabilities {
+                    scoped_trader: true,
+                    gzip: true,
+                    ..Default::default()
+                },
+                None,
+            )
+            .await;
+        hub.subscribe_trader(id, vec!["default".into()], vec![])
+            .await;
+        rx.try_recv().unwrap();
+        let delta = TraderDelta {
+            stream_id: "boot".into(),
+            base_revision: 1,
+            revision: 2,
+            changes: json!({"strategy_diagnostics":"x".repeat(17*1024*1024)})
+                .as_object()
+                .unwrap()
+                .clone(),
+            conditions_patch: None,
+        };
+        hub.broadcast_trader(2, &delta, &SharedTraderSnapshot::default())
+            .await;
+        assert_eq!(event(rx.try_recv().unwrap())["topic"], "trader.resync");
+        hub.broadcast_kline(3, "kline.partial", "PB0", "15m", json!({"close":100}))
+            .await;
+        assert_eq!(event(rx.try_recv().unwrap())["topic"], "kline.partial");
+        assert!(disconnect.notified().now_or_never().is_none());
+        assert_eq!(hub.active_connections().await, 1);
+    }
 
     #[tokio::test]
     async fn slow_peer_is_disconnected_without_blocking_healthy_peer() {
@@ -158,15 +263,15 @@ mod tests {
         publisher.update_instance(snapshot.clone());
         snapshot["strategy_diagnostics"]["entry_decisions"] =
             serde_json::json!({"changed":3,"added":null});
-        let (_, delta, diagnostics) = publisher.update_instance(snapshot.clone());
-        hub.broadcast_instance_delta(
-            1,
-            "test",
-            delta.unwrap(),
-            diagnostics,
-            &SharedTraderSnapshot::default(),
-        )
-        .await;
+        let (baseline, delta, diagnostics) =
+            publisher.update_for_broadcast(SharedTraderSnapshot::from_value(snapshot.clone()));
+        assert!(!delta
+            .as_ref()
+            .unwrap()
+            .changes
+            .contains_key("strategy_diagnostics"));
+        hub.broadcast_instance_delta(1, "test", delta.unwrap(), diagnostics, &baseline)
+            .await;
         let (compact, _) = modern.recv().await.unwrap().into_parts();
         let (full, _) = legacy.recv().await.unwrap().into_parts();
         let Message::Text(compact) = compact.as_ref() else {
@@ -428,11 +533,13 @@ impl RealtimeHub {
             sender: tx,
             byte_budget: Arc::new(Semaphore::new(CLIENT_QUEUE_BYTES)),
             disconnect: disconnect.clone(),
+            trader_instances: HashSet::new(),
+            trader_overview: HashSet::new(),
             subscribed_symbols: HashSet::new(),
             subscribed_timeframes: HashSet::new(),
             capabilities,
         };
-        if let Some((event_seq, snapshot)) = baseline {
+        if let Some((event_seq, snapshot)) = baseline.filter(|_| !capabilities.scoped_trader) {
             if let Some(frame) =
                 PreparedEvent::from_trader_snapshot(event_seq, snapshot, capabilities.gzip).await
             {
@@ -461,16 +568,95 @@ impl RealtimeHub {
         }
     }
 
+    pub async fn subscribe_trader(
+        &self,
+        client_id: usize,
+        instances: Vec<String>,
+        overview: Vec<String>,
+    ) {
+        let mut map = self.clients.write().await;
+        let Some(session) = map.get_mut(&client_id) else {
+            return;
+        };
+        if !session.capabilities.scoped_trader {
+            return;
+        }
+        let valid = |s: &String| {
+            !s.is_empty()
+                && s.len() <= 80
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        };
+        session.trader_instances = instances.into_iter().filter(valid).collect();
+        session.trader_overview = overview.into_iter().filter(valid).collect();
+        // The acknowledgement is ordered before future deltas. Clients take
+        // their HTTP baseline after it, including changes before this point.
+        let ack = WsServerMessage::new_event(0, "trader.subscribed", serde_json::json!({}));
+        Self::enqueue(
+            client_id,
+            session,
+            Arc::new(Message::Text(serde_json::to_string(&ack).unwrap())),
+            "trader.subscribed",
+        );
+    }
+
+    async fn scoped_delta(
+        &self,
+        seq: u64,
+        instance: &str,
+        delta: &TraderDelta,
+        diagnostics: Option<&[DiagnosticChange]>,
+    ) {
+        for overview in [false, true] {
+            let interested = |s: &ClientSession| {
+                s.capabilities.scoped_trader
+                    && if overview {
+                        !s.trader_instances.contains(instance)
+                            && s.trader_overview.contains(instance)
+                    } else {
+                        s.trader_instances.contains(instance)
+                    }
+            };
+            let gzip = {
+                let clients = self.clients.read().await;
+                if !clients.values().any(interested) {
+                    continue;
+                }
+                clients
+                    .values()
+                    .any(|s| interested(s) && s.capabilities.gzip)
+            };
+            let mut view = crate::trader_view::project(delta, overview);
+            let patches = diagnostics.filter(|_| !overview);
+            if patches.is_some() {
+                view.changes.remove("strategy_diagnostics");
+            }
+            let payload = serde_json::json!({"instance_id":instance, "delta":view, "diagnostic_changes":patches, "overview_only":overview});
+            let topic = "trader.instance.delta";
+            let msg = WsServerMessage::new_event(seq, topic, payload);
+            if let Some(frame) = PreparedEvent::new(msg, gzip).await {
+                self.clients.write().await.retain(|id, s| {
+                    !interested(s)
+                        || Self::enqueue(*id, s, frame.message(s.capabilities.gzip), topic)
+                });
+            }
+        }
+    }
+
     pub async fn broadcast_trader(
         &self,
         event_seq: u64,
         delta: &TraderDelta,
         snapshot: &SharedTraderSnapshot,
     ) {
+        self.scoped_delta(event_seq, "default", delta, None).await;
         let (mut delta_modes, mut legacy_gzip) = (HashMap::new(), None);
         {
             let clients = self.clients.read().await;
             for session in clients.values() {
+                if session.capabilities.scoped_trader {
+                    continue;
+                }
                 let capabilities = session.capabilities;
                 if capabilities.trader_delta {
                     let compact = delta.conditions_patch.is_some() && capabilities.conditions_patch;
@@ -502,6 +688,9 @@ impl RealtimeHub {
             None
         };
         self.clients.write().await.retain(|id, session| {
+            if session.capabilities.scoped_trader {
+                return true;
+            }
             let capabilities = session.capabilities;
             let event = if capabilities.trader_delta {
                 frames.get(&(delta.conditions_patch.is_some() && capabilities.conditions_patch))
@@ -522,6 +711,8 @@ impl RealtimeHub {
         diagnostics: Option<Vec<DiagnosticChange>>,
         snapshot: &SharedTraderSnapshot,
     ) {
+        self.scoped_delta(event_seq, instance_id, &delta, diagnostics.as_deref())
+            .await;
         const TOPIC: &str = "trader.instance.delta";
         let mode = |client: &ClientSession| {
             (
@@ -533,6 +724,9 @@ impl RealtimeHub {
         {
             let clients = self.clients.read().await;
             for session in clients.values() {
+                if session.capabilities.scoped_trader {
+                    continue;
+                }
                 *modes.entry(mode(session)).or_insert(false) |= session.capabilities.gzip;
             }
         }
@@ -541,6 +735,20 @@ impl RealtimeHub {
             let mut outgoing = std::borrow::Cow::Borrowed(&delta);
             if !compact_conditions && delta.conditions_patch.is_some() {
                 snapshot.expand_conditions_patch(outgoing.to_mut());
+            }
+            if !compact_diagnostics
+                && diagnostics.is_some()
+                && !outgoing.changes.contains_key("strategy_diagnostics")
+            {
+                // Restore only for clients that need the complete field. Use
+                // the same immutable revision, never the current engine state.
+                let full = snapshot
+                    .object("strategy_diagnostics")
+                    .expect("diagnostic patches originate from a shared object");
+                outgoing
+                    .to_mut()
+                    .changes
+                    .insert("strategy_diagnostics".into(), full.to_value());
             }
             let payload = if compact_diagnostics {
                 outgoing.to_mut().changes.remove("strategy_diagnostics");
@@ -559,6 +767,9 @@ impl RealtimeHub {
             }
         }
         self.clients.write().await.retain(|id, session| {
+            if session.capabilities.scoped_trader {
+                return true;
+            }
             frames.get(&mode(session)).map_or(true, |frame| {
                 Self::enqueue(
                     *id,
@@ -588,6 +799,26 @@ impl RealtimeHub {
             Message::Close(frame) => frame.as_ref().map_or(2, |f| f.reason.len() + 2),
         }
         .max(1);
+        // Reserve capacity for charts and control messages. A dropped trade
+        // revision is recovered by HTTP, never by resetting the shared socket.
+        if session.capabilities.scoped_trader
+            && topic.starts_with("trader.")
+            && (bytes > CLIENT_QUEUE_BYTES / 2
+                || bytes + CLIENT_QUEUE_BYTES / 4 > session.byte_budget.available_permits()
+                || session.sender.capacity() <= 8)
+        {
+            if session.sender.capacity() > 4 && session.byte_budget.available_permits() > 256 {
+                let recovery =
+                    WsServerMessage::new_event(0, "trader.resync", serde_json::Value::Null);
+                return Self::enqueue(
+                    client_id,
+                    session,
+                    Arc::new(Message::Text(serde_json::to_string(&recovery).unwrap())),
+                    "resync",
+                );
+            }
+            return true;
+        }
         let permit = u32::try_from(bytes).ok().and_then(|bytes| {
             session
                 .byte_budget
@@ -640,6 +871,18 @@ impl RealtimeHub {
     }
 
     pub async fn broadcast(&self, event_seq: u64, topic: &str, payload: serde_json::Value) {
+        let target = match topic {
+            "trader.heartbeat" => Some("default".to_owned()),
+            "trader.instance.heartbeat" => payload["instance_id"].as_str().map(str::to_owned),
+            _ => None,
+        };
+        let interested = |s: &ClientSession| {
+            !s.capabilities.scoped_trader
+                || !topic.starts_with("trader.")
+                || target.as_ref().is_some_and(|id| {
+                    s.trader_instances.contains(id) || s.trader_overview.contains(id)
+                })
+        };
         let msg = WsServerMessage::Event {
             event_seq,
             topic: topic.to_string(),
@@ -647,19 +890,20 @@ impl RealtimeHub {
         };
         let gzip = {
             let clients = self.clients.read().await;
-            if clients.is_empty() {
+            if !clients.values().any(interested) {
                 return;
             }
             clients.values().any(|s| s.capabilities.gzip)
         };
         if let Some(frame) = PreparedEvent::new(msg, gzip).await {
             self.clients.write().await.retain(|id, session| {
-                Self::enqueue(
-                    *id,
-                    session,
-                    frame.message(session.capabilities.gzip),
-                    topic,
-                )
+                !interested(session)
+                    || Self::enqueue(
+                        *id,
+                        session,
+                        frame.message(session.capabilities.gzip),
+                        topic,
+                    )
             });
         }
     }
@@ -795,6 +1039,19 @@ impl PreparedEvent {
                 .map(|object| object.keys().cloned().collect::<Vec<_>>())
                 .unwrap_or_default()
         });
+        // Never create an oversized scoped frame, even if it compresses well.
+        if topic == "trader.instance.delta"
+            && uncompressed_bytes > 4 * 1024 * 1024
+            && payload.get("overview_only").is_some()
+        {
+            let recovery = WsServerMessage::new_event(0, "trader.resync", serde_json::Value::Null);
+            return Some(Self::from_frames(
+                topic,
+                serde_json::to_string(&recovery).ok()?,
+                None,
+                None,
+            ));
+        }
         let (text, gzip) = if gzip && uncompressed_bytes >= 8192 {
             tokio::task::spawn_blocking(move || {
                 let compressed = gzip_message(&text).map(Arc::new);

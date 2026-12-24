@@ -142,7 +142,7 @@ const requestedPositionsClosed = computed(() => {
   const ids = trader.closeRequest?.positionIds
   if (!ids?.length) return false
   const closed = new Set(trader.managedPositions.filter(row => row.is_closed || row.volume === 0).map(row => row.id))
-  return ids.every(id => closed.has(id))
+  return ids.every(id => closed.has(id) || trader.confirmedClosed.includes(id))
 })
 const closeAlertType = computed(() => {
   if (trader.closeRequest?.status === 'failed') return 'error'
@@ -254,7 +254,7 @@ const revisionLabels = computed(() => {
   }
   return labels
 })
-const conditionById = computed(() => new Map(trader.conditions.map(row => [row.id, row])))
+const conditionById = computed(() => new Map([...trader.detailConditions, ...trader.conditions].map(row => [row.id, row])))
 
 function conditionRevision(row?: Pick<LiveConditionOrder, 'origin' | 'frozen'> & StrategyOriginFields) {
   const definition = row?.frozen?.definition
@@ -363,9 +363,18 @@ watch([() => trader.viewMode === 'instance' && trader.activeTab === 'conditions'
   }
 })
 
-const paginatedHistory = computed(() => {
+const historySlice = computed(() => {
   const start = (historyPage.value - 1) * historyPageSize.value
   return versionFilteredHistory.value.slice(start, start + historyPageSize.value)
+})
+
+const historyPageKey = computed(() => trader.viewMode === 'instance' && trader.activeTab === 'history' && !trader.suspended
+  && trader.historyVersion && trader.historyVersion === trader.historyTarget
+  ? JSON.stringify([trader.selectedInstanceId, trader.historyVersion, historySlice.value.map(r => r._index)]) : '')
+watch(historyPageKey, key => { void trader.loadHistoryDetails(key ? historySlice.value : []) }, { immediate: true })
+const paginatedHistory = computed(() => {
+  if (!trader.historyVersion) return historySlice.value
+  return historySlice.value.map(row => trader.detailRows[row.id]).filter(Boolean)
 })
 
 const filteredTotalPnl = computed(() => {
@@ -493,6 +502,27 @@ const CHINESE_FUTURES_NAMES: Record<string, string> = {
   sr: '白糖',
   oi: '菜籽油',
   rm: '菜籽粕',
+  a: '豆一',
+  b: '豆二',
+  ao: '氧化铝',
+  wr: '线材',
+  pg: '液化石油气',
+  ur: '尿素',
+  sf: '硅铁',
+  sm: '锰硅',
+  sh: '烧碱',
+  px: '对二甲苯',
+  pf: '短纤',
+  bc: '国际铜',
+  ps: '多晶硅',
+  if: '沪深300股指',
+  ih: '上证50股指',
+  ic: '中证500股指',
+  im: '中证1000股指',
+  ts: '2年期国债',
+  tf: '5年期国债',
+  t: '10年期国债',
+  tl: '30年期国债',
 }
 
 function getInstrumentName(inst: string): string {
@@ -808,7 +838,43 @@ async function submitTargetAssessment() {
   }
 }
 
+// A desktop close hides the WebView. Vue unmount is only one of the ways
+// a window can give up its subscription. Serialize IPC updates per window.
+let scopeQueue = Promise.resolve()
+let disposed = false
+let offFocus: (() => void) | undefined
+let offClose: (() => void) | undefined
+function updateScope(instances: string[], overview: string[]) {
+  if (!isTauri()) return
+  scopeQueue = scopeQueue.then(() => api.setTraderScope(instances, overview))
+    .catch(() => { if (!disposed) trader.recoverTrader() })
+}
+function setSuspended(value: boolean) {
+  if (disposed || trader.suspended === value) return
+  trader.suspended = value
+  if (!value && traderInitialized.value) {
+    trader.recoverTrader()
+    void trader.loadInstances()
+  }
+}
+function onVisibility() { setSuspended(document.hidden) }
+watch(() => JSON.stringify([traderInitialized.value, trader.suspended, trader.viewMode,
+  trader.selectedInstanceId, trader.overviewSelectedIds]), () => {
+  if (disposed || !traderInitialized.value) return
+  updateScope(!trader.suspended && trader.viewMode === 'instance' ? [trader.selectedInstanceId] : [],
+    !trader.suspended && trader.viewMode === 'overview' ? [...trader.overviewSelectedIds] : [])
+})
+
 onMounted(async () => {
+  trader.suspended = document.hidden
+  document.addEventListener('visibilitychange', onVisibility)
+  if (isTauri()) {
+    const win = getCurrentWindow()
+    void win.onFocusChanged(({ payload }) => { if (payload) setSuspended(false) })
+      .then(off => { if (disposed) off(); else offFocus = off })
+    void win.listen('trader-window-hidden', () => setSuspended(true))
+      .then(off => { if (disposed) off(); else offClose = off })
+  }
   window.addEventListener('open-live-trader-window', onPopoutCustomEvent)
   const queryInstanceId = typeof route.query.instance_id === 'string' && route.query.instance_id.trim()
     ? route.query.instance_id.trim()
@@ -821,7 +887,9 @@ onMounted(async () => {
     trader.restoreViewState()
   }
   await trader.startRealtime()
+  if (disposed) return
   await trader.loadAll()
+  if (disposed) return
   if (queryInstanceId) {
     await trader.selectInstance(queryInstanceId)
   }
@@ -831,6 +899,10 @@ onMounted(async () => {
 
 onBeforeUnmount(() => {
   window.removeEventListener('open-live-trader-window', onPopoutCustomEvent)
+  disposed = true
+  document.removeEventListener('visibilitychange', onVisibility)
+  offFocus?.(); offClose?.()
+  updateScope([], [])
   trader.stopRealtime()
 })
 
@@ -1315,6 +1387,17 @@ async function handleOverviewJumpInstance(instanceId: string) {
 <template>
   <div class="live-trader-page">
     <TraderInstancesPanel @open-window="handleOpenInstanceWindow" />
+    <n-alert v-if="trader.viewMode === 'instance' && trader.tradeStale" type="warning">
+      交易状态待同步，当前显示上次数据。同步前暂停确认开仓、恢复策略和修改交易配置。
+      <n-button size="tiny" @click="trader.recoverTrader()">重新同步</n-button>
+    </n-alert>
+    <n-alert v-if="trader.viewMode === 'instance' && trader.historyError" type="warning">
+      流水未同步，手续费与历史统计可能滞后。{{ trader.historyError }}
+      <n-button size="tiny" @click="trader.refresh()">重试</n-button>
+    </n-alert>
+    <n-alert v-if="trader.viewMode === 'instance' && trader.rejectedError" type="warning">
+      拒单记录未同步。{{ trader.rejectedError }} <n-button size="tiny" @click="trader.refresh()">重试</n-button>
+    </n-alert>
     <!-- 1. 顶部控制栏（仅在单实例模式展示，总览模式隐藏以防误操作单实例） -->
     <header v-if="trader.viewMode === 'instance'" class="trader-header" @mousedown="onHeaderMouseDown">
       <div class="header-top-row">
@@ -1669,7 +1752,7 @@ async function handleOverviewJumpInstance(instanceId: string) {
           </span>
           <span class="kpi-num font-num"
             :class="feeEstimate.combined_net_pnl_cents == null ? '' : feeEstimate.combined_net_pnl_cents >= 0 ? 'is-up' : 'is-down'">
-            {{ netMoney(feeEstimate.combined_net_pnl_cents) }}
+            {{ trader.historyLoading ? '同步中…' : netMoney(feeEstimate.combined_net_pnl_cents) }}
           </span>
           <span class="kpi-sub">
             毛 {{ netMoney(feeEstimate.combined_gross_pnl_cents) }} · 费 {{ feeMoney(feeEstimate.combined_commission_cents) }}
@@ -2377,6 +2460,7 @@ async function handleOverviewJumpInstance(instanceId: string) {
                   v-if="cond.state === 'WaitingConfirm' || cond.state === 'waiting_confirm'"
                   type="primary"
                   size="small"
+                  :disabled="trader.tradeStale"
                   @click="trader.confirmCondition(cond.id)"
                 >
                   <template #icon><n-icon :component="CircleCheck" /></template>
@@ -2490,7 +2574,12 @@ async function handleOverviewJumpInstance(instanceId: string) {
 
       <!-- C. 真实成交平仓流水标签页 -->
       <section v-else-if="trader.activeTab === 'history'" class="tab-pane">
-        <div v-if="!versionFilteredHistory.length" class="empty-holder">
+        <div v-if="trader.historyError" class="empty-holder">请先重新同步历史流水</div>
+        <div v-else-if="trader.detailError" class="empty-holder">
+          {{ trader.detailError }} <n-button size="small" @click="trader.loadHistoryDetails(historySlice)">重新加载明细</n-button>
+        </div>
+        <div v-else-if="trader.historyLoading || trader.detailLoading" class="empty-holder">正在加载平仓流水…</div>
+        <div v-else-if="!versionFilteredHistory.length" class="empty-holder">
           <n-empty :description="trader.filterDate ? `${trader.filterDate} 暂无平仓流水记录` : '暂无符合筛选条件的真实平仓成交记录'">
             <template v-if="trader.filterDate || trader.filterReason || historyVersion" #extra>
               <n-button

@@ -34,6 +34,26 @@ def make_rows(end_times):
     return pd.DataFrame(rows)
 
 
+class HttpCopyTests(unittest.TestCase):
+    def test_valid_tail_copies_only_requested_rows_and_is_independent(self):
+        serial = pd.concat([make_rows(["2026-12-07 09:45:00"])] * 1000, ignore_index=True)
+        tail = bridge._copy_http_klines(serial, 10)
+        pd.testing.assert_frame_equal(tail, serial.iloc[-10:])
+        self.assertLess(tail.memory_usage().sum(), serial.memory_usage().sum() / 50)
+        tail.at[999, "close"] = 1.
+        self.assertEqual(serial.at[999, "close"], 102.)
+
+    def test_gap_or_forming_bar_can_still_select_earlier_valid_rows(self):
+        for index in [2, 3]:
+            serial = make_rows(["2026-12-07 09:45:00", "2026-12-07 09:50:00",
+                                "2026-12-07 09:55:00", "2026-12-07 10:00:00"])
+            serial.at[index, "close"] = float("nan")
+            copy = bridge._copy_http_klines(serial, 2)
+            pd.testing.assert_frame_equal(copy, serial)
+            copy.at[3, "close"] = 123.
+            self.assertNotEqual(serial.at[3, "close"], 123.)
+
+
 class HistoryWorkerFreshness(unittest.TestCase):
     def test_cached_serial_still_pumps_wait_update_on_fetch(self):
         hw = bridge.TqHistoryWorker("offline", "")
@@ -132,6 +152,7 @@ class HandleKlineRouting(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(resp.status, 200)
         self.assertEqual(len(called), 1)
         self.assertEqual(called[0]["duration_seconds"], 900)
+        self.assertTrue(called[0]["http_tail"])
 
 
 if __name__ == "__main__":

@@ -23,6 +23,7 @@ function panel() {
   }
   const api = { traderInstanceRequest: async (operation, id, payload) => {
     sent.push({ operation, id, payload })
+    if (operation === 'snapshot') return { instance_id: id, health: { ready: true }, broker_positions: [] }
     if (operation === 'connection') return { configured: true, user_id: '123456', td_front: 'tcp://localhost:10001', app_id: 'saved-app', password_saved: true, auth_code_saved: true }
     return { instance_id: 'new-sim' }
   } }
@@ -30,6 +31,7 @@ function panel() {
   source += '\nexport { openCreate, openLogin, create, login, kind, simnow, dialog, savedCredentials, name };'
   const form = compile(source, { vue, '../services/api': { api }, '../stores/liveTrader': { useLiveTraderStore: () => trader }, './SimnowLoginFields.vue': {}, '../utils/simnow': helpers,
     'naive-ui': { useMessage: () => ({ error() {}, success() {}, warning() {} }) },
+    sortablejs: {}, '../utils/marketFeed': {}, '../utils/confirm': {}, '../utils/sortableDom': {},
     '../utils/contextMenu': { openContextMenu() {} },
   })
   return { form, trader, sent }
@@ -60,7 +62,8 @@ test('existing login loads public settings, targets its instance and clears the 
   assert.equal(sent[1].id, 'sim-a')
   assert.equal(sent[1].input.password, 'replacement-fixture')
   assert.equal(sent[1].input.app_id, 'saved-app')
-  assert.equal(sent.length, 2, 'login must not resume the strategy')
+  assert.deepEqual(sent.map(r => r.operation), ['connection', 'login', 'snapshot'], 'login may read health but must never resume the strategy')
+  assert.equal(sent[2].id, 'sim-a')
   assert.equal(form.simnow.value.password, '')
 })
 test('closing a login form clears unsent credentials', async () => {

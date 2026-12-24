@@ -38,6 +38,19 @@ impl<T, V> Default for AnalysisHistory<T, V> {
 }
 
 impl<T, V> AnalysisHistory<T, V> {
+    // Only count the backing arrays. Shared handles in account loaders
+    // don't represent additional buffers. Never wait for a history read.
+    pub(super) fn buffer_bytes(&self) -> Option<usize> {
+        let slots = self.slots.try_lock().ok()?;
+        let mut bytes = 0;
+        for slot in slots.values() {
+            if let Some((_, rows)) = slot.try_lock().ok()?.as_ref() {
+                bytes += rows.capacity() * std::mem::size_of::<T>();
+            }
+        }
+        Some(bytes)
+    }
+
     async fn slot(&self, key: (String, String)) -> HistorySlot<T, V> {
         let mut slots = self.slots.lock().await;
         if slots.len() >= 64 && !slots.contains_key(&key) {

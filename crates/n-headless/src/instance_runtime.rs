@@ -733,7 +733,7 @@ impl InstancePublisher {
                         .and_then(|fields| fields.get("calendar_health"));
                     warn_calendar_coverage(&r.definition.id, calendar, &mut calendar_warnings);
                     snapshot.insert("runtime_diagnostics", diagnostics.read().await.clone());
-                    let (baseline, delta, diagnostics) = publisher.update_shared(snapshot, true);
+                    let (baseline, delta, diagnostics) = publisher.update_for_broadcast(snapshot);
                     // Publish before potentially slow equity SQL, which must
                     // not hold up REST recovery or the quote/exit task either.
                     *r.published.write().await = baseline.clone();

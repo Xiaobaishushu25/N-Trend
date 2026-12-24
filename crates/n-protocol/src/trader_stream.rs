@@ -73,14 +73,33 @@ fn collect_diagnostic_changes(
     }
 }
 
-use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, OnceLock};
+
+struct SharedMap {
+    rows: Arc<HashMap<String, Value>>,
+    // Only get() needs a contiguous JSON object. Publication, equality,
+    // serialization and delta construction do not populate this cache.
+    materialized: OnceLock<Value>,
+}
+
+impl SharedMap {
+    fn to_value(&self) -> Value {
+        Value::Object(
+            self.rows
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+        )
+    }
+}
 
 pub type ConditionRows = BTreeMap<String, Arc<RawValue>>;
 
 #[derive(Clone)]
 enum SnapshotField {
     Json(Arc<Value>),
+    Map(Arc<SharedMap>),
     Object(Arc<SharedTraderSnapshot>),
     Conditions(Arc<ConditionRows>),
 }
@@ -89,6 +108,9 @@ impl SnapshotField {
     fn same_value(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Json(left), Self::Json(right)) => Arc::ptr_eq(left, right) || left == right,
+            (Self::Map(left), Self::Map(right)) => {
+                Arc::ptr_eq(&left.rows, &right.rows) || left.rows == right.rows
+            }
             (Self::Object(left), Self::Object(right)) => {
                 Arc::ptr_eq(left, right) || left.fields_eq(right, &[])
             }
@@ -100,6 +122,7 @@ impl SnapshotField {
     fn to_value(&self) -> Value {
         match self {
             Self::Json(value) => (**value).clone(),
+            Self::Map(map) => map.to_value(),
             Self::Object(value) => value.to_value(),
             Self::Conditions(_) => {
                 serde_json::to_value(self).expect("condition rows contain valid JSON")
@@ -110,6 +133,7 @@ impl SnapshotField {
     fn json(&self) -> Option<&Value> {
         match self {
             Self::Json(value) => Some(value),
+            Self::Map(map) => Some(map.materialized.get_or_init(|| map.to_value())),
             Self::Object(_) | Self::Conditions(_) => None,
         }
     }
@@ -119,6 +143,13 @@ impl Serialize for SnapshotField {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         match self {
             Self::Json(value) => value.as_ref().serialize(serializer),
+            Self::Map(map) => {
+                // Match the stable key ordering of serde_json::Value without
+                // duplicating nested evidence and decision records.
+                let mut rows: Vec<_> = map.rows.iter().collect();
+                rows.sort_unstable_by(|a, b| a.0.cmp(b.0));
+                serializer.collect_map(rows)
+            }
             Self::Object(value) => value.as_ref().serialize(serializer),
             Self::Conditions(rows) => serializer.collect_seq(rows.values().map(Arc::as_ref)),
         }
@@ -154,6 +185,16 @@ impl SharedTraderSnapshot {
         self.0.insert(key.into(), SnapshotField::Json(value));
     }
 
+    pub fn insert_shared_map(&mut self, key: impl Into<String>, rows: Arc<HashMap<String, Value>>) {
+        self.0.insert(
+            key.into(),
+            SnapshotField::Map(Arc::new(SharedMap {
+                rows,
+                materialized: OnceLock::new(),
+            })),
+        );
+    }
+
     pub fn insert_object(&mut self, key: impl Into<String>, value: Self) {
         self.0
             .insert(key.into(), SnapshotField::Object(Arc::new(value)));
@@ -169,6 +210,10 @@ impl SharedTraderSnapshot {
             SnapshotField::Conditions(rows) => Some(rows),
             _ => None,
         }
+    }
+
+    pub fn remove_field(&mut self, key: &str) {
+        self.0.remove(key);
     }
 
     pub fn expand_conditions_patch(&self, delta: &mut TraderDelta) {
@@ -227,6 +272,84 @@ impl SharedTraderSnapshot {
                     .filter(|key| !ignored.contains(&key.as_str()))
                     .count()
     }
+}
+
+// Compare borrowed fields. A one-key update must not copy two complete
+// strategy archives before deciding whether a small patch is sufficient.
+fn diagnostic_patch(old: &SnapshotField, new: &SnapshotField) -> Option<Vec<DiagnosticChange>> {
+    let (SnapshotField::Object(old), SnapshotField::Object(new)) = (old, new) else {
+        return None;
+    };
+    let mut out = Vec::new();
+    for (key, field) in &new.0 {
+        let mut path = vec![key.clone()];
+        match (old.0.get(key), field) {
+            (Some(before), _) if before.same_value(field) => continue,
+            (Some(SnapshotField::Map(before)), SnapshotField::Map(after)) => {
+                let mut keys: Vec<_> = after.rows.keys().collect();
+                keys.sort_unstable();
+                for k in keys {
+                    path.push(k.clone());
+                    if let Some(previous) = before.rows.get(k) {
+                        collect_diagnostic_changes(previous, &after.rows[k], &mut path, &mut out);
+                    } else {
+                        out.push(DiagnosticChange {
+                            path: path.clone(),
+                            value: Some(after.rows[k].clone()),
+                        });
+                    }
+                    path.pop();
+                    if out.len() > MAX_DIAGNOSTIC_CHANGES {
+                        return None;
+                    }
+                }
+                let mut removed: Vec<_> = before
+                    .rows
+                    .keys()
+                    .filter(|k| !after.rows.contains_key(*k))
+                    .collect();
+                if removed.len() + out.len() > MAX_DIAGNOSTIC_CHANGES {
+                    return None;
+                }
+                removed.sort_unstable();
+                for k in removed {
+                    out.push(DiagnosticChange {
+                        path: vec![key.clone(), k.clone()],
+                        value: None,
+                    });
+                }
+            }
+            (Some(SnapshotField::Json(before)), SnapshotField::Json(after)) => {
+                collect_diagnostic_changes(before, after, &mut path, &mut out)
+            }
+            _ => out.push(DiagnosticChange {
+                path,
+                value: Some(field.to_value()),
+            }),
+        }
+        if out.len() > MAX_DIAGNOSTIC_CHANGES {
+            return None;
+        }
+    }
+    for key in old.0.keys().filter(|key| !new.0.contains_key(*key)) {
+        out.push(DiagnosticChange {
+            path: vec![key.clone()],
+            value: None,
+        });
+        if out.len() > MAX_DIAGNOSTIC_CHANGES {
+            return None;
+        }
+    }
+    // A previously suppressed countdown still needs refreshing on a real update.
+    if old.get("calendar_health") == new.get("calendar_health") {
+        if let Some(calendar) = new.get("calendar_health") {
+            out.push(DiagnosticChange {
+                path: vec!["calendar_health".into()],
+                value: Some(calendar.clone()),
+            });
+        }
+    }
+    (!out.is_empty() && out.len() <= MAX_DIAGNOSTIC_CHANGES).then_some(out)
 }
 
 pub struct TraderPublisher {
@@ -351,8 +474,34 @@ impl TraderPublisher {
 
     pub fn update_shared(
         &mut self,
+        snapshot: SharedTraderSnapshot,
+        compact_diagnostics: bool,
+    ) -> (
+        SharedTraderSnapshot,
+        Option<TraderDelta>,
+        Option<Vec<DiagnosticChange>>,
+    ) {
+        self.publish(snapshot, compact_diagnostics, false)
+    }
+
+    /// For a hub which can restore the full diagnostic field from this exact
+    /// baseline for older clients. A patch alone still advances the revision.
+    pub fn update_for_broadcast(
+        &mut self,
+        snapshot: SharedTraderSnapshot,
+    ) -> (
+        SharedTraderSnapshot,
+        Option<TraderDelta>,
+        Option<Vec<DiagnosticChange>>,
+    ) {
+        self.publish(snapshot, true, true)
+    }
+
+    fn publish(
+        &mut self,
         mut snapshot: SharedTraderSnapshot,
         compact_diagnostics: bool,
+        defer_full_diagnostics: bool,
     ) -> (
         SharedTraderSnapshot,
         Option<TraderDelta>,
@@ -399,34 +548,20 @@ impl TraderPublisher {
                 }
                 continue;
             }
-            let value = value.to_value();
-            if compact_diagnostics && key == "strategy_diagnostics" && value.is_object() {
-                if let Some(old) = old.map(SnapshotField::to_value).filter(Value::is_object) {
-                    let mut changes = Vec::new();
-                    collect_diagnostic_changes(&old, &value, &mut Vec::new(), &mut changes);
-                    // A client may still have an earlier countdown because countdown-only
-                    // changes are suppressed. Refresh it when a real change is sent.
-                    if old.get("calendar_health") == value.get("calendar_health") {
-                        if let Some(calendar) = value.get("calendar_health") {
-                            changes.push(DiagnosticChange {
-                                path: vec!["calendar_health".into()],
-                                value: Some(calendar.clone()),
-                            });
-                        }
-                    }
-                    if !changes.is_empty() && changes.len() <= MAX_DIAGNOSTIC_CHANGES {
-                        diagnostics = Some(changes);
-                    }
+            if compact_diagnostics && key == "strategy_diagnostics" {
+                diagnostics = old.and_then(|old| diagnostic_patch(old, value));
+                if defer_full_diagnostics && diagnostics.is_some() {
+                    continue;
                 }
             }
-            changes.insert(key.clone(), value);
+            changes.insert(key.clone(), value.to_value());
         }
         for key in previous.keys().filter(|k| !k.starts_with('_')) {
             if !object.contains_key(key) {
                 changes.insert(key.clone(), Value::Null);
             }
         }
-        let delta = if changes.is_empty() && conditions_patch.is_none() {
+        let delta = if changes.is_empty() && conditions_patch.is_none() && diagnostics.is_none() {
             None
         } else {
             let base_revision = self.revision;
@@ -907,7 +1042,8 @@ mod tests {
         assert_eq!(merged["position_quotes"]["RB2605"]["valid"], false);
 
         // Adding another contract emits delta.
-        current["position_quotes"]["MA609"] = json!({ "price": 2500.0, "timestamp": 114, "valid": true });
+        current["position_quotes"]["MA609"] =
+            json!({ "price": 2500.0, "timestamp": 114, "valid": true });
         let (_, delta) = publisher.update(current.clone());
         let merged = cache.apply(delta.unwrap()).unwrap().unwrap();
         assert_eq!(merged["position_quotes"]["MA609"]["price"], 2500.0);

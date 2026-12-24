@@ -159,6 +159,16 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|_window, _event| {
+            if matches!(
+                _event,
+                tauri::WindowEvent::Destroyed | tauri::WindowEvent::CloseRequested { .. }
+            ) {
+                if let Some(state) = _window.try_state::<Arc<AppState>>() {
+                    state
+                        .realtime
+                        .trader_scope(_window.label().to_owned(), vec![], vec![]);
+                }
+            }
             #[cfg(desktop)]
             {
                 if let tauri::WindowEvent::CloseRequested { api, .. } = _event {
@@ -172,6 +182,8 @@ pub fn run() {
                             .save_window_state(StateFlags::all() & !StateFlags::VISIBLE);
                         api.prevent_close();
                         let _ = _window.hide();
+                        use tauri::Emitter;
+                        let _ = _window.emit_to(_window.label(), "trader-window-hidden", ());
                     } else if _window.label() != "main" {
                         let _ = _window
                             .app_handle()
@@ -293,6 +305,7 @@ pub fn run() {
             commands::open_log_directory,
             commands::get_trader_status,
             commands::get_trader_snapshot,
+            commands::set_trader_scope,
             commands::trader_instance_request,
             commands::get_execution_orders,
             commands::get_trader_account,

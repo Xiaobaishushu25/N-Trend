@@ -1747,6 +1747,18 @@ pub async fn get_trade_statistics(state: State<'_, Arc<AppState>>) -> Result<Val
 }
 
 #[tauri::command]
+pub fn set_trader_scope(
+    window: tauri::WebviewWindow,
+    state: State<'_, Arc<AppState>>,
+    instances: Vec<String>,
+    overview: Vec<String>,
+) {
+    state
+        .realtime
+        .trader_scope(window.label().to_owned(), instances, overview);
+}
+
+#[tauri::command]
 pub async fn trader_instance_request(
     state: State<'_, Arc<AppState>>,
     operation: String,

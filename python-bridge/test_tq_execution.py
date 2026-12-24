@@ -7,6 +7,10 @@ import types
 import unittest
 from unittest.mock import patch
 
+# Keep NumPy/Pandas loaded when the temporary SDK module patch is restored.
+# Otherwise discovery can reload NumPy and mix incompatible sentinel objects.
+import pandas  # noqa: F401
+
 
 def load_bridge():
     sdk = types.ModuleType("tqsdk")

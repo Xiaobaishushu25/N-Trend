@@ -2665,8 +2665,28 @@ async fn snapshot_reuses_history_and_refreshes_only_changed_fields() {
     let engine = counter.engine(ExecutionMode::FullAuto, 2);
     let id = register(&engine, 1000.0, 990.0).await;
     let mut cache = ExecutionSnapshotCache::default();
+    let original = serde_json::to_value(&engine.state.lock().await.conditions[&id]).unwrap();
+    assert!(original["frozen"]["plan"]["evidence"].is_object());
     let first = engine.snapshot_fields(&mut cache, true).await.unwrap();
     let second = engine.snapshot_fields(&mut cache, true).await.unwrap();
+    let rendered = first.to_value();
+    let display = &rendered["conditions"][0];
+    assert_eq!(display["id"], id);
+    assert_eq!(
+        display["frozen"]["definition"]["revision"],
+        original["frozen"]["definition"]["revision"]
+    );
+    assert_eq!(
+        display["frozen"]["definition"]["strategy_id"],
+        original["frozen"]["definition"]["strategy_id"]
+    );
+    assert!(display["frozen"].get("plan").is_none());
+    assert!(display["frozen"].get("execution").is_none());
+    assert_eq!(
+        original,
+        serde_json::to_value(&engine.state.lock().await.conditions[&id]).unwrap()
+    );
+    assert_eq!(first.get("history_version"), second.get("history_version"));
     for key in [
         "history",
         "statistics",

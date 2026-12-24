@@ -6,11 +6,14 @@ mod ctp_sidecar;
 mod instance_runtime;
 mod lock;
 mod market_watch;
+#[cfg(any(target_os = "linux", test))]
+mod memory;
 mod quote_route;
 mod realtime;
 mod runtime;
 mod secrets;
 mod state;
+mod trader_view;
 
 use chrono::Local;
 use lock::ProcessLock;
@@ -129,8 +132,10 @@ async fn main() -> anyhow::Result<()> {
         .find(|arg| arg == "--export-execution-state")
         .and_then(|_| args.next())
     {
-        let state = n_core::trader::execution::export_execution_state(Path::new(&path))?;
-        serde_json::to_writer(std::io::stdout().lock(), &state)?;
+        use std::io::Write;
+        let mut output = std::io::BufWriter::new(std::io::stdout().lock());
+        n_core::trader::execution::write_execution_state(Path::new(&path), &mut output)?;
+        output.flush()?;
         return Ok(());
     }
 
@@ -327,6 +332,8 @@ async fn main() -> anyhow::Result<()> {
     // 启动后台运行时任务（调度器、实时现价轮询、天勤闭合事件消费）
     let close_scan_mode = ctx.services.scheduler_config().await.close_scan_mode;
     runtime::spawn_runtime_tasks(ctx.clone(), close_scan_mode);
+    #[cfg(target_os = "linux")]
+    memory::spawn(&ctx);
     // 实例级行情观测：轮询每个 CTP 桥接的 /market/health，与实例消费时间合并判定。
     market_watch::spawn_bridge_poller(ctx.clone());
 

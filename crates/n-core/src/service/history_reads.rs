@@ -59,6 +59,16 @@ impl BarHistoryStamp {
 }
 
 impl Services {
+    /// Backing array bytes for raw, analysis and chart history. Excludes
+    /// nested strings and older revisions. A busy cache is reported as None.
+    pub fn history_buffer_bytes(&self) -> [Option<usize>; 3] {
+        [
+            self.raw_history.buffer_bytes(),
+            self.analysis_history.buffer_bytes(),
+            self.chart_history.buffer_bytes(),
+        ]
+    }
+
     pub async fn shared_bars_for(&self, symbol: &str, timeframe: &str) -> Result<Arc<Vec<Bar>>> {
         let tf = Timeframe::parse(timeframe).ok_or_else(|| anyhow!("不支持的级别 {timeframe}"))?;
         let timeframe = tf.as_str();
@@ -100,13 +110,13 @@ impl Services {
             match start_dt {
                 Some(start_dt) if rows.windows(2).all(|pair| pair[0].dt < pair[1].dt) => {
                     let prefix = rows.partition_point(|bar| bar.dt < start_dt);
-                    let mut bars = rows[..prefix].to_vec();
-                    bars.extend(
-                        repo::series_window(&conn, symbol, timeframe, &start, &cutoff)
-                            .await?
-                            .iter()
-                            .filter_map(model_to_bar),
-                    );
+                    let tail =
+                        repo::series_window(&conn, symbol, timeframe, &start, &cutoff).await?;
+                    // Extending a full prefix Vec by even one new bar can double
+                    // the allocation kept for the lifetime of this revision.
+                    let mut bars = Vec::with_capacity(prefix + tail.len());
+                    bars.extend_from_slice(&rows[..prefix]);
+                    bars.extend(tail.iter().filter_map(model_to_bar));
                     (bars, true)
                 }
                 _ => (
@@ -184,16 +194,13 @@ impl Services {
         let rows = match patch {
             Some((rows, start)) => {
                 let prefix = rows.partition_point(|bar| bar.datetime.as_str() < start.as_str());
-                let mut bars = rows[..prefix].to_vec();
                 let last = repo::latest_raw_ts(&conn, symbol)
                     .await?
                     .unwrap_or_default();
-                bars.extend(
-                    repo::raw_klines_window(&conn, symbol, &start, &last)
-                        .await?
-                        .iter()
-                        .map(model_to_fetch),
-                );
+                let tail = repo::raw_klines_window(&conn, symbol, &start, &last).await?;
+                let mut bars = Vec::with_capacity(prefix + tail.len());
+                bars.extend_from_slice(&rows[..prefix]);
+                bars.extend(tail.iter().map(model_to_fetch));
                 bars
             }
             _ => repo::raw_klines(&conn, symbol)
@@ -215,9 +222,8 @@ async fn read_derived(
     timeframe: &str,
     cutoff: &str,
 ) -> Result<Vec<Bar>> {
-    Ok(repo::klines(db, symbol, timeframe, None, Some(cutoff))
-        .await?
-        .iter()
-        .filter_map(model_to_bar)
-        .collect())
+    let rows = repo::klines(db, symbol, timeframe, None, Some(cutoff)).await?;
+    let mut bars = Vec::with_capacity(rows.len());
+    bars.extend(rows.iter().filter_map(model_to_bar));
+    Ok(bars)
 }

@@ -47,6 +47,11 @@ pub enum WsClientMessage {
         symbols: Vec<String>,
         timeframes: Vec<String>,
     },
+    /// Atomic replacement for all windows sharing this socket.
+    TraderSubscribe {
+        instances: Vec<String>,
+        overview: Vec<String>,
+    },
     Ping {
         client_time: i64,
     },

@@ -230,6 +230,17 @@ class SymbolMapper:
         return tq_symbol
 
 
+def _copy_http_klines(serial, count):
+    """Keep SDK frames private and leave all live subscriptions untouched."""
+    if 0 < count < len(serial):
+        tail = serial.iloc[-count:]
+        # handle_kline fills a forming bar, drops missing closes, THEN takes
+        # the tail. A gap can pull older rows into the response.
+        if not tail["close"].isna().any():
+            return tail.copy()
+    return serial.copy()
+
+
 class TqDataWorker:
     """Dedicated background worker thread running TqApi event loop."""
 
@@ -648,7 +659,7 @@ class TqDataWorker:
                 and len(klines) >= data_length
                 and not pd.isna(klines.iloc[-1]["close"])
             ):
-                return klines.copy()
+                return _copy_http_klines(klines, data_length)
             return None
 
         elif cmd == "subscribe_klines":
@@ -1018,7 +1029,7 @@ class TqHistoryWorker:
         self.connected = True
         self.last_error = None
 
-    def _fetch(self, tq_symbol: str, duration: int, data_length: int):
+    def _fetch(self, tq_symbol: str, duration: int, data_length: int, *, http_tail=False):
         key = (tq_symbol, duration)
         idle = self.last_used_at and time.monotonic() - self.last_used_at >= self.IDLE_CLOSE_SECS
         if self.api is None or idle or (key not in self.klines and len(self.klines) >= self.MAX_SESSION_KEYS):
@@ -1047,7 +1058,7 @@ class TqHistoryWorker:
                 if not self.api.wait_update(deadline=min(drain_deadline, time.time() + 0.02)):
                     break
         self.last_used_at = time.monotonic()
-        return serial.copy()
+        return _copy_http_klines(serial, data_length) if http_tail else serial.copy()
 
     def _run(self):
         while self.running:
@@ -1076,7 +1087,8 @@ class TqHistoryWorker:
                 continue
             try:
                 result = self._fetch(
-                    args["tq_symbol"], args["duration_seconds"], args["data_length"]
+                    args["tq_symbol"], args["duration_seconds"], args["data_length"],
+                    http_tail=args.get("http_tail", False),
                 )
                 if not cancelled.is_set():
                     response.put_nowait((True, result))
@@ -1510,7 +1522,7 @@ async def handle_kline(request: web.Request) -> web.Response:
                 raise RuntimeError("historical TqApi worker is unavailable")
             klines_df = await asyncio.to_thread(
                 history_worker.fetch,
-                {"tq_symbol": tq_symbol, "duration_seconds": duration_secs, "data_length": count},
+                {"tq_symbol": tq_symbol, "duration_seconds": duration_secs, "data_length": count, "http_tail": True},
                 15.0,
             )
         except Exception as e:

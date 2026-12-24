@@ -5741,3 +5741,8 @@ mod b5_execution_tests;
 pub fn export_execution_state(state_path: &Path) -> Result<serde_json::Value> {
     execution_store::export(state_path)
 }
+
+/// Stream the same complete JSON export without building a second order archive.
+pub fn write_execution_state(state_path: &Path, writer: impl std::io::Write) -> Result<()> {
+    execution_store::write_export(state_path, writer)
+}

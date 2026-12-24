@@ -21,6 +21,21 @@ def api(path):
 def add_bytes(tar,name,body):
     info=tarfile.TarInfo(name);info.size=len(body);tar.addfile(info,io.BytesIO(body))
     manifest['files'][name]={'bytes':len(body),'sha256':hashlib.sha256(body).hexdigest(),'captured_at':now()}
+def add_file(tar,name,path):
+    # tarfile reads the declared size in chunks. Hash the same bytes we send,
+    # even when a log grows during collection.
+    digest=hashlib.sha256()
+    with path.open('rb') as source:
+        class Reader:
+            def read(self,n):
+                block=source.read(n)
+                digest.update(block)
+                return block
+        info=tarfile.TarInfo(name)
+        info.size=source.seek(0,io.SEEK_END)
+        source.seek(0)
+        tar.addfile(info,Reader())
+    manifest['files'][name]={'bytes':info.size,'sha256':digest.hexdigest(),'captured_at':now()}
 def execution_state(path):
     body=path.read_bytes()
     if 'execution_storage_version' not in json.loads(body):
@@ -41,7 +56,7 @@ with tempfile.TemporaryDirectory(prefix='ntrend-readonly-audit-') as tmp:
     dest.commit();dest.execute('VACUUM')
     assert dest.execute('pragma integrity_check').fetchone()[0]=='ok';dest.close()
     with tarfile.open(fileobj=sys.stdout.buffer,mode='w|gz') as tar:
-        add_bytes(tar,'source.sqlite',backup.read_bytes())
+        add_file(tar,'source.sqlite',backup)
         for path in ['/trader/history','/trader/snapshot','/trader/conditions','/trader/positions','/trader/orders?page=1&page_size=10000']:
             name={'/trader/history':'trade-history.json','/trader/snapshot':'execution-snapshot.json','/trader/conditions':'conditions-api.json','/trader/positions':'positions-api.json'}.get(path,'orders-api.json')
             try:add_bytes(tar,name,json.dumps(api(path),ensure_ascii=False).encode())
@@ -65,12 +80,12 @@ with tempfile.TemporaryDirectory(prefix='ntrend-readonly-audit-') as tmp:
             except Exception as e:manifest['errors'][name]=str(e)
         for name in ['trader_config.json','strategy_comparison.jsonl','overnight_attribution.jsonl','overnight_tracking.jsonl','trading_calendar.json','execution-research-scope.json']:
             p=root/'data'/name
-            if p.exists():add_bytes(tar,name,p.read_bytes())
+            if p.exists():add_file(tar,name,p)
         for p in sorted((root/'data').glob('ntrend.log.*')):
-            add_bytes(tar,'logs/'+p.name,p.read_bytes())
+            add_file(tar,'logs/'+p.name,p)
         for rel in ['crates/n-core/src/trader/execution.rs','crates/n-core/src/trader/policy.rs','crates/n-core/src/trader/trailing.rs','crates/n-headless/src/runtime.rs','python-bridge/ctp_trader.py']:
             p=root/rel
-            if p.exists():add_bytes(tar,'deployed-source/'+rel,p.read_bytes())
+            if p.exists():add_file(tar,'deployed-source/'+rel,p)
         manifest['server_commit']=subprocess.check_output(['git','-C',str(root),'rev-parse','HEAD'],text=True).strip()
         manifest['finished_at']=now()
         add_bytes(tar,'collection-manifest.json',json.dumps(manifest,ensure_ascii=False,indent=2).encode())
@@ -93,7 +108,11 @@ def run(host,output):
         tar.extractall(output,filter='data')
     manifest=json.loads((output/'collection-manifest.json').read_text(encoding='utf-8'))
     for name,info in manifest['files'].items():
-        if hashlib.sha256((output/name).read_bytes()).hexdigest()!=info['sha256']:raise ValueError('Checksum mismatch: '+name)
+        digest=hashlib.sha256()
+        with (output/name).open('rb') as source:
+            for chunk in iter(lambda:source.read(1024*1024),b''):
+                digest.update(chunk)
+        if digest.hexdigest()!=info['sha256']:raise ValueError('Checksum mismatch: '+name)
     state_path=output/'trader_execution.json'
     state=json.loads(state_path.read_text(encoding='utf-8')) if state_path.exists() else None
     print(json.dumps(dict(archive=str(output),raw_5m=manifest['raw_5m'],started_at=manifest['started_at'],

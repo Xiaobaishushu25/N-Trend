@@ -219,3 +219,60 @@ fn updating_one_condition_only_serializes_that_record() {
         expected.to_value()
     );
 }
+
+#[test]
+fn one_diagnostic_change_does_not_copy_the_archive_or_mutate_a_held_baseline() {
+    use std::collections::HashMap;
+    let archive = Arc::new(HashMap::from([(
+        "rev".into(),
+        json!(vec![
+            json!({"proof":"historical signal","prices":[101,102,103]});
+            5000
+        ]),
+    )]));
+    let build = |decisions: Value| {
+        let mut diagnostics = SharedTraderSnapshot::default();
+        diagnostics.insert_shared_map("states", archive.clone());
+        diagnostics.insert_shared_map(
+            "entry_decisions",
+            Arc::new(serde_json::from_value(decisions).unwrap()),
+        );
+        let mut fields = SharedTraderSnapshot::default();
+        fields.insert_object("strategy_diagnostics", diagnostics);
+        fields
+    };
+    let mut publisher = TraderPublisher::new("shared".into());
+    let (held, _, _) = publisher.update_for_broadcast(build(json!({"old":1,"keep":{"price":1}})));
+    let before = serde_json::to_vec(&held).unwrap();
+    let next = build(json!({"added":null,"keep":{"price":2}}));
+    let ((current, delta, patch), allocs, _) = measure(|| publisher.update_for_broadcast(next));
+    assert!(allocs < 150, "small patch made {allocs} allocations");
+    let delta = delta.unwrap();
+    assert_eq!((delta.base_revision, delta.revision), (1, 2));
+    assert!(delta.changes.is_empty());
+    assert_eq!(
+        serde_json::to_value(patch.unwrap()).unwrap(),
+        json!([
+            {"path":["entry_decisions","added"],"value":null},
+            {"path":["entry_decisions","keep","price"],"value":2},
+            {"path":["entry_decisions","old"]}
+        ])
+    );
+    assert_eq!(before, serde_json::to_vec(&held).unwrap());
+    assert_eq!(
+        current
+            .object("strategy_diagnostics")
+            .unwrap()
+            .get("entry_decisions")
+            .unwrap()["keep"]["price"],
+        2
+    );
+    assert_eq!(serde_json::to_value(&current).unwrap(), current.to_value());
+    let many: Map<_, _> = (0..130).map(|i| (format!("key{i}"), json!(i))).collect();
+    let (_, fallback, patch) = publisher.update_for_broadcast(build(Value::Object(many)));
+    assert!(patch.is_none());
+    assert!(fallback
+        .unwrap()
+        .changes
+        .contains_key("strategy_diagnostics"));
+}

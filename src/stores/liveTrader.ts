@@ -256,6 +256,13 @@ interface TraderHeartbeat {
   account_updated_at?: number | null
 }
 
+interface ArchivePage<T> {
+  version: string
+  total: number
+  items: T[]
+  conditions: LiveConditionOrder[]
+}
+
 interface CloseRequest {
   status: 'submitting' | 'accepted' | 'failed'
   positionIds?: string[]
@@ -307,6 +314,25 @@ export const useLiveTraderStore = defineStore('liveTrader', {
     closeRequest: null as CloseRequest | null,
     conditions: [] as LiveConditionOrder[],
     history: [] as LiveTradeRecord[],
+    rejectedRows: [] as LiveConditionOrder[],
+    rejectedVersion: '',
+    rejectedSeq: 0,
+    rejectedError: '',
+    historyVersion: '',
+    historyTarget: '',
+    historyLoading: false,
+    historyError: '',
+    historySeq: 0,
+    detailSeq: 0,
+    detailError: '',
+    detailLoading: false,
+    detailRows: {} as Record<string, LiveTradeRecord>,
+    detailConditions: [] as LiveConditionOrder[],
+    confirmedClosed: [] as string[],
+    closeCheckSeq: 0,
+    tradeStale: false,
+    recoveryPending: false,
+    suspended: false,
     executionOrders: [] as ExecutionOrder[],
     executionOrdersTotal: 0,
     executionOrdersPage: 1,
@@ -376,7 +402,7 @@ export const useLiveTraderStore = defineStore('liveTrader', {
       return isMarketTradingWindow(new Date(this.now))
     },
     isReady(): boolean {
-      return Boolean(this.health?.ready)
+      return !this.tradeStale && Boolean(this.health?.ready)
     },
     activePositions(): LiveManagedPosition[] {
       return this.managedPositions.filter((p) => !p.is_closed)
@@ -582,6 +608,10 @@ export const useLiveTraderStore = defineStore('liveTrader', {
         'Pending', 'WaitingConfirm', 'Triggered', 'Unknown', 'Working', 'PartFilled', 'Closing', 'Rejected',
       ])
       const list = this.conditions.filter((c) => activeStates.has(c.state))
+      if (this.rejectedRows.length) {
+        const liveIds = new Set(list.map(c => c.id))
+        list.push(...this.rejectedRows.filter(c => !liveIds.has(c.id)))
+      }
       return list.sort((a, b) => {
         const timeA = a.trigger_ts || a.warning_bar_ts || a.created_at || 0
         const timeB = b.trigger_ts || b.warning_bar_ts || b.created_at || 0
@@ -674,6 +704,7 @@ export const useLiveTraderStore = defineStore('liveTrader', {
     },
     conditionMap(): Record<string, LiveConditionOrder> {
       const map: Record<string, LiveConditionOrder> = {}
+      for (const c of this.detailConditions) map[c.id] = c
       for (const c of this.conditions) {
         map[c.id] = c
       }
@@ -873,7 +904,7 @@ export const useLiveTraderStore = defineStore('liveTrader', {
       this.viewMode = 'instance'
       if (id === this.selectedInstanceId) {
         this.persistViewState()
-        if (wasOverview) void this.refresh()
+        if (wasOverview) this.recoverTrader()
         return
       }
       this.selectedInstanceId = id
@@ -884,6 +915,9 @@ export const useLiveTraderStore = defineStore('liveTrader', {
       this.health = null; this.account = null; this.config = null
       this.tradingEnvironment = undefined
       this.brokerPositions = []; this.managedPositions = []; this.conditions = []; this.history = []
+      this.resetArchive()
+      this.tradeStale = false
+      this.recoveryPending = false
       this.closeProgress = []; this.closeRequest = null
       this.statistics = null; this.strategyStatistics = null; this.executionQualitySummary = null
       this.executionIncidents = []; this.strategyComparison = null; this.positionQuotes = {}
@@ -898,6 +932,10 @@ export const useLiveTraderStore = defineStore('liveTrader', {
       if (this.activeTab === 'orders') await this.loadExecutionOrders()
     },
     async instanceAction<T = any>(action: Record<string, unknown>, refreshAfterAction = true) {
+      const monitorOnly = action.action === 'configure' && (action.config as ExecutionConfig)?.mode === 'MonitorOnly'
+      if (this.tradeStale && !monitorOnly && ['confirm', 'resume', 'configure', 'configure_strategy'].includes(String(action.action))) {
+        throw Error('交易状态未同步，请等待刷新后再操作')
+      }
       const id = this.selectedInstanceId
       const result = await api.traderInstanceRequest<T>('action', id, action)
       if (refreshAfterAction && id === this.selectedInstanceId) {
@@ -911,6 +949,7 @@ export const useLiveTraderStore = defineStore('liveTrader', {
       if (id === this.selectedInstanceId) {
         this.health = null; this.account = null; this.bridgeOnline = false
         this.brokerPositions = []; this.positionQuotes = {}; this.errorMsg = null
+        this.resetArchive()
         this.closeProgress = []; this.closeRequest = null
         this.instanceGeneration++; this.pushRevision++
         this.refreshing = false
@@ -922,20 +961,22 @@ export const useLiveTraderStore = defineStore('liveTrader', {
     applyInstanceDelta(payload: {
       instance_id: string
       delta: TraderDelta
+      overview_only?: boolean
       diagnostic_changes?: DiagnosticChange[]
     }) {
-      if (payload.instance_id !== this.selectedInstanceId) return
+      if (this.suspended || this.viewMode !== 'instance' || payload.instance_id !== this.selectedInstanceId) return
+      if (payload.overview_only) { this.recoverTrader(); return }
       const delta = payload.delta
       if (delta.stream_id === this.instanceStreamId && delta.revision <= this.instanceRevision) return
       if (this.instanceStreamId !== delta.stream_id || delta.base_revision !== this.instanceRevision || delta.revision !== delta.base_revision + 1) {
-        void this.refresh()
+        this.recoverTrader()
         return
       }
       let diagnostics = this.strategyDiagnostics
       if (payload.diagnostic_changes) {
         diagnostics = diagnostics && applyDiagnosticChanges(diagnostics, payload.diagnostic_changes)
         if (!diagnostics) {
-          void this.refresh()
+          this.recoverTrader()
           return
         }
       }
@@ -944,7 +985,7 @@ export const useLiveTraderStore = defineStore('liveTrader', {
         const { upsert, remove } = delta.conditions_patch
         if ('conditions' in delta.changes || !Array.isArray(upsert) || !Array.isArray(remove) ||
           upsert.some(row => typeof row?.id !== 'string') || remove.some(id => typeof id !== 'string')) {
-          void this.refresh()
+          this.recoverTrader()
           return
         }
         if (upsert.length || remove.length) {
@@ -958,7 +999,8 @@ export const useLiveTraderStore = defineStore('liveTrader', {
         instance_id: this.selectedInstanceId, source: 'server', health: this.health, account: this.account,
         trading_environment: this.tradingEnvironment,
         broker_positions: this.brokerPositions, position_quotes: this.positionQuotes, config: this.config || undefined,
-        managed_positions: this.managedPositions, conditions, history: this.history,
+        managed_positions: this.managedPositions, conditions,
+        history: this.historyTarget ? undefined : this.history,
         close_progress: this.closeProgress,
         statistics: this.statistics, strategy_statistics: this.strategyStatistics,
         execution_quality_summary: this.executionQualitySummary,
@@ -973,11 +1015,13 @@ export const useLiveTraderStore = defineStore('liveTrader', {
       this.pushRevision++; this.lastPushAt = Date.now()
     },
     applyInstanceHeartbeat(id: string, heartbeat: TraderHeartbeat) {
+      if (this.suspended) return
       this.applyOverviewHeartbeat(id, heartbeat)
-      if (id !== this.selectedInstanceId) return
+      if (this.viewMode !== 'instance' || id !== this.selectedInstanceId) return
+      void this.verifyClosed()
       if (heartbeat.stream_id === this.instanceStreamId && heartbeat.revision < this.instanceRevision) return
       if (heartbeat.stream_id !== this.instanceStreamId || heartbeat.revision !== this.instanceRevision) {
-        void this.refresh()
+        this.recoverTrader()
         return
       }
       this.lastPushAt = Date.now()
@@ -985,7 +1029,7 @@ export const useLiveTraderStore = defineStore('liveTrader', {
       if (heartbeat.health !== undefined) this.health = heartbeat.health
       if (heartbeat.account_updated_at != null && this.account) this.account.updated_at = heartbeat.account_updated_at
       if (id === 'default' && (!this.bridgeOnline || this.errorMsg || !this.account) && isMarketTradingWindow(new Date(this.now))) {
-        void this.refresh()
+        this.recoverTrader()
       }
     },
     applySnapshot(snapshot: LiveTraderSnapshot) {
@@ -996,6 +1040,7 @@ export const useLiveTraderStore = defineStore('liveTrader', {
       if (snapshot._stream_id) { this.instanceStreamId = snapshot._stream_id; this.instanceRevision = snapshot._revision ?? 0 }
       else if (snapshot.source === 'local') { this.instanceStreamId = ''; this.instanceRevision = 0 }
       if (snapshot.source && snapshot.source !== this.snapshotSource) {
+        if (this.snapshotSource) this.resetArchive()
         this.positionQuotes = {}
         this.closeProgress = []
         this.strategyStatistics = null
@@ -1025,7 +1070,14 @@ export const useLiveTraderStore = defineStore('liveTrader', {
       if (snapshot.managed_positions) this.managedPositions = snapshot.managed_positions
       if (snapshot.close_progress !== undefined) this.closeProgress = snapshot.close_progress
       if (!sameRevision && snapshot.conditions) this.conditions = snapshot.conditions
-      if (!sameRevision && snapshot.history) this.history = snapshot.history
+      if (!sameRevision && snapshot.history) {
+        if (this.historyTarget) this.resetArchive()
+        this.history = snapshot.history
+      } else if (snapshot.history_version) {
+        void this.loadHistoryIndex(snapshot.history_version)
+      }
+      if (snapshot.rejected_version !== undefined && !snapshot.history) void this.loadRejections(snapshot.rejected_version)
+      if (snapshot.managed_positions) void this.verifyClosed()
       if (snapshot.statistics !== undefined) this.statistics = snapshot.statistics
       if (snapshot.strategy_statistics !== undefined) this.strategyStatistics = snapshot.strategy_statistics
       if (snapshot.execution_quality_summary !== undefined) this.executionQualitySummary = snapshot.execution_quality_summary
@@ -1037,6 +1089,116 @@ export const useLiveTraderStore = defineStore('liveTrader', {
         if (snapshot.strategy_revisions) this.strategyRevisions = snapshot.strategy_revisions
       }
       this.errorMsg = snapshot.execution_error || snapshot.health?.sync_error || null
+    },
+
+    resetArchive() {
+      this.historySeq++; this.detailSeq++; this.closeCheckSeq++; this.rejectedSeq++
+      this.rejectedVersion = ''; this.rejectedRows = []; this.rejectedError = ''
+      this.history = []; this.detailRows = {}; this.detailConditions = []
+      this.historyTarget = ''; this.historyVersion = ''; this.confirmedClosed = []
+      this.historyError = ''; this.detailError = ''; this.historyLoading = false; this.detailLoading = false
+    },
+
+    async loadRejections(version: string | null) {
+      if (this.suspended || (this.rejectedVersion === (version || '') && !this.rejectedError)) return
+      const seq = ++this.rejectedSeq
+      this.rejectedVersion = version || ''
+      this.rejectedError = ''
+      this.rejectedRows = []
+      if (!version) return
+      const rows: LiveConditionOrder[] = []
+      try {
+        for (let page = 1; ; page++) {
+          const data: ArchivePage<LiveConditionOrder> = await api.traderInstanceRequest<ArchivePage<LiveConditionOrder>>('archive', this.selectedInstanceId,
+            { kind: 'rejected', version, page, page_size: 250 })
+          if (seq !== this.rejectedSeq) return
+          if (data.version !== version || !data.items.length || !Number.isSafeInteger(data.total)) throw Error('拒单记录版本不一致')
+          rows.push(...data.items)
+          if (rows.length >= data.total) break
+        }
+        this.rejectedRows = rows
+      } catch (error) {
+        if (seq === this.rejectedSeq) {
+          this.rejectedVersion = ''
+          this.rejectedError = String(error)
+        }
+      }
+    },
+
+    // The fee estimate, calendar, version KPIs and filters span all pages. Fetch
+    // only their columns and swap the index atomically once every page agrees.
+    async loadHistoryIndex(version: string) {
+      if (!version || this.suspended || (this.historyTarget === version && (this.historyLoading || this.historyVersion === version))) return
+      const seq = ++this.historySeq
+      const instance = this.selectedInstanceId
+      this.historyTarget = version
+      this.historyLoading = true
+      this.historyError = ''
+      this.detailSeq++; this.detailLoading = false
+      try {
+        const rows: LiveTradeRecord[] = []
+        for (let page = 1; ; page++) {
+          const data = await api.traderInstanceRequest<ArchivePage<LiveTradeRecord>>('archive', instance,
+            { kind: 'index', version, page, page_size: 250 })
+          if (seq !== this.historySeq || instance !== this.selectedInstanceId) return
+          if (version !== data.version || !Array.isArray(data.items) || !Number.isSafeInteger(data.total)
+            || data.items.some((r, i) => r._index !== rows.length + i)
+            || rows.length + data.items.length > data.total) throw Error('流水索引版本或页码不一致')
+          rows.push(...data.items)
+          if (rows.length === data.total) break
+          if (!data.items.length) throw Error('流水索引不完整')
+        }
+        this.detailRows = {}; this.detailConditions = []; this.detailError = ''
+        this.history = rows
+        this.historyVersion = version
+      } catch (error) {
+        if (seq === this.historySeq) this.historyError = String(error)
+      } finally {
+        if (seq === this.historySeq) this.historyLoading = false
+      }
+    },
+
+    async loadHistoryDetails(rows: LiveTradeRecord[]) {
+      const seq = ++this.detailSeq
+      this.detailError = ''; this.detailLoading = false
+      const version = this.historyVersion
+      if (!version || !rows.length || this.suspended || version !== this.historyTarget) return
+      const instance = this.selectedInstanceId
+      this.detailLoading = true
+      try {
+        const data = await api.traderInstanceRequest<ArchivePage<LiveTradeRecord>>('archive', instance,
+          { kind: 'history', version, indices: rows.map(r => r._index).join(',') })
+        if (seq !== this.detailSeq || version !== this.historyVersion || instance !== this.selectedInstanceId) return
+        if (data.version !== version || data.items.length !== rows.length
+          || data.items.some((r, i) => r.id !== rows[i].id)) throw Error('流水明细版本不一致')
+        this.detailRows = Object.fromEntries(data.items.map(row => [row.id, row]))
+        this.detailConditions = data.conditions || []
+      } catch (error) {
+        if (seq === this.detailSeq) this.detailError = String(error)
+      } finally {
+        if (seq === this.detailSeq) this.detailLoading = false
+      }
+    },
+
+    async verifyClosed() {
+      const request = this.closeRequest
+      if (!request?.positionIds?.length || !this.historyTarget || this.suspended) return
+      const pending = request.positionIds.filter(id => !this.confirmedClosed.includes(id))
+      if (!pending.length || pending.some(id => this.managedPositions.some(p => p.id === id && !p.is_closed && p.volume > 0))) return
+      const seq = ++this.closeCheckSeq
+      try {
+        const closed = new Set<string>()
+        for (let page = 1; ; page++) {
+          const data = await api.traderInstanceRequest<ArchivePage<string>>('archive', this.selectedInstanceId,
+            { kind: 'closed_ids', page, page_size: 250 })
+          if (seq !== this.closeCheckSeq || this.closeRequest !== request) return
+          for (const id of data.items) if (pending.includes(id)) closed.add(id)
+          if (closed.size === pending.length || page * 250 >= data.total || !data.items.length) break
+        }
+        this.confirmedClosed = [...this.confirmedClosed, ...closed]
+      } catch {
+        // Absence from the active list never confirms a fill. Retry on heartbeat.
+      }
     },
 
     async loadExecutionOrders(page?: number) {
@@ -1066,6 +1228,23 @@ export const useLiveTraderStore = defineStore('liveTrader', {
       }
     },
 
+    recoverTrader() {
+      if (this.suspended) return
+      if (this.viewMode === 'overview') {
+        for (const id of this.overviewSelectedIds) {
+          const cur = this.overviewCursors[id]
+          if (cur) cur.needsResync = true
+        }
+        void this.loadOverview(this.overviewSelectedIds)
+        return
+      }
+      this.tradeStale = true
+      this.lastPushAt = 0
+      this.lastRecoveryAt = Date.now()
+      if (this.refreshing) this.recoveryPending = true
+      else void this.refresh()
+    },
+
     async refresh() {
       if (this.refreshing) return
       this.refreshing = true
@@ -1076,20 +1255,54 @@ export const useLiveTraderStore = defineStore('liveTrader', {
           ? await api.traderInstanceRequest<LiveTraderSnapshot>('snapshot', this.selectedInstanceId)
           : await api.getTraderSnapshot()
         if (generation !== this.instanceGeneration) return
-        if (revision !== this.pushRevision) return // A newer push supersedes this HTTP response.
+        if (revision !== this.pushRevision && !this.tradeStale) return // New push supersedes an ordinary HTTP read.
         if (res?.success === false) throw new Error(res.error || '交易快照尚未就绪')
         const snapshot = res?.data !== undefined ? res.data : res
         if (snapshot) {
+          // While the server is rebuilding a just-invalidated publication,
+          // its immediate status read has no cursor. Never bind archive pages
+          // to that temporary cache or apply older deltas on top of it.
+          if (snapshot.history_version && !snapshot._stream_id && !snapshot.history) {
+            if (revision !== this.pushRevision) return
+            delete snapshot.history_version
+            delete snapshot.rejected_version
+            this.instanceStreamId = ''
+            this.instanceRevision = 0
+            this.tradeStale = true
+            this.lastRecoveryAt = Date.now()
+            this.applySnapshot(snapshot)
+            return
+          }
+          if (revision !== this.pushRevision) {
+            // A continuous stream must not starve recovery. A versioned response
+            // already covered by newer contiguous events proves the gap is closed.
+            if (snapshot._stream_id !== this.instanceStreamId || !snapshot._stream_id || snapshot._revision == null) return
+            if (snapshot._revision <= this.instanceRevision) {
+              if (!this.recoveryPending) this.tradeStale = false
+              return
+            }
+          }
           this.now = Date.now()
           this.applySnapshot(snapshot)
+          if ((snapshot.instance_id || 'default') === this.selectedInstanceId && !this.recoveryPending &&
+            (!snapshot._stream_id || (snapshot._stream_id === this.instanceStreamId && snapshot._revision === this.instanceRevision))) {
+            this.tradeStale = false
+          }
         }
       } catch (e: any) {
         if (revision !== this.pushRevision || generation !== this.instanceGeneration) return
         this.errorMsg = typeof e === 'string' ? e : e?.message || '获取交易快照失败'
+        this.tradeStale = true
         this.bridgeOnline = false
         if (this.health) this.health = { ...this.health, ready: false, healthy: false }
       } finally {
-        if (generation === this.instanceGeneration) this.refreshing = false
+        if (generation === this.instanceGeneration) {
+          this.refreshing = false
+          if (this.recoveryPending && !this.suspended) {
+            this.recoveryPending = false
+            void this.refresh()
+          }
+        }
       }
     },
 
@@ -1103,16 +1316,19 @@ export const useLiveTraderStore = defineStore('liveTrader', {
       }
       try {
         const onDefaultSnapshot = (payload: LiveTraderSnapshot) => {
+          if (this.suspended) return
           if (this.viewMode === 'overview' && this.overviewSelectedIds.includes('default')) {
             this.applyOverviewDefaultSnapshot(payload)
           }
-          if (this.selectedInstanceId !== 'default') return
+          if (this.viewMode !== 'instance' || this.selectedInstanceId !== 'default') return
           this.pushRevision++
           this.lastPushAt = Date.now()
           this.applySnapshot(payload)
+          if (payload.source === 'local' || !payload.history_version) this.tradeStale = false
         }
         await add(listen<LiveTraderSnapshot>('trader-updated', ({ payload }) => onDefaultSnapshot(payload)))
         const onDelta = (payload: Parameters<typeof this.applyInstanceDelta>[0]) => {
+          if (this.suspended) return
           this.applyOverviewDelta(payload)
           this.applyInstanceDelta(payload)
         }
@@ -1134,14 +1350,9 @@ export const useLiveTraderStore = defineStore('liveTrader', {
         await add(listen<TraderHeartbeat>('trader-heartbeat', ({ payload }) => {
           this.applyInstanceHeartbeat('default', payload)
         }))
-        await add(listen('trader-resync-needed', () => {
-          if (this.viewMode === 'overview' && this.overviewSelectedIds.includes('default')) {
-            const cur = this.overviewCursors.default
-            if (cur) { cur.needsResync = true; this.scheduleOverviewResync() }
-          }
-          void this.refresh()
-        }))
+        await add(listen('trader-resync-needed', () => this.recoverTrader()))
         await add(listen<string>('connection-status-changed', ({ payload }) => {
+          if (this.suspended) return
           if (payload === 'connected') {
             // 重连后服务端可能已升级：重新探测行情观测接口。
             this.marketHealthUnsupported = false
@@ -1153,13 +1364,14 @@ export const useLiveTraderStore = defineStore('liveTrader', {
             }
           }
           if (payload !== 'connected' && this.snapshotSource !== 'local') {
+            this.tradeStale = true
             this.lastPushAt = 0
             this.bridgeOnline = false
             if (this.health) this.health = { ...this.health, ready: false, healthy: false }
             this.markOverviewDisconnected()
           }
         }))
-        // Native transport validates the default stream before forwarding its deltas.
+        // Scoped streams are validated per instance against the HTTP baseline.
         // Global sequence gaps from chart filtering do not require a trader read.
         await add(listen('trader-stream-disconnected', () => {
           this.lastPushAt = 0
@@ -1172,6 +1384,7 @@ export const useLiveTraderStore = defineStore('liveTrader', {
       }
       if (generation !== this.realtimeGeneration) return
       this.pollTimer = setInterval(() => {
+        if (this.suspended) return
         this.now = Date.now()
         const isTrading = isMarketTradingWindow(new Date(this.now))
         // 开盘/收盘切换时立刻补一次：否则休市的 30 秒低频会让界面在上一次
@@ -1192,7 +1405,8 @@ export const useLiveTraderStore = defineStore('liveTrader', {
         const hasError = Boolean(this.errorMsg) || !this.bridgeOnline || !this.account
         const staleTimeout = !isTrading ? 60000 : hasError ? 5000 : 45000
         const minInterval = !isTrading ? 60000 : hasError ? 5000 : 15000
-        if (this.now - this.lastPushAt > staleTimeout && this.now - this.lastRecoveryAt > minInterval) {
+        if (this.viewMode === 'instance' && (((this.tradeStale || this.historyError || this.rejectedError) && this.now - this.lastRecoveryAt > 5000)
+          || (this.now - this.lastPushAt > staleTimeout && this.now - this.lastRecoveryAt > minInterval))) {
           this.lastRecoveryAt = this.now
           void this.refresh()
         }
@@ -1780,6 +1994,7 @@ export const useLiveTraderStore = defineStore('liveTrader', {
     },
 
     async confirmCondition(id: string) {
+      if (this.tradeStale) { notify.error('交易状态正在同步，请等待更新后再确认'); return }
       try {
         if (this.instancesSupported) await this.instanceAction({ action: 'confirm', condition_id: id })
         else await api.confirmConditionOrder(id)
@@ -1832,6 +2047,7 @@ export const useLiveTraderStore = defineStore('liveTrader', {
     },
 
     async setMode(mode: 'MonitorOnly' | 'SemiAuto' | 'FullAuto') {
+      if (this.tradeStale && mode !== 'MonitorOnly') { notify.error('交易状态未同步，请稍后再启用交易'); return }
       const current = this.config || {
         mode: 'SemiAuto',
         max_risk_percent: 1.0,
@@ -1873,7 +2089,9 @@ export const useLiveTraderStore = defineStore('liveTrader', {
         if (this.instancesSupported) {
           const result = await this.instanceAction<{ position_ids?: string[] }>({ action: 'close_all' })
           if (generation !== this.instanceGeneration) return
+          this.confirmedClosed = []
           this.closeRequest = { status: 'accepted', positionIds: result?.position_ids }
+          void this.verifyClosed()
         } else {
           const result = await api.emergencyCloseAll()
           if (generation !== this.instanceGeneration) return

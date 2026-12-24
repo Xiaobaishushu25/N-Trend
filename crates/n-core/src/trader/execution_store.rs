@@ -426,10 +426,32 @@ fn sync_parent(_path: &Path) -> Result<()> {
     Ok(())
 }
 
+#[derive(Serialize)]
+#[serde(untagged)]
+enum Export {
+    Legacy(serde_json::Value),
+    Stored(Box<ExecutionState>),
+}
+
 pub(super) fn export(state_path: &Path) -> Result<serde_json::Value> {
+    match load_export(state_path)? {
+        Export::Legacy(value) => Ok(value),
+        Export::Stored(state) => Ok(serde_json::to_value(state)?),
+    }
+}
+
+pub(super) fn write_export(state_path: &Path, writer: impl std::io::Write) -> Result<()> {
+    // Release the SQLite snapshot before waiting on a potentially slow pipe.
+    // Emit the typed state directly without also retaining a full JSON tree.
+    let data = load_export(state_path)?;
+    serde_json::to_writer(writer, &data)?;
+    Ok(())
+}
+
+fn load_export(state_path: &Path) -> Result<Export> {
     let bytes = fs::read(state_path)?;
     let Some(marker) = read_marker(&bytes)? else {
-        return Ok(serde_json::from_slice(&bytes)?);
+        return Ok(Export::Legacy(serde_json::from_slice(&bytes)?));
     };
     let mut connection = Connection::open_with_flags(
         state_path.with_file_name(DB_NAME),
@@ -438,7 +460,7 @@ pub(super) fn export(state_path: &Path) -> Result<serde_json::Value> {
     connection.busy_timeout(std::time::Duration::from_secs(3))?;
     let snapshot = connection.transaction()?;
     check_marker(&snapshot, &marker)?;
-    Ok(serde_json::to_value(read_state(&snapshot)?)?)
+    Ok(Export::Stored(Box::new(read_state(&snapshot)?)))
 }
 
 fn read_state(connection: &Connection) -> Result<ExecutionState> {
@@ -853,5 +875,28 @@ mod tests {
         fs::remove_file(path.with_file_name("trader_execution.legacy.json")).unwrap();
         fs::remove_file(path).unwrap();
         fs::remove_dir(dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod export_stream_tests {
+    use super::*;
+    #[test]
+    fn legacy_export_preserves_unknown_fields_and_reports_write_errors() {
+        let path =
+            std::env::temp_dir().join(format!("ntrend-export-{}.json", uuid::Uuid::new_v4()));
+        fs::write(
+            &path,
+            br#"{"unknown":[null,1,true],"orders":{"o":{"entry_rules":{"price":101.5}}}}"#,
+        )
+        .unwrap();
+        let mut bytes = Vec::new();
+        write_export(&path, &mut bytes).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
+            export(&path).unwrap()
+        );
+        assert!(write_export(&path, &mut [0u8; 1][..]).is_err());
+        fs::remove_file(&path).unwrap();
     }
 }

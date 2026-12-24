@@ -57,5 +57,12 @@ export default createRouter({
       component: () => import('../views/NotificationsView.vue'),
       meta: { bare: true },
     },
+    // [TEMP] signal-blind-review: 复盘结束后可连同 src/features/signal-blind-review 与 public/research/signal-blind-review 一并删除
+    {
+      path: '/signal-blind-review',
+      name: 'signal-blind-review',
+      component: () => import('../features/signal-blind-review/SignalBlindReviewView.vue'),
+      meta: { bare: true },
+    },
   ],
 })
