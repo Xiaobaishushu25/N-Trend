@@ -5,7 +5,7 @@ const vm = require('node:vm')
 const ts = require('typescript')
 
 // Exercise the actual store with mocked native IPC; no Tauri or trading connection.
-function setup(listenOverride) {
+function setup(listenOverride, clock) {
   const timeModule = { exports: {}, Date, Intl, require: () => ({ calcTradeRecordPnlAmount: () => 0 }) }
   vm.runInNewContext(ts.transpileModule(fs.readFileSync('src/utils/tradeTime.ts', 'utf8'), {
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
@@ -17,9 +17,9 @@ function setup(listenOverride) {
   const events = new Map()
   const api = { getTraderSnapshot: async () => snapshot() }
   const context = {
-    exports: {}, Date, console,
+    exports: {}, Date: clock?.Date ?? Date, console,
     localStorage: { getItem: () => null },
-    setInterval: () => 1, clearInterval: () => {},
+    setInterval: clock?.setInterval ?? (() => 1), clearInterval: () => {},
     require(name) {
       if (name === 'pinia') return { defineStore: (_, options) => () => {
         const store = options.state()
@@ -30,12 +30,13 @@ function setup(listenOverride) {
         return store
       } }
       if (name === '@tauri-apps/api/event') return { listen: listenOverride || (async (name, handler) => {
+        if (!/^[a-zA-Z0-9_:/-]+$/.test(name)) throw Error('Illegal Tauri event name')
         events.set(name, handler)
         return () => events.delete(name)
       }) }
       if (name === '../services/api') return { api }
       if (name === '../utils/notify') return { notify: { success() {}, error() {} } }
-      if (name === '../utils/tradingHours') return { isMarketTradingWindow: () => true }
+      if (name === '../utils/tradingHours') return { isMarketTradingWindow: () => clock?.trading ?? true }
       if (name === '../utils/conditionPool') return poolModule.exports
       if (name === '../utils/tradeTime') return timeModule.exports
       if (name === '../utils/multipliers') return {
@@ -54,6 +55,42 @@ function snapshot() {
   return { source: 'server', bridge_online: true, health: { ready: true, healthy: true },
     account: { balance: 1000 }, broker_positions: [] }
 }
+
+test('scoped heartbeats prevent redundant HTTP snapshots and stale streams still recover', async () => {
+  for (const trading of [false, true]) {
+    let now = 1700000000000
+    let tick
+    const { store, events } = setup(undefined, {
+      trading, Date: class extends Date { static now() { return now } },
+      setInterval(callback) { tick = callback; return 1 },
+    })
+    await store.startRealtime()
+    assert.ok(events.has('trader-resync-needed'))
+    assert.ok(events.has('connection-status-changed'))
+    let reads = 0
+    store.refresh = async () => { reads++ }
+    store.loadMarketHealth = async () => {}
+    Object.assign(store, { selectedInstanceId: 'paper', viewMode: 'instance', suspended: false,
+      instanceStreamId: 's', instanceRevision: 3, lastPushAt: now, tradeStale: false,
+      bridgeOnline: true, account: { balance: 1000 } })
+    const beat = (id, revision) => events.get('trader-instance-heartbeat')({
+      payload: { instance_id: id, heartbeat: { stream_id: 's', revision } },
+    })
+    for (let i = 1; i <= 180; i++) {
+      now += 1000
+      if (i % 15 === 0) beat('paper', 3)
+      tick()
+    }
+    assert.equal(reads, 0)
+    now += trading ? 46000 : 61000
+    beat('other', 3)
+    beat('paper', 2)
+    tick()
+    tick()
+    assert.equal(reads, 1)
+    store.stopRealtime()
+  }
+})
 
 test('fee ledger keeps gross minus fee equal to net for the same record scope', () => {
   const { time } = setup()
@@ -1190,7 +1227,7 @@ test('overview isolates real from simnow/paper by default, deduplicates accounts
   assert.equal(store.overviewRows[0].positions[0].matched_managed_count, 2)
 
   // Non-overview delta advances revision without dropping quotes or forcing resync.
-  await events.get('trader.instance.delta')({ payload: {
+  await events.get('trader-instance-delta')({ payload: {
     instance_id: 'default',
     delta: { stream_id: 'st-real', base_revision: 10, revision: 11, changes: { conditions: [] } },
   } })
@@ -1198,7 +1235,7 @@ test('overview isolates real from simnow/paper by default, deduplicates accounts
   assert.equal(store.overviewCursors.default.needsResync, false)
 
   // Heartbeat with matching revision updates account.updated_at cleanly.
-  await events.get('trader.instance.heartbeat')({ payload: {
+  await events.get('trader-instance-heartbeat')({ payload: {
     instance_id: 'default',
     heartbeat: { stream_id: 'st-real', revision: 11, account_updated_at: 1015 },
   } })
@@ -1226,7 +1263,7 @@ test('overview isolates real from simnow/paper by default, deduplicates accounts
   assert.equal(store.overviewSummary.balance, null)
 
   // Revision gap triggers needsResync.
-  await events.get('trader.instance.delta')({ payload: {
+  await events.get('trader-instance-delta')({ payload: {
     instance_id: 'default',
     delta: { stream_id: 'st-real', base_revision: 99, revision: 100, changes: { bridge_online: true } },
   } })
@@ -1542,7 +1579,7 @@ test('scoped default uses a paged versioned index and retrieves only the request
   assert.equal(requests[2].indices, '1')
   assert.equal(store.detailRows['1'].user_note, 'proof')
   assert.equal(store.resolveEventId(store.detailRows['1']), 128)
-  events.get('trader.instance.delta')({payload:{ instance_id: 'default', delta: {stream_id:'s', base_revision:1, revision:2,
+  events.get('trader-instance-delta')({payload:{ instance_id: 'default', delta: {stream_id:'s', base_revision:1, revision:2,
     changes:{ account:{ balance: 2000 } }, conditions_patch:{remove:['live'],upsert:[]} } }})
   assert.equal(store.conditions.length, 0)
   assert.equal(store.history.length, 2)
@@ -1584,7 +1621,7 @@ test('missing revision isolates trader, rejects new entry and keeps emergency ca
   }
   await store.startRealtime()
   store.applySnapshot({ ...snapshot(), _stream_id: 's', _revision: 2 })
-  events.get('trader.instance.delta')({payload:{ instance_id: 'default', delta: {stream_id:'s', base_revision:4, revision:5,changes:{} } }})
+  events.get('trader-instance-delta')({payload:{ instance_id: 'default', delta: {stream_id:'s', base_revision:4, revision:5,changes:{} } }})
   assert.equal(store.tradeStale, true)
   assert.equal(store.isReady, false)
   await store.confirmCondition('unsafe')
@@ -1624,7 +1661,7 @@ test('summary-only updates never overwrite the detail cache and hidden windows d
   events.get('trader-resync-needed')({})
   assert.equal(reads, 0)
   store.suspended = false
-  events.get('trader.instance.delta')({payload:{instance_id:'default',overview_only:true,
+  events.get('trader-instance-delta')({payload:{instance_id:'default',overview_only:true,
     delta:{stream_id:'s',base_revision:1,revision:2,changes:{account:{balance:0}}}}})
   assert.equal(reads, 1)
   assert.equal(store.account.balance, 1000)

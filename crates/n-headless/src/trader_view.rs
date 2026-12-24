@@ -5,25 +5,43 @@ use n_protocol::trader_stream::{SharedTraderSnapshot, TraderDelta};
 use serde_json::{json, Value};
 
 fn visible(row: &Value) -> bool {
+    visible_state(row["state"].as_str())
+}
+
+fn visible_state(state: Option<&str>) -> bool {
     // Rejected rows are fetched separately for the historical rejection list.
     // Filled rows carry the origin for open managed positions.
     !matches!(
-        row["state"].as_str(),
+        state,
         Some("closed" | "expired" | "invalidated" | "canceled" | "rejected")
     )
+}
+
+// Read only the top-level state. Serde skips nested evidence without allocating
+// a Value tree. Unknown or missing states stay visible as in the legacy view.
+#[derive(serde::Deserialize, Default)]
+struct ConditionHeader<'a> {
+    #[serde(borrow)]
+    state: Option<std::borrow::Cow<'a, str>>,
+}
+
+fn condition_header(raw: &serde_json::value::RawValue) -> ConditionHeader<'_> {
+    serde_json::from_str(raw.get()).unwrap_or_default()
 }
 
 fn open(row: &Value) -> bool {
     row["is_closed"] == false && row["volume"].as_i64().is_some_and(|n| n > 0)
 }
 
-fn project_rows(key: &str, value: &mut Value) {
-    if let Some(rows) = value.as_array_mut() {
-        match key {
-            "conditions" => rows.retain(visible),
-            "managed_positions" => rows.retain(open),
-            _ => {}
+fn project_rows(key: &str, value: &Value) -> Value {
+    match (key, value.as_array()) {
+        ("conditions", Some(rows)) => {
+            Value::Array(rows.iter().filter(|v| visible(v)).cloned().collect())
         }
+        ("managed_positions", Some(rows)) => {
+            Value::Array(rows.iter().filter(|v| open(v)).cloned().collect())
+        }
+        _ => value.clone(),
     }
 }
 
@@ -32,13 +50,11 @@ pub fn live(mut snapshot: SharedTraderSnapshot) -> SharedTraderSnapshot {
     // Avoid materializing a full Value tree for every historical row on login.
     if let Some(rows) = snapshot.condition_rows() {
         let active = rows
-            .values()
-            .filter_map(|raw| {
-                let row: Value = serde_json::from_str(raw.get()).expect("serialized condition");
-                visible(&row).then_some(row)
-            })
+            .iter()
+            .filter(|(_, raw)| visible_state(condition_header(raw).state.as_deref()))
+            .map(|(id, raw)| (id.clone(), raw.clone()))
             .collect();
-        snapshot.insert("conditions", Value::Array(active));
+        snapshot.insert_conditions(std::sync::Arc::new(active));
     } else if let Some(rows) = snapshot.get("conditions").and_then(Value::as_array) {
         snapshot.insert(
             "conditions",
@@ -81,8 +97,7 @@ pub fn project(delta: &TraderDelta, overview: bool) -> TraderDelta {
         {
             continue;
         }
-        let mut value = value.clone();
-        project_rows(key, &mut value);
+        let mut value = project_rows(key, value);
         if overview {
             if key == "strategy" {
                 if let Some(obj) = value.as_object_mut() {
@@ -287,10 +302,11 @@ pub fn archive(snapshot: &SharedTraderSnapshot, q: ArchiveQuery) -> Result<Value
                 .into_iter()
                 .flat_map(|r| r.values())
             {
-                let row: Value = serde_json::from_str(raw.get())?;
-                if !visible(&row) && (!rejected || row["state"] == "rejected") {
+                let header = condition_header(raw);
+                let state = header.state.as_deref();
+                if !visible_state(state) && (!rejected || state == Some("rejected")) {
                     if total >= start && page.len() < size {
-                        page.push(row);
+                        page.push(serde_json::from_str::<Value>(raw.get())?);
                     }
                     total += 1;
                 }
@@ -307,6 +323,66 @@ mod tests {
     use super::*;
     use n_protocol::trader_stream::{ConditionRows, ConditionsPatch};
     use std::sync::Arc;
+
+    #[test]
+    fn raw_live_rows_match_legacy_and_archive_only_materializes_requested_page() {
+        let rows = [
+            "working",
+            "closed",
+            "filled",
+            "rejected",
+            "expired",
+            "rejected",
+            "invalidated",
+            "canceled",
+            "unknown",
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(id, state)| {
+            json!({
+                "id": id.to_string(), "state": state, "frozen":{"state":"closed","price":1.125}
+            })
+        })
+        .chain([json!({"id":"9"}), json!({"id":"a","state":null})])
+        .collect::<Vec<_>>();
+        let legacy = SharedTraderSnapshot::from_value(json!({"conditions":rows}));
+        let mut snapshot = SharedTraderSnapshot::from_value(json!({"rejected_version":"v"}));
+        let raw: ConditionRows = rows
+            .iter()
+            .map(|row| {
+                (
+                    row["id"].as_str().unwrap().to_owned(),
+                    Arc::from(serde_json::value::to_raw_value(row).unwrap()),
+                )
+            })
+            .collect();
+        snapshot.insert_conditions(Arc::new(raw));
+        let active = live(snapshot.clone());
+        assert!(Arc::ptr_eq(
+            &active.condition_rows().unwrap()["2"],
+            &snapshot.condition_rows().unwrap()["2"]
+        ));
+        assert_eq!(
+            serde_json::to_value(active).unwrap()["conditions"],
+            serde_json::to_value(live(legacy)).unwrap()["conditions"]
+        );
+        for (kind, total, expected) in [("conditions", 6, 3), ("rejected", 2, 5)] {
+            let page = archive(
+                &snapshot,
+                ArchiveQuery {
+                    kind: kind.into(),
+                    page: Some(2),
+                    page_size: Some(1),
+                    version: Some("v".into()),
+                    indices: None,
+                },
+            )
+            .unwrap();
+            assert_eq!(page["total"], total);
+            assert_eq!(page["items"], json!([rows[expected]]));
+        }
+    }
 
     #[test]
     fn transition_to_terminal_removes_live_row_without_losing_revision() {

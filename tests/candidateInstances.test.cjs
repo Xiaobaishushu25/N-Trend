@@ -25,7 +25,7 @@ function setup({ p3V4 = false } = {}) {
       throw Error(name)
     } }
   const source = fs.readFileSync('src/components/TraderInstancesPanel.vue', 'utf8').match(/<script setup lang="ts">([\s\S]*?)<\/script>/)[1]
-  const compiled = ts.transpileModule(source + '\nexport { applyPreset, strategy, parameters, config, createPreset, contracts, create, kind, error, dialog, dialogError, formatErrorMessage, p3ExitMode, p3Budget, p3MaxLots, p3MinNetRr, lockP3V4Parameters, onStrategyVersionChanged, isP4V3, p4MinV3Clean, p4MaxTargetAtr, p4NoFollowStopR, p4S1LockRatio, p4TrailActivateR, p4TrailDistanceR, openDelete, deleteInstance, deleteConfirmation };', { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } })
+  const compiled = ts.transpileModule(source + '\nexport { applyPreset, strategy, parameters, config, createPreset, contracts, create, kind, error, dialog, dialogError, formatErrorMessage, p3ExitMode, p3Budget, p3MaxLots, p3MinNetRr, onStrategyVersionChanged, isP4V3, p4MinV3Clean, p4MaxTargetAtr, p4NoFollowStopR, p4S1LockRatio, p4TrailActivateR, p4TrailDistanceR, openDelete, deleteInstance, deleteConfirmation };', { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } })
   vm.runInNewContext(compiled.outputText, context)
   return { ui: context.exports, trader, preset, p3Preset, calls }
 }
@@ -73,7 +73,7 @@ test('switching a P3 instance to V4 locks the exit and lots while preserving its
   ui.p3MinNetRr.value = 0.1
   ui.p3Budget.value = 450
   ui.strategy.value.code_version = '4'
-  ui.lockP3V4Parameters()
+  ui.onStrategyVersionChanged()
   const parameters = JSON.parse(ui.parameters.value)
   assert.equal(parameters.exit_mode, 'fixed_s1')
   assert.equal(parameters.max_lots, 1)

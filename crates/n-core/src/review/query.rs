@@ -373,31 +373,55 @@ impl ReviewEngine {
             return Ok(cached);
         }
         let (select, values) = selection(&q);
-        let payloads: Vec<(String, Option<String>, Option<String>)> = tx
-            .query_all(sql(&select, values))
-            .await?
-            .into_iter()
-            .map(|r| Ok((r.try_get("", "summary_json")?, r.try_get("", "snapshot_json")?, r.try_get("", "observation")?)))
-            .collect::<Result<_>>()?;
+        // Keep the same read transaction and SQL order, but never hold the
+        // full set of SQLite rows, JSON strings and parsed summaries together.
+        use futures_util::{StreamExt, TryStreamExt};
+        use sea_orm::StreamTrait;
+        let mut rows = Vec::new();
+        let mut payloads_bytes = 0usize;
+        let mut raw_count = 0usize;
+        let mut deduplicated_count = 0usize;
+        let all = q.filters.sample_scope.as_deref() == Some("all");
+        {
+            let mut chunks = tx.stream(sql(&select, values)).await?.try_chunks(128);
+            while let Some(chunk) = chunks.next().await {
+                let chunk = chunk.map_err(|err| err.1)?;
+                raw_count += chunk.len();
+                (rows, deduplicated_count, payloads_bytes) =
+                    tokio::task::spawn_blocking(move || -> Result<_> {
+                        for r in chunk {
+                            let s: String = r.try_get("", "summary_json")?;
+                            let e: Option<String> = r.try_get("", "snapshot_json")?;
+                            let c: Option<String> = r.try_get("", "observation")?;
+                            payloads_bytes += s.len()
+                                + e.as_ref().map_or(0, String::len)
+                                + c.as_ref().map_or(0, String::len);
+                            anyhow::ensure!(
+                                payloads_bytes <= 64 * 1024 * 1024,
+                                "review snapshot exceeds 64MiB; narrow the query"
+                            );
+                            let mut row: ReviewSummary = serde_json::from_str(&s)?;
+                            if row.family_id == row.event_id {
+                                deduplicated_count += 1;
+                            } else if !all {
+                                continue;
+                            }
+                            row.continuation =
+                                c.as_deref().and_then(|v| serde_json::from_str(v).ok());
+                            row.energy_regime =
+                                e.as_deref().and_then(|v| serde_json::from_str(v).ok());
+                            rows.push(row);
+                        }
+                        Ok((rows, deduplicated_count, payloads_bytes))
+                    })
+                    .await??;
+            }
+        }
         tx.commit().await?;
         let limit = q.page_size.unwrap_or(100);
         let owner = owner.to_string();
-        let payloads_bytes: usize = payloads.iter().map(|(s,e,c)| s.len() + e.as_ref().map_or(0, String::len) + c.as_ref().map_or(0, String::len)).sum();
         let snapshot = tokio::task::spawn_blocking(move || -> Result<Snapshot> {
-            let mut rows: Vec<ReviewSummary> = payloads
-                .iter()
-                .map(|(s, e, c)| {
-                    let mut row: ReviewSummary = serde_json::from_str(s)?;
-                    row.continuation = c.as_deref().and_then(|v| serde_json::from_str(v).ok());
-                    row.energy_regime = e.as_deref().and_then(|v| serde_json::from_str(v).ok());
-                    Ok(row)
-                })
-                .collect::<Result<_>>()?;
-            let raw_count = rows.len();
-            let deduplicated_count = rows.iter().filter(|s| s.family_id == s.event_id).count();
-            if q.filters.sample_scope.as_deref() != Some("all") {
-                rows.retain(|s| s.family_id == s.event_id);
-            }
+            rows.shrink_to_fit();
             let metric = q
                 .filters
                 .score_metric
@@ -458,6 +482,8 @@ impl ReviewEngine {
         snapshots.insert(id, Arc::new(snapshot));
         tracing::info!(
             elapsed_ms = started.elapsed().as_millis(),
+            raw_count,
+            estimated_snapshot_kib = bytes / 1024,
             matched = result.page.total,
             revision = rev,
             "review query completed"
@@ -500,8 +526,10 @@ impl ReviewEngine {
         })
     }
     pub async fn metadata(&self) -> Result<ReviewMetadata> {
+        // Concurrent page initializers share a single metadata scan.
+        let mut cache = self.metadata_cache.lock().await;
         let rev = revision(&self.db).await?;
-        if let Some((cached_rev, meta)) = self.metadata_cache.lock().await.as_ref() {
+        if let Some((cached_rev, meta)) = cache.as_ref() {
             if *cached_rev == rev {
                 return Ok((**meta).clone());
             }
@@ -590,7 +618,7 @@ impl ReviewEngine {
             coverage,
             jobs,
         };
-        *self.metadata_cache.lock().await = Some((rev, Arc::new(meta.clone())));
+        *cache = Some((rev, Arc::new(meta.clone())));
         Ok(meta)
     }
     /// 从查询快照里取出信号定位信息，供实例对照接口使用。

@@ -1341,10 +1341,10 @@ export const useLiveTraderStore = defineStore('liveTrader', {
             onDelta({ instance_id: 'default', delta })
           }
         }))
-        await add(listen<Parameters<typeof this.applyInstanceDelta>[0]>('trader.instance.delta', ({ payload }) => {
+        await add(listen<Parameters<typeof this.applyInstanceDelta>[0]>('trader-instance-delta', ({ payload }) => {
           onDelta(payload)
         }))
-        await add(listen<{ instance_id: string; heartbeat: TraderHeartbeat }>('trader.instance.heartbeat', ({ payload }) => {
+        await add(listen<{ instance_id: string; heartbeat: TraderHeartbeat }>('trader-instance-heartbeat', ({ payload }) => {
           this.applyInstanceHeartbeat(payload.instance_id, payload.heartbeat)
         }))
         await add(listen<TraderHeartbeat>('trader-heartbeat', ({ payload }) => {

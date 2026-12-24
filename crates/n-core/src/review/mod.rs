@@ -67,6 +67,16 @@ impl ReviewEngine {
             metadata_cache: Mutex::new(None),
         }
     }
+    /// Reclaim idle snapshots even when no further requests arrive.
+    pub fn evict_expired_snapshots(&self) -> usize {
+        let mut snapshots = self.snapshots.blocking_lock();
+        let expired: Vec<_> = snapshots
+            .extract_if(|_, s| s.created.elapsed().as_secs() >= SNAPSHOT_TTL_SECS)
+            .collect();
+        drop(snapshots);
+        expired.len()
+    }
+
     async fn snapshot(&self, owner: &str, id: &str) -> Result<Arc<Snapshot>> {
         let mut snapshots = self.snapshots.lock().await;
         snapshots.retain(|_, s| s.created.elapsed().as_secs() < SNAPSHOT_TTL_SECS);

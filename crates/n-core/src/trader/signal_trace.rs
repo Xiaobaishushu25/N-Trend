@@ -78,7 +78,7 @@ impl TraceCache {
 
     fn store(&self, key: &str, counts: (usize, usize, bool), index: Arc<SignalTraceIndex>) {
         if let Ok(mut entries) = self.entries.lock() {
-            entries.insert(
+            let previous = entries.insert(
                 key.to_owned(),
                 CacheEntry {
                     built: Instant::now(),
@@ -88,7 +88,21 @@ impl TraceCache {
                     index,
                 },
             );
+            drop(entries);
+            drop(previous);
         }
+    }
+
+    pub(crate) fn evict_expired(&self) -> usize {
+        let Ok(mut entries) = self.entries.lock() else {
+            return 0;
+        };
+        let expired: Vec<_> = entries
+            .extract_if(|_, entry| entry.built.elapsed() >= CACHE_TTL)
+            .collect();
+        // Destruction of large indexes must not block cache lookups.
+        drop(entries);
+        expired.len()
     }
 
     #[allow(dead_code)]
@@ -123,8 +137,8 @@ struct SignalTraceIndex {
     conditions: HashMap<i64, Vec<ConditionLite>>,
     trades: HashMap<i64, Vec<TradeLite>>,
     positions: HashMap<i64, Vec<PositionLite>>,
-    decisions: HashMap<i64, Vec<DecisionLite>>,
-    decisions_by_key: HashMap<(String, String, String), DecisionLite>,
+    decisions: HashMap<i64, Vec<Arc<DecisionLite>>>,
+    decisions_by_key: HashMap<(String, String, String), Arc<DecisionLite>>,
     entry_decisions: HashMap<String, EntryDecisionLite>,
     condition_count: usize,
     history_count: usize,
@@ -151,7 +165,11 @@ struct ConditionLite {
     strategy_id: String,
     strategy_version: String,
     signal_id: String,
-    evidence: BTreeMap<String, Value>,
+    // Expand the evidence object only for the detail endpoint.
+    score: f64,
+    entry_score: Option<f64>,
+    tick_size: Option<f64>,
+    multiplier: Option<f64>,
 }
 
 #[derive(Clone, Default)]
@@ -229,7 +247,7 @@ struct Classification {
     /// 金额与 R 必须按腿合计；只取最后一笔会把先平掉的止盈腿丢掉。
     legs: Vec<TradeLite>,
     position: Option<PositionLite>,
-    decision: Option<DecisionLite>,
+    decision: Option<Arc<DecisionLite>>,
     entry_decision: Option<EntryDecisionLite>,
 }
 
@@ -497,8 +515,7 @@ fn trade_pnl_amount(
         return trade.pnl_amount;
     }
     let multiplier = condition
-        .and_then(|c| c.evidence.get("multiplier"))
-        .and_then(Value::as_f64)
+        .and_then(|c| c.multiplier)
         .filter(|v| v.is_finite() && *v > 0.0)
         .or_else(|| {
             let prefix = crate::session::SessionCalendar::contract_prefix(symbol);
@@ -744,6 +761,7 @@ async fn index_for(
         }
     }
     // 慢路径串行化，并在拿到构建权后重新取一次快照，避免旧快照覆盖新索引。
+    drop(source);
     let _guard = cache.building.lock().await;
     let source = runtime.engine.signal_trace_source().await;
     let counts = (source.conditions.len(), source.history.len(), source.paused);
@@ -752,46 +770,63 @@ async fn index_for(
             return Ok(index);
         }
     }
+    let started = Instant::now();
     let index = tokio::task::spawn_blocking(move || Arc::new(build_index(source)))
         .await
         .map_err(|error| anyhow::anyhow!("构建信号实例索引失败: {error}"))?;
+    tracing::info!(
+        elapsed_ms = started.elapsed().as_millis(),
+        conditions = index.condition_count,
+        history = index.history_count,
+        decision_events = index.decisions.len(),
+        decision_keys = index.decisions_by_key.len(),
+        "review trace index built"
+    );
     cache.store(&key, counts, index.clone());
     Ok(index)
 }
 
 fn build_index(source: SignalTraceSource) -> SignalTraceIndex {
-    let mut condition_event: HashMap<String, i64> = HashMap::new();
+    let mut condition_event: HashMap<&str, i64> = HashMap::new();
     let mut conditions: HashMap<i64, Vec<ConditionLite>> = HashMap::new();
     for (id, condition) in source.conditions.iter() {
         let event_id = condition_event_id(condition);
         if let Some(event_id) = event_id {
-            condition_event.insert(id.clone(), event_id);
-        }
-        let lite = condition_lite(condition, event_id);
-        if let Some(event_id) = event_id {
-            conditions.entry(event_id).or_default().push(lite);
+            condition_event.insert(id.as_str(), event_id);
+            // Usually one row per signal. Avoid reserving four large records.
+            conditions
+                .entry(event_id)
+                .or_insert_with(|| Vec::with_capacity(1))
+                .push(condition_lite(condition, Some(event_id)));
         }
     }
 
     let mut trades: HashMap<i64, Vec<TradeLite>> = HashMap::new();
     for trade in source.history.iter() {
-        let event_id = trade
-            .event_id
-            .or_else(|| condition_event.get(&trade.condition_order_id).copied());
+        let event_id = trade.event_id.or_else(|| {
+            condition_event
+                .get(trade.condition_order_id.as_str())
+                .copied()
+        });
         if let Some(event_id) = event_id {
-            trades.entry(event_id).or_default().push(trade_lite(trade));
+            trades
+                .entry(event_id)
+                .or_insert_with(|| Vec::with_capacity(1))
+                .push(trade_lite(trade));
         }
     }
 
     let mut positions: HashMap<i64, Vec<PositionLite>> = HashMap::new();
     for position in source.positions.values() {
-        let event_id = position
-            .event_id
-            .or_else(|| condition_event.get(&position.condition_order_id).copied());
+        let event_id = position.event_id.or_else(|| {
+            condition_event
+                .get(position.condition_order_id.as_str())
+                .copied()
+        });
         if let Some(event_id) = event_id {
             positions
                 .entry(event_id)
-                .or_default()
+                .or_insert_with(|| Vec::with_capacity(1))
                 .push(position_lite(position));
         }
     }
@@ -801,8 +836,8 @@ fn build_index(source: SignalTraceSource) -> SignalTraceIndex {
         entry_decisions.insert(condition_id.clone(), entry_decision_lite(value));
     }
 
-    let mut decisions: HashMap<i64, Vec<DecisionLite>> = HashMap::new();
-    let mut decisions_by_key: HashMap<(String, String, String), DecisionLite> = HashMap::new();
+    let mut decisions: HashMap<i64, Vec<Arc<DecisionLite>>> = HashMap::new();
+    let mut decisions_by_key: HashMap<(String, String, String), Arc<DecisionLite>> = HashMap::new();
     for state in source.strategy_states.values() {
         collect_decisions(state, &mut decisions, &mut decisions_by_key);
         if let Some(lifecycle) = state.get("lifecycle") {
@@ -826,14 +861,15 @@ fn build_index(source: SignalTraceSource) -> SignalTraceIndex {
 
 fn collect_decisions(
     value: &Value,
-    by_event: &mut HashMap<i64, Vec<DecisionLite>>,
-    by_key: &mut HashMap<(String, String, String), DecisionLite>,
+    by_event: &mut HashMap<i64, Vec<Arc<DecisionLite>>>,
+    by_key: &mut HashMap<(String, String, String), Arc<DecisionLite>>,
 ) {
     let Some(decisions) = value.get("decisions").and_then(Value::as_object) else {
         return;
     };
     for (key, raw) in decisions {
-        let decision = decision_lite(key, raw);
+        // Both lookup paths point to the same immutable evidence.
+        let decision = Arc::new(decision_lite(key, raw));
         if let Some(event_id) = decision.event_id {
             by_event.entry(event_id).or_default().push(decision.clone());
         }
@@ -874,49 +910,14 @@ fn condition_event_id(condition: &ConditionOrder) -> Option<i64> {
 }
 
 fn condition_lite(condition: &ConditionOrder, event_id: Option<i64>) -> ConditionLite {
-    let mut evidence = BTreeMap::new();
-    if let Some(frozen) = condition.frozen.as_ref() {
-        if let Some(value) = frozen
-            .plan
-            .evidence
-            .get("entry_score")
-            .and_then(Value::as_f64)
-        {
-            evidence.insert("entry_score".into(), json!(value));
-        }
-        if let Some(value) = frozen
-            .plan
-            .evidence
-            .get("tick_size")
-            .and_then(Value::as_f64)
-        {
-            evidence.insert("tick_size".into(), json!(value));
-        }
-        if let Some(value) = frozen
-            .plan
-            .evidence
-            .get("multiplier")
-            .and_then(Value::as_f64)
-        {
-            evidence.insert("multiplier".into(), json!(value));
-        }
-        if let Some(value) = frozen
-            .plan
-            .evidence
-            .get("source_evidence")
-            .and_then(|source| source.get("entry_score"))
-            .and_then(Value::as_f64)
-        {
-            evidence.entry("entry_score".into()).or_insert(json!(value));
-        }
-    }
-    evidence.insert("score".into(), json!(condition.score));
-    evidence.insert("risk".into(), json!(condition.risk));
-    evidence.insert("entry".into(), json!(condition.entry_price));
-    evidence.insert("stop".into(), json!(condition.stop_price));
-    evidence.insert("target".into(), json!(condition.target_price));
-    evidence.insert("volume".into(), json!(condition.volume));
-
+    let evidence = condition.frozen.as_ref().map(|f| &f.plan.evidence);
+    let number = |key: &str| evidence.and_then(|e| e.get(key)).and_then(Value::as_f64);
+    let entry_score = number("entry_score").or_else(|| {
+        evidence?
+            .get("source_evidence")?
+            .get("entry_score")?
+            .as_f64()
+    });
     ConditionLite {
         id: condition.id.clone(),
         event_id,
@@ -945,7 +946,10 @@ fn condition_lite(condition: &ConditionOrder, event_id: Option<i64>) -> Conditio
         strategy_id: condition.origin.strategy_id.clone(),
         strategy_version: condition.origin.strategy_version.clone(),
         signal_id: condition.origin.signal_id.clone(),
-        evidence,
+        score: condition.score,
+        entry_score,
+        tick_size: number("tick_size"),
+        multiplier: number("multiplier"),
     }
 }
 
@@ -1105,17 +1109,17 @@ fn classify(
     let conditions = index
         .conditions
         .get(&signal.event_id)
-        .cloned()
+        .map(Vec::as_slice)
         .unwrap_or_default();
     let trades = index
         .trades
         .get(&signal.event_id)
-        .cloned()
+        .map(Vec::as_slice)
         .unwrap_or_default();
     let positions = index
         .positions
         .get(&signal.event_id)
-        .cloned()
+        .map(Vec::as_slice)
         .unwrap_or_default();
     let decision = pick_decision(
         index.decisions.get(&signal.event_id),
@@ -1126,10 +1130,10 @@ fn classify(
         )),
     );
 
-    let legs = trade_legs(&trades);
+    let legs = trade_legs(trades);
     let trade = legs.last().cloned();
-    let position = pick_position(&positions);
-    let condition = pick_condition(&conditions, trade.as_ref(), position.as_ref());
+    let position = pick_position(positions);
+    let condition = pick_condition(conditions, trade.as_ref(), position.as_ref());
     let entry_decision = condition
         .as_ref()
         .and_then(|condition| index.entry_decisions.get(&condition.id).cloned());
@@ -1289,9 +1293,9 @@ fn pick_condition(
 }
 
 fn pick_decision(
-    by_event: Option<&Vec<DecisionLite>>,
-    by_key: Option<&DecisionLite>,
-) -> Option<DecisionLite> {
+    by_event: Option<&Vec<Arc<DecisionLite>>>,
+    by_key: Option<&Arc<DecisionLite>>,
+) -> Option<Arc<DecisionLite>> {
     let list = by_event.map(Vec::as_slice).unwrap_or(&[]);
     list.iter()
         .filter(|decision| decision.reason != "accepted_warning")
@@ -1400,7 +1404,21 @@ fn trace_one(
         .unwrap_or_else(|| index.definition.revision.clone());
     let mut evidence = BTreeMap::new();
     if let Some(condition) = condition {
-        evidence.extend(condition.evidence.clone());
+        for (key, value) in [
+            ("entry_score", condition.entry_score),
+            ("tick_size", condition.tick_size),
+            ("multiplier", condition.multiplier),
+        ] {
+            if let Some(value) = value {
+                evidence.insert(key.into(), json!(value));
+            }
+        }
+        evidence.insert("score".into(), json!(condition.score));
+        evidence.insert("risk".into(), json!(condition.risk));
+        evidence.insert("entry".into(), json!(condition.entry));
+        evidence.insert("stop".into(), json!(condition.stop));
+        evidence.insert("target".into(), json!(condition.target));
+        evidence.insert("volume".into(), json!(condition.volume));
         evidence.insert("condition_state".into(), json!(condition.state));
         evidence.insert("condition_note".into(), json!(condition.note));
         evidence.insert("condition_created_at".into(), json!(condition.created_at));
@@ -2146,6 +2164,45 @@ mod tests {
     }
 
     #[test]
+    fn eviction_drops_only_expired_indexes_and_preserves_inflight_evidence() {
+        let cache = TraceCache::default();
+        let mut row = condition("c", 7, ConditionState::Filled);
+        let plan = &mut Arc::make_mut(row.frozen.as_mut().unwrap()).plan;
+        plan.evidence.as_object_mut().unwrap().remove("entry_score");
+        plan.evidence["source_evidence"] = json!({"entry_score": 4.25});
+        let index = Arc::new(build_index(source(
+            vec![row],
+            vec![],
+            vec![],
+            HashMap::new(),
+            HashMap::new(),
+        )));
+        let counts = (1, 0, false);
+        cache.store("old", counts, index.clone());
+        cache.store("fresh", counts, index.clone());
+        let reader = cache.cached("old", counts).unwrap();
+        cache.entries.lock().unwrap().get_mut("old").unwrap().built -= CACHE_TTL;
+        assert_eq!(cache.evict_expired(), 1);
+        assert_eq!(cache.evict_expired(), 0);
+        assert!(cache.cached("old", counts).is_none());
+        assert!(cache.cached("fresh", counts).is_some());
+        let trace = trace_one(&reader, meta(0), &signal(7, None), 0);
+        for (key, value) in [
+            ("entry_score", 4.25),
+            ("tick_size", 1.),
+            ("multiplier", 10.),
+            ("entry", 100.),
+            ("stop", 90.),
+            ("target", 120.),
+            ("risk", 10.),
+            ("score", 3.2),
+            ("volume", 1.),
+        ] {
+            assert_eq!(trace.evidence[key].as_f64(), Some(value), "{key}");
+        }
+    }
+
+    #[test]
     fn decision_without_condition_is_reported_with_its_reason() {
         let mut states = HashMap::new();
         states.insert(
@@ -2167,7 +2224,12 @@ mod tests {
             }),
         );
         let index = build_index(source(vec![], vec![], vec![], HashMap::new(), states));
+        assert!(Arc::ptr_eq(
+            &index.decisions[&9][0],
+            index.decisions_by_key.values().next().unwrap(),
+        ));
         let trace = trace_one(&index, meta(0), &signal(9, Some(2.1)), 0);
+        assert_eq!(trace.evidence["warning_entry_score"], json!(2.1));
         assert_eq!(trace.status, "rejected");
         assert_eq!(trace.reason_code, "score_below_min");
         assert_eq!(trace.reason_source, "decision");

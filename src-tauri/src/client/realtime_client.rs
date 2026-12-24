@@ -30,10 +30,46 @@ fn decode_gzip_message(bytes: &[u8]) -> std::io::Result<String> {
     String::from_utf8(output).map_err(|error| Error::new(ErrorKind::InvalidData, error))
 }
 
+// Dots are valid on the wire but rejected by Tauri event names.
+fn instance_event(topic: &str, payload: &serde_json::Value) -> Option<&'static str> {
+    payload["instance_id"].as_str()?;
+    match topic {
+        "trader.instance.delta" => {
+            TraderDelta::deserialize(&payload["delta"]).ok()?;
+            Some("trader-instance-delta")
+        }
+        "trader.instance.heartbeat" => {
+            payload["heartbeat"]["stream_id"].as_str()?;
+            payload["heartbeat"]["revision"].as_u64()?;
+            Some("trader-instance-heartbeat")
+        }
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod compression_tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn scoped_events_use_native_names_and_reject_invalid_frames() {
+        let payload = serde_json::json!({
+            "instance_id": "paper",
+            "heartbeat": {"stream_id": "s", "revision": 1},
+            "delta": {"stream_id": "s", "base_revision": 1, "revision": 2, "changes": {}}
+        });
+        for (topic, native) in [
+            ("trader.instance.delta", "trader-instance-delta"),
+            ("trader.instance.heartbeat", "trader-instance-heartbeat"),
+        ] {
+            assert_eq!(instance_event(topic, &payload), Some(native));
+            assert_eq!(
+                instance_event(topic, &serde_json::json!({"instance_id":"paper"})),
+                None
+            );
+        }
+    }
 
     #[test]
     fn subscriptions_are_the_union_of_visible_windows_and_restore_on_reconnect() {
@@ -611,15 +647,6 @@ impl RealtimeClient {
                         self.recover_trader();
                         return;
                     }
-                    if topic == "trader.instance.delta" {
-                        // The per-window cache is seeded by REST after subscription.
-                        if payload["instance_id"].as_str().is_none()
-                            || TraderDelta::deserialize(&payload["delta"]).is_err()
-                        {
-                            self.recover_trader();
-                            return;
-                        }
-                    }
                     let prev_seq = self.last_event_seq.swap(event_seq, Ordering::Relaxed);
                     // 服务端先分配全局序号，再按订阅过滤 K 线事件。
                     // 已订阅客户端看到的跳号是正常现象，不能当作丢包。
@@ -656,6 +683,16 @@ impl RealtimeClient {
                                     tracing::warn!(error, "交易状态增量不连续，单独重同步交易");
                                     self.recover_trader();
                                 }
+                            }
+                        }
+                        "trader.instance.delta" | "trader.instance.heartbeat" => {
+                            let Some(event) = instance_event(&topic, &payload) else {
+                                self.recover_trader();
+                                return;
+                            };
+                            if let Err(error) = self.app.emit(event, &payload) {
+                                tracing::warn!(%error, event, "交易实例事件转发失败");
+                                self.recover_trader();
                             }
                         }
                         "trader.heartbeat" => {

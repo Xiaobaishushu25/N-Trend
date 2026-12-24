@@ -13,8 +13,8 @@ function evaluate(file, mocks = {}, source) {
   vm.runInNewContext(code, { module, exports: module.exports, console, setTimeout, clearTimeout, localStorage: { getItem: () => null, setItem() {} }, require: name => mocks[name] ?? require(name) })
   return module.exports
 }
-const presentation = evaluate('src/utils/reviewPresentation.ts')
 const filters = evaluate('src/utils/reviewFilters.ts')
+const presentation = evaluate('src/utils/reviewPresentation.ts', { './reviewFilters': filters })
 const quality = evaluate('src/utils/signalQuality.ts')
 const tick = () => new Promise(setImmediate)
 function deferred() { let resolve, reject; const promise = new Promise((yes, no) => { resolve = yes; reject = no }); return { promise, resolve, reject } }

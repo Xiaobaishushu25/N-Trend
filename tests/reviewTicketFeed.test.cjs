@@ -16,8 +16,8 @@ function evaluate(file, mocks = {}, source) {
 
 const format = evaluate('src/utils/format.ts')
 const trace = evaluate('src/utils/instanceTrace.ts', { './format': format })
-const presentation = evaluate('src/utils/reviewPresentation.ts')
 const filters = evaluate('src/utils/reviewFilters.ts')
+const presentation = evaluate('src/utils/reviewPresentation.ts', { './reviewFilters': filters })
 const Pass = vue.defineComponent({
   inheritAttrs: false,
   setup: (_, { slots }) => () => vue.h('div', null, [slots.header?.(), slots.default?.(), slots.footer?.(), slots.extra?.()].flat().filter(Boolean)),
@@ -42,8 +42,15 @@ const Empty = vue.defineComponent({
   props: { description: String },
   setup: (props, { slots }) => () => vue.h('div', [props.description, slots.extra?.()]),
 })
+const Select = vue.defineComponent({
+  props: { placeholder: String, options: Array, multiple: Boolean },
+  setup: props => () => vue.h('div', null, [
+    props.placeholder, props.multiple ? 'multiple' : 'single',
+    ...(props.options || []).map(option => option.label),
+  ]),
+})
 const Naive = new Proxy({}, {
-  get: (_target, key) => key === 'NDataTable' ? Table : key === 'NPagination' ? Pagination : key === 'NEmpty' ? Empty : Pass,
+  get: (_target, key) => key === 'NSelect' ? Select : key === 'NDataTable' ? Table : key === 'NPagination' ? Pagination : key === 'NEmpty' ? Empty : Pass,
 })
 const Noop = vue.defineComponent({ render: () => null })
 
@@ -97,7 +104,9 @@ const ticketMocks = (store) => ({
   '../../stores/publishedReview': { usePublishedReviewStore: () => store },
   '../../stores/reviewInstances': {
     useReviewInstancesStore: () => ({
-      instanceOrder: [], knownInstances: [], briefs: {}, briefsLoading: false, briefsAvailable: true,
+      instanceOrder: [],
+      knownInstances: [{ instance_id: 'paper', instance_name: '模拟实例', strategy_id: 'p2' }],
+      briefs: {}, briefsLoading: false, briefsAvailable: true,
       loadBriefs() {}, setInstanceOrder() {}, resetInstanceOrder() {},
     }),
   },
@@ -108,6 +117,13 @@ const ticketMocks = (store) => ({
   '../../utils/openReviewChartWindow': { openReviewChartWindow: async () => {} },
   '../../utils/notify': { notify: { success() {}, error() {}, warning() {} } },
   './ReviewDetailDrawer.vue': Noop,
+  '../../utils/instanceTrace': trace,
+  '../../utils/symbolName': evaluate('src/utils/symbolName.ts'),
+  '../../utils/continuation': evaluate('src/utils/continuation.ts'),
+  '../ContinuationBadge.vue': Noop,
+  '../EnergyRegimeBadge.vue': Noop,
+  './ContinuationSummary.vue': Noop,
+  './ReviewInstanceSummaryCards.vue': Noop,
   './ReviewInstanceBadge.vue': Noop,
 })
 
@@ -117,7 +133,7 @@ test('signal table renders the full lifecycle, net result and 50/100/150 paginat
     'RB0', '止盈 1R', '100 / 90 / 112', '+1.10R', '¥110',
     '基准净额', '点击任意行打开右侧生命周期与成本拆解抽屉',
     'page-size=100', 'sizes=50,100,150',
-    '实例触发',
+    '触发来源(多选)', 'multiple', '基准回放触发', '模拟实例 (p2)',
   ]) {
     assert.ok(text.includes(value), value)
   }
@@ -141,7 +157,10 @@ test('instance summary cards show aggregate performance and top rejection reason
   const text = await render('src/components/review/ReviewInstanceSummaryCards.vue', {
     instances: [aggregate('default', '默认实例', 'n_pattern'), aggregate('p3', 'P3 实例', 'n_p3', { reason_counts: { opened: 3, atr_out_of_range: 2 } })],
     totalSignals: 10, scope: 'page', loading: false, available: true, error: '', generatedAt: '2026-11-01 12:00:00', selected: '',
-  }, { 'naive-ui': Naive, '../../utils/instanceTrace': trace, '../../utils/format': format }, 'instance-summary')
+  }, {
+    'naive-ui': Naive, '../../utils/instanceTrace': trace, '../../utils/format': format,
+    '../../stores/publishedReview': { usePublishedReviewStore: () => publishedStore([]) },
+  }, 'instance-summary')
   for (const value of ['实例表现', '当前页 10 个信号', '默认实例', '开仓率', '50.0%', '胜率', '+1.60R', '净盈亏比不足', 'ATR 不在区间', '拒/失 3']) {
     assert.ok(text.includes(value), value)
   }

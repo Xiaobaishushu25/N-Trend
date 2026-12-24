@@ -517,6 +517,19 @@ fn spawn_review_worker(ctx: Arc<ServerContext>) {
                 break;
             }
             if calendar_check.elapsed() >= Duration::from_secs(60) {
+                let review = ctx.review.clone();
+                let manager = ctx.instances.get().cloned();
+                if let Err(error) = tokio::task::spawn_blocking(move || {
+                    let snapshots = review.evict_expired_snapshots();
+                    let indexes = manager.map_or(0, |m| m.evict_expired_trace_indexes());
+                    if snapshots + indexes > 0 {
+                        tracing::info!(snapshots, indexes, "已回收过期复盘缓存");
+                    }
+                })
+                .await
+                {
+                    tracing::warn!(%error, "复盘缓存清理任务失败");
+                }
                 if let Err(e) = ctx.review.initialize().await {
                     tracing::error!("review initialize: {e:#}");
                 }

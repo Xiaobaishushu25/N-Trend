@@ -103,11 +103,22 @@ mod tests {
         );
         assert!(changes.get("history").is_none());
         assert_eq!(changes["config"]["mode"], "manual");
+        hub.broadcast(
+            8,
+            "trader.instance.heartbeat",
+            json!({
+                "instance_id":"a", "heartbeat":{"stream_id":"test", "revision":2}
+            }),
+        )
+        .await;
+        let beat = event(rx.try_recv().unwrap());
+        assert_eq!(beat["topic"], "trader.instance.heartbeat");
+        assert_eq!(beat["payload"]["heartbeat"]["revision"], 2);
         hub.subscribe_trader(id, vec![], vec![]).await;
         rx.try_recv().unwrap();
-        hub.broadcast_instance_delta(8, "a", delta, None, &snapshot)
+        hub.broadcast_instance_delta(9, "a", delta, None, &snapshot)
             .await;
-        hub.broadcast(9, "trader.heartbeat", json!({})).await;
+        hub.broadcast(10, "trader.heartbeat", json!({})).await;
         assert!(rx.try_recv().is_err());
     }
 

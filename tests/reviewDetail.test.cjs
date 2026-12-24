@@ -16,8 +16,8 @@ function evaluate(file, mocks = {}, source) {
 
 const format = evaluate('src/utils/format.ts')
 const trace = evaluate('src/utils/instanceTrace.ts', { './format': format })
-const presentation = evaluate('src/utils/reviewPresentation.ts')
 const filters = evaluate('src/utils/reviewFilters.ts')
+const presentation = evaluate('src/utils/reviewPresentation.ts', { './reviewFilters': filters })
 const quality = evaluate('src/utils/signalQuality.ts')
 const Pass = vue.defineComponent({ inheritAttrs: false, setup: (_, { slots }) => () => vue.h('div', [slots.header?.(), slots.default?.(), slots['header-extra']?.(), slots.footer?.(), slots.extra?.()].filter(Boolean)) })
 const Noop = vue.defineComponent({ render: () => null })
@@ -57,7 +57,7 @@ test('instance timeline renders stage labels, times and details', async () => {
       { stage: 'fill', at: '2026-11-01 10:05:00', title: '成交', detail: '成交 100 · 1 手', tone: 'info' },
       { stage: 'exit', at: '2026-11-01 11:00:00', title: '平仓', detail: 'target_1r · 净 +1.10R', tone: 'up' },
     ],
-  }, {}, 'instance-timeline')
+  }, { '../../utils/instanceTrace': trace }, 'instance-timeline')
   assert.match(text, /成交/)
   assert.match(text, /平仓/)
   assert.match(text, /\+1\.10R/)
@@ -106,6 +106,8 @@ test('detail drawer separates simulation, instance, scores and cost tabs', async
     '../../utils/reviewPresentation': presentation,
     '../../utils/format': format,
     '../../utils/instanceTrace': trace,
+    '../ContinuationBadge.vue': Noop,
+    '../EnergyRegimeBadge.vue': Noop,
     './ReviewInstancePanel.vue': Noop,
   }, 'detail-drawer')
   assert.match(text, /RB0/)
@@ -134,6 +136,8 @@ test('detail drawer opens with the unsettled state without pretending a fill', a
     '../../utils/reviewPresentation': presentation,
     '../../utils/format': format,
     '../../utils/instanceTrace': trace,
+    '../ContinuationBadge.vue': Noop,
+    '../EnergyRegimeBadge.vue': Noop,
     './ReviewInstancePanel.vue': Noop,
   }, 'detail-drawer-expired')
   assert.match(text, /未触发/)

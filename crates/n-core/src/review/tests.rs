@@ -1249,6 +1249,63 @@ async fn v3_clean_filter_sort_and_score_status_use_json_scores() {
 }
 
 #[tokio::test]
+async fn streamed_review_preserves_counts_order_and_active_snapshot_readers() {
+    let db = db().await;
+    let all = seed_summaries(&db, 513).await;
+    let engine = Arc::new(ReviewEngine::new(db));
+    let mut q = ReviewQuery::default();
+    q.page_size = Some(500);
+    let unique = engine.query("owner", q.clone()).await.unwrap();
+    assert_eq!(unique.raw_count, all.len());
+    assert_eq!(unique.deduplicated_count, 129);
+    assert_eq!(unique.page.total, 129);
+    q.filters.sample_scope = Some("all".into());
+    let full = engine.query("owner", q).await.unwrap();
+    assert_eq!(full.raw_count, all.len());
+    assert_eq!(full.deduplicated_count, 129);
+    let reader = engine
+        .snapshot("owner", &full.page.snapshot_id)
+        .await
+        .unwrap();
+    let filtered = reader
+        .rows
+        .iter()
+        .filter(|r| r.family_id == r.event_id)
+        .map(|r| r.event_id)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        filtered,
+        unique
+            .page
+            .items
+            .iter()
+            .map(|r| r.event_id)
+            .collect::<Vec<_>>()
+    );
+    let mut snapshots = engine.snapshots.lock().await;
+    Arc::make_mut(snapshots.get_mut(&unique.page.snapshot_id).unwrap()).created -=
+        std::time::Duration::from_secs(SNAPSHOT_TTL_SECS);
+    drop(snapshots);
+    let held = engine.snapshots.lock().await[&unique.page.snapshot_id].clone();
+    let worker = engine.clone();
+    assert_eq!(
+        tokio::task::spawn_blocking(move || worker.evict_expired_snapshots())
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(held.rows.len(), 129);
+    assert!(engine
+        .snapshot("owner", &unique.page.snapshot_id)
+        .await
+        .is_err());
+    assert!(engine
+        .snapshot("owner", &full.page.snapshot_id)
+        .await
+        .is_ok());
+}
+
+#[tokio::test]
 async fn metadata_cache_follows_revision_and_snapshot_signals_keep_identity() {
     use sea_orm::ConnectionTrait;
     let db = db().await;

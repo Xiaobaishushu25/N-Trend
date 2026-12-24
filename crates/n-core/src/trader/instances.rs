@@ -425,6 +425,11 @@ impl InstanceManager {
         self.runtimes.read().await.values().cloned().collect()
     }
     /// 复盘信号在全部实例上的完整轨迹（只读）。
+    /// Run on a blocking worker. Existing readers retain their Arc until done.
+    pub fn evict_expired_trace_indexes(&self) -> usize {
+        self.trace_cache.evict_expired()
+    }
+
     pub async fn signal_trace(
         &self,
         signal: &SignalRef,

@@ -14,7 +14,7 @@ function evaluate(path, requireMock = require, source) {
   return module.exports
 }
 const filters = evaluate('src/utils/reviewFilters.ts')
-const presentation = evaluate('src/utils/reviewPresentation.ts')
+const presentation = evaluate('src/utils/reviewPresentation.ts', name => name === './reviewFilters' ? filters : require(name))
 function deferred() { let resolve, reject; const promise = new Promise((a, b) => { resolve = a; reject = b }); return { promise, resolve, reject } }
 
 const metadata = { profile: 'p', cost_version: 'c', timezone: 'Asia/Shanghai', revision: 1, symbols: ['BU0', 'SA0'], states: [], exit_reasons: {}, terminal_reasons: {}, score_ranges: {}, dimensions: [], coverage: {}, jobs: [] }

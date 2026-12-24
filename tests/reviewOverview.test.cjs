@@ -76,6 +76,10 @@ async function render(store) {
     vue,
     'naive-ui': new Proxy({}, { get: () => Pass }),
     '../../stores/publishedReview': { usePublishedReviewStore: () => store },
+    '../../stores/reviewInstances': { useReviewInstancesStore: () => ({
+      perspective: '', overviews: {}, instanceOrder: [], summary: null, setPerspective() {}, async loadSummary() {},
+    }) },
+    '../../utils/instanceTrace': evaluate('src/utils/instanceTrace.ts', { './format': format }),
     '../../services/api': { api: { reviewAggregate: async () => ({ groups: [] }) } },
     '../../utils/format': format,
     '../../utils/reviewGroups': reviewGroups,
@@ -105,7 +109,7 @@ test('overview renders distribution and ordered groups', async () => {
   const text = await render(store())
   assert.match(text, /出场结构/)
   assert.match(text, /1R 止盈/)
-  assert.match(text, /1R 上限/)
+  assert.match(text, /初始止损 2 -1\.22R.*1R 止盈 1 \+0\.88R/)
   assert.match(text, /多维归因透视/)
 })
 
@@ -136,6 +140,7 @@ test('overview explains a negative expectancy with the breakeven win rate', asyn
     },
   }
   const text = await render(store({ result: negative, groups: negative.groups }))
+  assert.match(text, /固定1R止盈上限/)
   assert.match(text, /负期望/)
   assert.match(text, /39\.3%/)
   assert.match(text, /54\.1%/)
