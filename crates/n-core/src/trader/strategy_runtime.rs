@@ -549,6 +549,10 @@ impl ExecutionEngine {
     }
     pub async fn market_subscriptions(&self) -> Vec<MarketSubscription> {
         let s = self.state.lock().await;
+        self.market_subscriptions_locked(&s)
+    }
+
+    pub(super) fn market_subscriptions_locked(&self, s: &ExecutionState) -> Vec<MarketSubscription> {
         let mut definitions =
             HashMap::from([(s.definition.revision.clone(), s.definition.clone())]);
         for c in s
@@ -1628,7 +1632,8 @@ impl ExecutionEngine {
         let config = guard.active_config.as_ref().unwrap_or(fallback).clone();
         let mut versions = HashMap::from([(active.revision.clone(), (active.clone(), config))]);
         let unsettled_conditions = guard.unsettled_condition_ids();
-        for c in guard.conditions.values().filter(|c| {
+        let scope = guard.quote_scope();
+        for c in scope.iter().filter_map(|id| guard.conditions.get(id)).filter(|c| {
             matches!(
                 c.state,
                 ConditionState::Pending

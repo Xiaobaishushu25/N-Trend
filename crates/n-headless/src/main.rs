@@ -331,7 +331,8 @@ async fn main() -> anyhow::Result<()> {
 
     // 启动后台运行时任务（调度器、实时现价轮询、天勤闭合事件消费）
     let close_scan_mode = ctx.services.scheduler_config().await.close_scan_mode;
-    runtime::spawn_runtime_tasks(ctx.clone(), close_scan_mode);
+    let execution_pool = runtime::ExecutionPool::new()?;
+    runtime::spawn_runtime_tasks(ctx.clone(), close_scan_mode, execution_pool.handle());
     #[cfg(target_os = "linux")]
     memory::spawn(&ctx);
     // 实例级行情观测：轮询每个 CTP 桥接的 /market/health，与实例消费时间合并判定。

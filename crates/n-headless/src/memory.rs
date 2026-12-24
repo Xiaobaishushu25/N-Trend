@@ -108,6 +108,32 @@ fn trim_off_session(window: i64) {
 pub(super) fn spawn(ctx: &std::sync::Arc<crate::state::ServerContext>) {
     use std::sync::Arc;
     let weak = Arc::downgrade(ctx);
+    let monitor = weak.clone();
+    // Independent of both Tokio runtimes so a stalled scheduler cannot hide
+    // the very second in which paging or CPU contention occurred.
+    if let Err(error) = std::thread::Builder::new().name("ntrend-pressure".into()).spawn(move || {
+        let mut previous = pressure_sample();
+        let mut last = std::time::Instant::now();
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            if monitor.upgrade().is_none_or(|ctx| ctx.is_shutting_down.load(std::sync::atomic::Ordering::Relaxed)) {
+                break;
+            }
+            let current = pressure_sample();
+            let elapsed_ms = last.elapsed().as_millis();
+            last = std::time::Instant::now();
+            let delta: [Option<u64>; 6] = std::array::from_fn(|i| current[i]?.checked_sub(previous[i]?));
+            previous = current;
+            if delta[0].unwrap_or(0) >= 250_000 || delta[1].unwrap_or(0) >= 5_000
+                || delta[2].unwrap_or(0) > 0 || elapsed_ms >= 1250 {
+                tracing::info!(target:"memory", elapsed_ms, cpu_psi_us=?delta[0], memory_psi_us=?delta[1],
+                    process_majflt=?delta[2], process_cpu_ticks=?delta[3], swap_in_pages=?delta[4],
+                    swap_out_pages=?delta[5], "[EXEC_PRESSURE]");
+            }
+        }
+    }) {
+        tracing::warn!(%error, "无法启动执行资源采样");
+    }
     tokio::spawn(async move {
         let mut warned = false;
         #[cfg(target_env = "gnu")]
@@ -221,4 +247,59 @@ mod tests {
         assert_eq!(kib(data, "VmSwap:"), None);
         assert!(!pressure(kib(data, "SwapFree:")));
     }
+}
+
+#[cfg(target_os = "linux")]
+fn pressure_sample() -> [Option<u64>; 6] {
+    let psi = |path| {
+        std::fs::read_to_string(path)
+            .ok()?
+            .lines()
+            .find(|s| s.starts_with("some "))?
+            .split_whitespace()
+            .find_map(|s| s.strip_prefix("total="))?
+            .parse::<u64>()
+            .ok()
+    };
+    let process = std::fs::read_to_string("/proc/self/stat").unwrap_or_default();
+    let (major, cpu) = process_counters(&process);
+    let vm = std::fs::read_to_string("/proc/vmstat").unwrap_or_default();
+    let pages = |key: &str| {
+        vm.lines()
+            .find_map(|l| l.strip_prefix(key))?
+            .parse::<u64>()
+            .ok()
+    };
+    [
+        psi("/proc/pressure/cpu"),
+        psi("/proc/pressure/memory"),
+        major,
+        cpu,
+        pages("pswpin "),
+        pages("pswpout "),
+    ]
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn process_counters(stat: &str) -> (Option<u64>, Option<u64>) {
+    // comm can itself contain spaces or ')'. Fields 12, 14 and 15 are
+    // process majflt, utime, stime. The first token after comm is field 3.
+    let mut fields = stat
+        .rsplit_once(')')
+        .map(|(_, s)| s)
+        .unwrap_or("")
+        .split_whitespace();
+    let major = fields.nth(9).and_then(|s| s.parse().ok());
+    let user = fields.nth(1).and_then(|s| s.parse::<u64>().ok());
+    let cpu = user.and_then(|u| u.checked_add(fields.next()?.parse().ok()?));
+    (major, cpu)
+}
+
+#[test]
+fn process_stat_handles_thread_names_and_unavailable_samples() {
+    assert_eq!(
+        process_counters("42 (a ) b) R 1 2 3 4 5 6 7 8 93 0 35 12"),
+        (Some(93), Some(47))
+    );
+    assert_eq!(process_counters(""), (None, None));
 }

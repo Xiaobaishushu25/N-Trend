@@ -995,6 +995,20 @@ struct PreparedEvent {
     gzip: Option<Arc<Message>>,
 }
 
+// Bound concurrent CPU-heavy snapshot, archive and compression work. Move
+// the permit into the closure so canceling a client cannot bypass the limit.
+pub(crate) async fn encode_background<R: Send + 'static>(
+    work: impl FnOnce() -> R + Send + 'static,
+) -> Result<R, tokio::task::JoinError> {
+    static ENCODERS: Semaphore = Semaphore::const_new(1);
+    let permit = ENCODERS.acquire().await.expect("static encoder semaphore");
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        work()
+    })
+    .await
+}
+
 impl PreparedEvent {
     async fn from_trader_snapshot(
         event_seq: u64,
@@ -1011,7 +1025,7 @@ impl PreparedEvent {
         }
 
         let snapshot = snapshot.clone();
-        tokio::task::spawn_blocking(move || {
+        encode_background(move || {
             let topic = "trader.updated";
             let text = serde_json::to_string(&SnapshotEvent {
                 kind: "event",
@@ -1064,7 +1078,7 @@ impl PreparedEvent {
             ));
         }
         let (text, gzip) = if gzip && uncompressed_bytes >= 8192 {
-            tokio::task::spawn_blocking(move || {
+            encode_background(move || {
                 let compressed = gzip_message(&text).map(Arc::new);
                 (text, compressed)
             })

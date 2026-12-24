@@ -13,6 +13,8 @@ use std::time::Duration;
 
 #[path = "execution_foundation_tests.rs"]
 mod foundation;
+#[path = "quote_index_tests.rs"]
+mod quote_index_tests;
 #[path = "p3_execution_tests.rs"]
 mod p3_tests;
 

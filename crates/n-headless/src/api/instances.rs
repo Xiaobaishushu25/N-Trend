@@ -329,7 +329,7 @@ pub async fn archive(
             let runtime = manager(&ctx)?.get(&id).await?;
             let published = runtime.published.read().await.clone();
             anyhow::ensure!(!published.is_empty(), "交易快照正在同步");
-            tokio::task::spawn_blocking(move || crate::trader_view::archive(&published, query))
+            crate::realtime::encode_background(move || crate::trader_view::archive(&published, query))
                 .await?
         }
         .await,
@@ -354,7 +354,7 @@ pub async fn snapshot(
         }
         // Serialize the immutable baseline directly, outside the async workers.
         // Both the live and legacy endpoints retain the same response envelope.
-        Ok(tokio::task::spawn_blocking(move || {
+        Ok(crate::realtime::encode_background(move || {
             let snapshot = if query.live == Some(1) {
                 crate::trader_view::live(published)
             } else {

@@ -60,3 +60,6 @@ path = "src/bin/backfill-v3-clean.rs"
 [[bin]]
 name = "n-signal-worker"
 path = "src/bin/n_signal_worker.rs"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"

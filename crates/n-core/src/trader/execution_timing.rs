@@ -4,6 +4,14 @@ use std::{cell::RefCell, future::Future, time::Duration};
 /// include the lock, strategy, persistence and broker time spent within them.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ExecutionTimings {
+    pub config_wait: Duration,
+    pub identity_wait: Duration,
+    pub yield_count: u64,
+    pub yield_wait: Duration,
+    pub yield_max: Duration,
+    pub slice_cpu: Option<Duration>,
+    pub comparison: Duration,
+    pub candidates: Duration,
     pub drive_lock_wait: Duration,
     pub state_lock_wait: Duration,
     pub state_lock_hold: Duration,
@@ -50,4 +58,22 @@ impl ExecutionTimings {
 
 pub(super) fn record(update: impl FnOnce(&mut ExecutionTimings)) {
     let _ = TIMINGS.try_with(|timings| update(&mut timings.borrow_mut()));
+}
+
+// Call only across synchronous work: Tokio can migrate a task at any await.
+#[cfg(target_os = "linux")]
+pub(super) fn thread_cpu() -> Option<Duration> {
+    let mut ts = std::mem::MaybeUninit::<libc::timespec>::uninit();
+    // SAFETY: on success clock_gettime initializes the entire timespec.
+    unsafe {
+        if libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, ts.as_mut_ptr()) != 0 {
+            return None;
+        }
+        let ts = ts.assume_init();
+        Some(Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32))
+    }
+}
+#[cfg(not(target_os = "linux"))]
+pub(super) fn thread_cpu() -> Option<Duration> {
+    None
 }

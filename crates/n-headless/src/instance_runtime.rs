@@ -13,7 +13,7 @@ use std::{
 };
 use tokio::sync::{mpsc, oneshot, Mutex, RwLock};
 
-pub fn spawn(ctx: Arc<ServerContext>) {
+pub fn spawn(ctx: Arc<ServerContext>, execution: tokio::runtime::Handle) {
     tokio::spawn(async move {
         let mut started = HashSet::new();
         let mut timer = tokio::time::interval(Duration::from_secs(1));
@@ -238,10 +238,7 @@ pub fn spawn(ctx: Arc<ServerContext>) {
                         }
                     });
                 }
-                let c = ctx.clone();
-                tokio::spawn(async move {
-                    run_account(c, r).await;
-                });
+                execution.spawn(run_account(ctx.clone(), r, tokio::runtime::Handle::current()));
             }
         }
         for (_, sidecar) in ctx.ctp_sidecars.lock().await.drain() {
@@ -787,6 +784,8 @@ struct AccountCycleTimings {
     final_drive: Duration,
     execution: ExecutionTimings,
     batch_quotes: usize,
+    queue_age: Duration,
+    dispatch_elapsed: Duration,
     waiting_batches_at_start: usize,
     waiting_batches_at_end: usize,
     oldest_quote_age_seconds: i64,
@@ -847,6 +846,8 @@ impl SlowAccountCycles {
             max_feed_to_consumer_seconds = self.max_feed_to_consumer_seconds,
             max_waiting_batches = self.max_waiting_batches,
             batch_quotes = cycle.batch_quotes,
+            queue_age_ms = cycle.queue_age.as_millis(),
+            dispatch_ms = cycle.dispatch_elapsed.as_millis(),
             failed = cycle.failed,
             sampled_cycle_finished_at_ms = cycle.finished_at_ms,
             processing_ms = cycle.elapsed.as_millis(),
@@ -857,6 +858,14 @@ impl SlowAccountCycles {
             history_apply_ms = cycle.history.as_millis(),
             final_drive_ms = cycle.final_drive.as_millis(),
             observe_quotes_ms = execution.observe_quotes.as_millis(),
+            yield_count = execution.yield_count,
+            yield_wait_ms = execution.yield_wait.as_millis(),
+            yield_max_ms = execution.yield_max.as_millis(),
+            config_wait_us = execution.config_wait.as_micros(),
+            identity_wait_us = execution.identity_wait.as_micros(),
+            slice_cpu_us = ?execution.slice_cpu.map(|t| t.as_micros()),
+            candidates_us = execution.candidates.as_micros(),
+            comparison_us = execution.comparison.as_micros(),
             strategy_handler_ms = execution.strategy_handler.as_millis(),
             flush_quotes_ms = execution.flush_quotes.as_millis(),
             drive_after_quotes_ms = execution.drive_after_quotes.as_millis(),
@@ -905,16 +914,20 @@ fn slow_cycle_summary_keeps_the_slowest_breakdown_and_counts_expired_quotes() {
     assert_eq!(summary.max_waiting_batches, 4);
 }
 
-async fn run_account(ctx: Arc<ServerContext>, r: Arc<InstanceRuntime>) {
+async fn run_account(ctx: Arc<ServerContext>, r: Arc<InstanceRuntime>, background: tokio::runtime::Handle) {
     let Some(mut rx) = r.quote_rx.lock().await.take() else {
         return;
     };
     let mut timer = tokio::time::interval(Duration::from_secs(1));
     timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let diagnostics = Arc::new(RwLock::new(json!({})));
-    let _publisher = InstancePublisher::spawn(ctx.clone(), r.clone(), diagnostics.clone());
+    // The UI publisher and history loader must stay off the execution pool.
+    let (_publisher, mut history) = {
+        let _background = background.enter();
+        (InstancePublisher::spawn(ctx.clone(), r.clone(), diagnostics.clone()),
+         HistoryLoader::spawn(ctx.clone(), r.clone()))
+    };
     let mut last_bars = HashMap::<(String, String), String>::new();
-    let mut history = HistoryLoader::spawn(ctx.clone(), r.clone());
     let mut history_errors = HashMap::<HistoryKey, String>::new();
     let mut last_timer = None::<Instant>;
     let mut total_quotes = 0u64;
@@ -929,6 +942,8 @@ async fn run_account(ctx: Arc<ServerContext>, r: Arc<InstanceRuntime>) {
                 AccountEvent::Tick => (None, None),
                 AccountEvent::Closed => break,
             };
+        let queue_age = quotes.as_ref().and_then(|b| b.enqueued).map(|t| t.elapsed()).unwrap_or_default();
+        let dispatch_elapsed = quotes.as_ref().map(|b| b.dispatch_elapsed).unwrap_or_default();
         let waiting_batches_at_start = rx.len();
         queue_high_water = queue_high_water.max(waiting_batches_at_start);
         let quotes = quotes.map(|events| crate::runtime::drain_quote_batches(&mut rx, events));
@@ -940,6 +955,8 @@ async fn run_account(ctx: Arc<ServerContext>, r: Arc<InstanceRuntime>) {
                 .await;
         }
         let mut cycle = AccountCycleTimings {
+            queue_age,
+            dispatch_elapsed,
             batch_quotes,
             waiting_batches_at_start,
             ..Default::default()
@@ -1060,6 +1077,9 @@ async fn run_account(ctx: Arc<ServerContext>, r: Arc<InstanceRuntime>) {
         cycle.finished_at_ms = chrono::Utc::now().timestamp_millis();
         cycle.waiting_batches_at_end = rx.len();
         *diagnostics.write().await = json!({"quote_queue_batches":rx.len(),
+            "queue_age_ms":queue_age.as_millis() as u64,
+            "dropped_ticks_total":r.dropped_ticks.load(Ordering::Relaxed),
+            "dropped_batches_total":r.dropped_batches.load(Ordering::Relaxed),
             "quote_queue_high_water":queue_high_water,"processed_quotes":total_quotes,
             "last_batch_quotes":batch_quotes,"oldest_quote_age_seconds":cycle.oldest_quote_age_seconds,
             "last_processing_ms":cycle.elapsed.as_millis() as u64,

@@ -60,6 +60,8 @@ struct Catalog {
 }
 #[derive(Debug, Default)]
 pub struct QuoteBatch {
+    pub enqueued: Option<std::time::Instant>,
+    pub dispatch_elapsed: std::time::Duration,
     pub events: Vec<ReceivedExecutionQuote>,
     pub checkpoint: Option<i64>,
 }
@@ -76,6 +78,8 @@ pub struct InstanceRuntime {
     pub runtime_error: RwLock<Option<String>>,
     pub quote_tx: tokio::sync::mpsc::Sender<QuoteBatch>,
     pub quote_rx: Mutex<Option<tokio::sync::mpsc::Receiver<QuoteBatch>>>,
+    pub dropped_ticks: std::sync::atomic::AtomicU64,
+    pub dropped_batches: std::sync::atomic::AtomicU64,
     pub quote_gap: Mutex<HashMap<String, i64>>,
 }
 pub struct InstanceManager {
@@ -213,6 +217,8 @@ impl InstanceManager {
                     control: Mutex::new(()),
                     quote_tx,
                     quote_rx: Mutex::new(Some(quote_rx)),
+                    dropped_ticks: Default::default(),
+                    dropped_batches: Default::default(),
                     quote_gap: Mutex::new(HashMap::new()),
                     definition: d.clone(),
                     account,
@@ -289,6 +295,8 @@ impl InstanceManager {
             runtime_error: RwLock::new(None),
             quote_tx,
             quote_rx: Mutex::new(Some(quote_rx)),
+            dropped_ticks: Default::default(),
+            dropped_batches: Default::default(),
             quote_gap: Mutex::new(HashMap::new()),
         })
     }
@@ -402,6 +410,8 @@ impl InstanceManager {
             control: Mutex::new(()),
             quote_tx,
             quote_rx: Mutex::new(Some(quote_rx)),
+            dropped_ticks: Default::default(),
+            dropped_batches: Default::default(),
             quote_gap: Mutex::new(HashMap::new()),
             definition: d,
             account,

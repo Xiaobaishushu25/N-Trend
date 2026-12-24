@@ -16,6 +16,8 @@ mod execution_store;
 use execution_store::ExecutionStore;
 #[path = "execution_timing.rs"]
 mod execution_timing;
+#[path = "quote_index.rs"]
+mod quote_index;
 use super::client::CtpTraderClient;
 use super::model::*;
 use super::overnight::{append_snapshot_jsonl, check_pre_close_checkpoint, OvernightSnapshot};
@@ -923,6 +925,8 @@ struct ExecutionState {
     /// 常态下每批只做一次 Arc 克隆，不再对上千条条件排序。
     #[serde(skip)]
     condition_order: Arc<Vec<String>>,
+    #[serde(skip)]
+    quote_index: quote_index::QuoteIndex,
     positions: SharedState<HashMap<String, ManagedPosition>>,
     history: SharedState<Vec<TradeRecord>>,
     execution_incidents: SharedState<Vec<ExecutionIncident>>,
@@ -941,8 +945,8 @@ struct ExecutionState {
     #[serde(skip_serializing_if = "HashMap::is_empty")]
     entry_timeouts: HashMap<String, EntryTimeout>,
     #[serde(skip_serializing_if = "HashMap::is_empty")]
-    entry_stops: HashMap<String, EntryStop>,
-    authorized_entries: HashSet<String>,
+    entry_stops: SharedState<HashMap<String, EntryStop>>,
+    authorized_entries: SharedState<HashSet<String>>,
     last_ref: u64,
     last_bars: HashMap<String, String>,
     account: Option<String>,
@@ -1309,7 +1313,11 @@ impl ExecutionState {
     }
 
     fn quote_candidate_ids(&mut self) -> Vec<String> {
-        let order = self.condition_order();
+        let order = self.quote_scope();
+        self.filter_quote_candidates(&order)
+    }
+
+    fn filter_quote_candidates(&self, order: &[String]) -> Vec<String> {
         let mut unsettled = HashMap::<&str, bool>::new();
         for reference in &self.unsettled_orders {
             if let Some(order) = self.orders.get(reference) {
@@ -1366,7 +1374,7 @@ impl ExecutionState {
         };
         let rank = |instrument: &str| Self::contract_roll_rank(instrument, now_year);
         let mut bound: Option<i32> = None;
-        for c in self.conditions.values() {
+        for c in self.quote_index.conditions.iter().filter_map(|id| self.conditions.get(id)) {
             if c.state.is_terminal() || !c.symbol.eq_ignore_ascii_case(alias) {
                 continue;
             }
@@ -1379,7 +1387,7 @@ impl ExecutionState {
         }
         let mut has_position = false;
         let mut position_bound: Option<i32> = None;
-        for p in self.positions.values() {
+        for p in self.quote_index.positions.iter().filter_map(|id| self.positions.get(id)) {
             if (p.is_closed && p.volume <= 0) || !p.symbol.eq_ignore_ascii_case(alias) {
                 continue;
             }
@@ -3762,10 +3770,19 @@ impl ExecutionEngine {
 
     pub async fn requested_contracts(&self) -> Vec<String> {
         let s = self.state.lock().await;
+        let contracts = self.primary_contracts(&s)
+            .chain(s.shadow_contracts())
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        contracts
+    }
+
+    fn primary_contracts<'a>(&'a self, s: &'a ExecutionState) -> impl Iterator<Item = String> + 'a {
         s.conditions
             .values()
             // A terminal condition never trades again; see `condition_wants_quotes`.
-            .filter(|o| self.condition_wants_quotes(o, s.authorized_entries.contains(&o.id)))
+            .filter(move |o| self.condition_wants_quotes(o, s.authorized_entries.contains(&o.id)))
             .map(|o| o.instrument_id.clone())
             .chain(
                 s.positions
@@ -3773,12 +3790,6 @@ impl ExecutionEngine {
                     .filter(|p| !p.is_closed)
                     .map(|p| p.instrument_id.clone()),
             )
-            .chain(s.comparison.contracts())
-            .chain(s.target_ak.contracts().map(str::to_owned))
-            .chain(s.p3_runner.contracts().into_iter().map(str::to_owned))
-            .collect::<std::collections::BTreeSet<_>>()
-            .into_iter()
-            .collect()
     }
 
     /// 行情路由的风险关键合约：已有持仓与仍可能成交/需要撤单的活动委托。
@@ -4090,13 +4101,17 @@ impl ExecutionEngine {
         execution_timing::record(|timings| timings.drive_lock_wait += lock_started.elapsed());
         let observe_started = Instant::now();
         let fallback_config = self.get_config().await;
+        execution_timing::record(|t| t.config_wait += observe_started.elapsed());
+        let identity_started = Instant::now();
         let identity = self.identity.read().await.clone();
+        execution_timing::record(|t| t.identity_wait += identity_started.elapsed());
         let mut next = 0usize;
         while next < events.len() {
             let lock_wait = Instant::now();
             let mut state = self.state.lock().await;
             execution_timing::record(|timings| timings.state_lock_wait += lock_wait.elapsed());
             let state_lock_hold = execution_timing::StateLockHold::start();
+            let cpu = execution_timing::thread_cpu();
             let slice_started = Instant::now();
             let mut processed = 0usize;
             while next < events.len()
@@ -4141,10 +4156,20 @@ impl ExecutionEngine {
             }
             drop(state_lock_hold);
             drop(state);
+            if let Some(delta) = cpu.and_then(|start| execution_timing::thread_cpu()?.checked_sub(start)) {
+                execution_timing::record(|t| *t.slice_cpu.get_or_insert_default() += delta);
+            }
             if next < events.len() {
                 // Let counter reports and the fixed-rate publisher observe the
                 // latest committed state without allowing broker drive to run.
+                let yielded = Instant::now();
                 tokio::task::yield_now().await;
+                let elapsed = yielded.elapsed();
+                execution_timing::record(|t| {
+                    t.yield_count += 1;
+                    t.yield_wait += elapsed;
+                    t.yield_max = t.yield_max.max(elapsed);
+                });
             }
         }
         execution_timing::record(|timings| timings.observe_quotes += observe_started.elapsed());
@@ -4188,6 +4213,7 @@ impl ExecutionEngine {
             return Ok(());
         }
         let quote_now = self.now_utc().timestamp();
+        s.refresh_quote_index();
         for (code, q) in &quotes {
             Self::remember_last_good(&mut s.last_good_quotes, q, quote_now);
             s.quotes.insert(q.instrument_id.to_uppercase(), q.clone());
@@ -4245,6 +4271,7 @@ impl ExecutionEngine {
             s.market_error = None;
         }
         let counter_recheck = quotes.is_empty();
+        let comparison_started = Instant::now();
         let comparison_changed = s
             .comparison
             .modify(|c| c.advance_for((!counter_recheck).then_some(&observed), &s.quotes, now));
@@ -4256,7 +4283,11 @@ impl ExecutionEngine {
         // Normal quote batches commit ordinary observations at batch end.
         // A counter update has no such batch, so save any changes here.
         s.quote_observations_dirty |= slots_changed || comparison_changed;
-        for cond_id in s.quote_candidate_ids() {
+        execution_timing::record(|t| t.comparison += comparison_started.elapsed());
+        let lookup = Instant::now();
+        let candidates = s.quote_candidate_ids();
+        execution_timing::record(|t| t.candidates += lookup.elapsed());
+        for cond_id in candidates {
             // 策略、约束、计划是否过期、本批是否有该合约的新盘口都先借用判定，
             // 只有确实要进入撮合逻辑的候选才克隆一次 ConditionOrder。
             let (strategy, constraints, expired, new_quote, state) = {
@@ -4638,7 +4669,7 @@ impl ExecutionEngine {
                     }
                 }
             }
-            s.positions.insert(cond.id, pos);
+            s.replace_observed_position(cond.id, pos);
         }
         if must_persist || (persist || counter_recheck) && s.quote_observations_dirty {
             self.save(s)?;

@@ -131,29 +131,23 @@ async fn dispatch_quote_events(
         })
         .collect();
     if let Some(manager) = quote_ctx.instances.get() {
+        let dispatch = Instant::now();
         for r in manager.all().await {
-            let mut subscriptions = r.engine.requested_contracts().await;
-            subscriptions.extend(
-                r.engine
-                    .market_subscriptions()
-                    .await
-                    .into_iter()
-                    .map(|s| s.symbol),
-            );
-            let subscriptions = subscriptions
-                .into_iter()
-                .map(|s| s.to_uppercase())
-                .collect();
+            let subscriptions = r.engine.quote_route_symbols().await;
             let events = filter_quote_events(&events, &subscriptions);
             if events.is_empty() && checkpoint.is_none() {
                 continue;
             }
-            match r.quote_tx.try_send(QuoteBatch { events, checkpoint }) {
+            match r.quote_tx.try_send(QuoteBatch {
+                events, checkpoint, dispatch_elapsed: dispatch.elapsed(), enqueued: Some(Instant::now()),
+            }) {
                 Ok(()) => {}
                 Err(tokio::sync::mpsc::error::TrySendError::Full(batch))
                     if !batch.events.is_empty() =>
                 {
                     let mut dropped = r.quote_gap.lock().await;
+                    r.dropped_ticks.fetch_add(batch.events.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                    r.dropped_batches.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     if dropped.is_empty() {
                         tracing::warn!(
                             instance_id = %r.definition.id,
@@ -179,7 +173,7 @@ async fn dispatch_quote_events(
     if quote_ctx.instances.get().is_none() {
         if let Err(e) = apply_execution_quote_batch(
             &quote_ctx.execution_engine,
-            QuoteBatch { events, checkpoint },
+            QuoteBatch { events, checkpoint, ..Default::default() },
         )
         .await
         {
@@ -243,7 +237,34 @@ fn registered_event_ids(
         .collect()
 }
 
-pub fn spawn_runtime_tasks(ctx: Arc<ServerContext>, close_scan_mode: CloseScanMode) {
+/// Owned by main until the server has finished shutting down. Never drop a
+/// Tokio Runtime directly inside an async context (its Drop would block).
+pub(crate) struct ExecutionPool(Option<tokio::runtime::Runtime>);
+
+impl ExecutionPool {
+    pub(crate) fn new() -> std::io::Result<Self> {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_name("ntrend-exec")
+            .enable_all()
+            .build()
+            .map(|rt| Self(Some(rt)))
+    }
+
+    pub(crate) fn handle(&self) -> tokio::runtime::Handle {
+        self.0.as_ref().unwrap().handle().clone()
+    }
+}
+
+impl Drop for ExecutionPool {
+    fn drop(&mut self) {
+        if let Some(runtime) = self.0.take() {
+            runtime.shutdown_background();
+        }
+    }
+}
+
+pub fn spawn_runtime_tasks(ctx: Arc<ServerContext>, close_scan_mode: CloseScanMode, execution: tokio::runtime::Handle) {
     spawn_scheduler_lag_monitor(ctx.clone());
     if !n_core::storage::outbox::LEGACY_DIRECT_PUBLISH {
         outbox_dispatch::spawn(ctx.clone());
@@ -259,12 +280,12 @@ pub fn spawn_runtime_tasks(ctx: Arc<ServerContext>, close_scan_mode: CloseScanMo
     spawn_tq_bar_event_consumer(ctx.clone(), scan_wake);
     spawn_tq_warmup(ctx.clone());
     spawn_trader_stream(ctx.clone());
-    spawn_execution(ctx.clone());
+    spawn_execution(ctx.clone(), &execution);
     crate::quote_route::spawn_route_watch(ctx.clone());
     spawn_entry_factor_history(ctx.clone());
     spawn_execution_contract_history(ctx.clone());
     spawn_continuation_observer(ctx.clone());
-    crate::instance_runtime::spawn(ctx);
+    crate::instance_runtime::spawn(ctx, execution);
 }
 
 fn spawn_scheduler_lag_monitor(ctx: Arc<ServerContext>) {
@@ -1272,9 +1293,9 @@ impl SseDigest {
     }
 }
 
-fn spawn_execution(ctx: Arc<ServerContext>) {
+fn spawn_execution(ctx: Arc<ServerContext>, execution: &tokio::runtime::Handle) {
     let worker = ctx.clone();
-    tokio::spawn(async move {
+    execution.spawn(async move {
         let Some(manager) = worker.instances.get() else {
             return;
         };
@@ -1288,6 +1309,8 @@ fn spawn_execution(ctx: Arc<ServerContext>) {
         let mut slow_batches = 0u64;
         let mut slow_log = RepeatLimiter::new(Duration::from_secs(60));
         while let Some(events) = rx.recv().await {
+            let queue_age = events.enqueued.map(|t| t.elapsed()).unwrap_or_default();
+            let dispatch_elapsed = events.dispatch_elapsed;
             let queued_batches_at_start = rx.len().saturating_add(1);
             let events = drain_quote_batches(&mut rx, events);
             let batch_quotes = events.events.len();
@@ -1330,6 +1353,11 @@ fn spawn_execution(ctx: Arc<ServerContext>) {
             let processing_ms = processing_started.elapsed().as_millis();
             heartbeat.observe("processing_ms", processing_ms);
             let phases = [
+                ("queue_age_ms", queue_age.as_millis()),
+                ("dispatch_ms", dispatch_elapsed.as_millis()),
+                ("yield_wait_ms", execution.yield_wait.as_millis()),
+                ("yield_max_ms", execution.yield_max.as_millis()),
+                ("candidates_us", execution.candidates.as_micros()),
                 ("gap_ms", gap_ms),
                 ("observe_quotes_ms", execution.observe_quotes.as_millis()),
                 ("drive_ms", execution.drive_after_quotes.as_millis()),
@@ -1359,11 +1387,21 @@ fn spawn_execution(ctx: Arc<ServerContext>) {
                         instance_id = "default",
                         batch_quotes,
                         processing_ms,
+                        queue_age_ms = queue_age.as_millis(),
+                        dispatch_ms = dispatch_elapsed.as_millis(),
                         queued_batches_at_start,
                         quote_queue_batches = rx.len(),
                         oldest_feed_to_consumer_seconds,
                         gap_ms,
                         observe_quotes_ms = execution.observe_quotes.as_millis(),
+                        yield_count = execution.yield_count,
+                        yield_wait_ms = execution.yield_wait.as_millis(),
+                        yield_max_ms = execution.yield_max.as_millis(),
+                        config_wait_us = execution.config_wait.as_micros(),
+                        identity_wait_us = execution.identity_wait.as_micros(),
+                        slice_cpu_us = ?execution.slice_cpu.map(|t| t.as_micros()),
+                        candidates_us = execution.candidates.as_micros(),
+                        comparison_us = execution.comparison.as_micros(),
                         strategy_handler_ms = execution.strategy_handler.as_millis(),
                         flush_quotes_ms = execution.flush_quotes.as_millis(),
                         drive_after_quotes_ms = execution.drive_after_quotes.as_millis(),
@@ -1382,6 +1420,8 @@ fn spawn_execution(ctx: Arc<ServerContext>) {
             }
             if let Some((rounds, text)) = heartbeat.drain() {
                 tracing::info!(
+                    dropped_ticks_total = r.dropped_ticks.load(std::sync::atomic::Ordering::Relaxed),
+                    dropped_batches_total = r.dropped_batches.load(std::sync::atomic::Ordering::Relaxed),
                     "[EXEC_DIGEST] window=60s rounds={} slow_batches={}{}",
                     rounds,
                     slow_batches,
@@ -1392,7 +1432,7 @@ fn spawn_execution(ctx: Arc<ServerContext>) {
         }
     });
     let quote_ctx = ctx.clone();
-    tokio::spawn(async move {
+    execution.spawn(async move {
         let mut cursor = 0u64;
         let mut stream_id = String::new();
         let mut active_source = None;
@@ -3576,6 +3616,7 @@ mod quote_delivery_tests {
         let first = QuoteBatch {
             events: vec![quote("pb2611", 1000.0)],
             checkpoint: None,
+            ..Default::default()
         };
         for price in 0..64 {
             let mut event = quote("pb2611", 990.0 + price as f64);
@@ -3583,6 +3624,7 @@ mod quote_delivery_tests {
             tx.try_send(QuoteBatch {
                 events: vec![event],
                 checkpoint: (price == 63).then_some(64),
+                ..Default::default()
             })
             .unwrap();
         }
@@ -3598,6 +3640,7 @@ mod quote_delivery_tests {
         tx.try_send(QuoteBatch {
             events: vec![quote("pb2611", 1054.0)],
             checkpoint: None,
+            ..Default::default()
         })
         .unwrap();
     }
