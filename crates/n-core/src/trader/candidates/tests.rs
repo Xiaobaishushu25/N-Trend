@@ -420,6 +420,73 @@ fn atr_uses_only_complete_prefix_and_groups_midnight() {
     assert!(completed_bars(&bad, parse_time(warning).unwrap()).is_err());
 }
 #[test]
+fn streamed_quarters_preserve_endpoints_gaps_cutoffs_and_validation() {
+    // Reference grouping from the previous implementation, including its
+    // exact string comparison on the third label.
+    let time = parse_time("2026-10-20 23:35:00").unwrap();
+    let rows: Vec<_> = (0..15)
+        .map(|i| Kline {
+            datetime: label(time + i * 300),
+            open: 100.,
+            high: 110. + i as f64,
+            low: 90. - i as f64,
+            close: 103.,
+            volume: i as f64 + 0.1,
+            hold: i as f64,
+        })
+        .collect();
+    for gap in 0..=rows.len() {
+        let mut raw = rows.clone();
+        if gap < raw.len() {
+            raw.remove(gap);
+        }
+        for cutoff in [time - 1, time + 900, time + 2000, time + 5000] {
+            let mut grouped = BTreeMap::<String, Vec<&Kline>>::new();
+            for bar in &raw {
+                let ts = parse_time(&bar.datetime).unwrap();
+                if ts <= cutoff {
+                    grouped.entry(bucket(ts)).or_default().push(bar);
+                }
+            }
+            let expected: Vec<_> = grouped
+                .into_iter()
+                .filter(|(end, g)| g.len() == 3 && g[2].datetime == *end)
+                .map(|(end, g)| Kline {
+                    datetime: end,
+                    open: g[0].open,
+                    high: g.iter().map(|b| b.high).fold(f64::NEG_INFINITY, f64::max),
+                    low: g.iter().map(|b| b.low).fold(f64::INFINITY, f64::min),
+                    close: g[2].close,
+                    volume: g.iter().map(|b| b.volume).sum(),
+                    hold: g[2].hold,
+                })
+                .collect();
+            for start in [Some(""), Some("2026-10-21 00:00:00"), None] {
+                let actual = completed_bars_from(&raw, cutoff, start).unwrap();
+                let wanted = match start {
+                    Some(first) => expected
+                        .iter()
+                        .filter(|b| b.datetime.as_str() >= first)
+                        .collect::<Vec<_>>(),
+                    None => expected.last().into_iter().collect(),
+                };
+                assert_eq!(
+                    serde_json::to_value(actual).unwrap(),
+                    serde_json::to_value(wanted).unwrap()
+                );
+            }
+        }
+    }
+    let mut bad = rows.clone();
+    bad[2].datetime = "20261020 23:45:00".into();
+    assert!(completed_bars(&bad[..3], i64::MAX).unwrap().is_empty());
+    bad[0].close = f64::NAN;
+    assert!(completed_bars_from(&bad, i64::MAX, Some("2026-10-21 00:00:00")).is_err());
+    bad[0] = bad[1].clone();
+    assert!(completed_bars_from(&bad, i64::MAX, None).is_err());
+}
+
+#[test]
 fn holding_buckets_ignore_lunch_and_future_mfe() {
     let s = CandidateStrategy::new(parameters()).unwrap();
     let p = position();

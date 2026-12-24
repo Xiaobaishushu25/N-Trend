@@ -139,16 +139,16 @@ impl ExecutionEngine {
                 .collect::<Vec<_>>();
             starts.into_iter().min()
         };
-        let bars = super::super::candidates::completed_bars(raw, self.now_utc().timestamp())?;
-        let start = start.or_else(|| bars.last().map(|b| b.datetime.clone()));
-        for b in bars
-            .iter()
-            .filter(|b| start.as_ref().is_some_and(|t| b.datetime >= *t))
-        {
+        let bars = super::super::candidates::completed_bars_from(
+            raw,
+            self.now_utc().timestamp(),
+            start.as_deref(),
+        )?;
+        for b in bars {
             self.dispatch(StrategyEvent::BarClosed {
                 symbol: symbol.into(),
                 timeframe: "candidate15m".into(),
-                timestamp: b.datetime.clone(),
+                timestamp: b.datetime,
                 high: b.high,
                 low: b.low,
                 close: b.close,

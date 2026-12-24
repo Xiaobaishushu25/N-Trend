@@ -396,14 +396,26 @@ pub struct WarningContext {
 }
 /// Build only complete triples from the prefix, with no future bucket or Wilder smoothing.
 pub fn completed_bars(raw: &[Kline], cutoff: i64) -> Result<Vec<Kline>> {
-    let mut triples: BTreeMap<String, Vec<&Kline>> = BTreeMap::new();
-    let mut previous = None;
-    for b in raw {
+    completed_bars_from(raw, cutoff, Some(""))
+}
+
+/// Some(start) includes that endpoint and all subsequent complete bars.
+/// None keeps only the latest complete bar for an executor without a cursor.
+/// Validate the entire prefix even if none of it will be dispatched.
+pub(super) fn completed_bars_from(
+    raw: &[Kline],
+    cutoff: i64,
+    start: Option<&str>,
+) -> Result<Vec<Kline>> {
+    let mut result = Vec::new();
+    let (mut previous, mut penultimate) = (None, None);
+    let mut latest = None;
+    for (i, b) in raw.iter().enumerate() {
         let ts = parse_time(&b.datetime)?;
         ensure!(previous.is_none_or(|p| p < ts), "原始行情时间重复或乱序");
-        previous = Some(ts);
+        let dt = local(ts);
         ensure!(
-            local(ts).second() == 0 && local(ts).minute() % 5 == 0,
+            dt.second() == 0 && dt.minute() % 5 == 0,
             "原始行情不是5分钟结束标签"
         );
         if ts > cutoff {
@@ -418,27 +430,58 @@ pub fn completed_bars(raw: &[Kline], cutoff: i64) -> Result<Vec<Kline>> {
                 && b.low <= b.high,
             "原始行情价格无效"
         );
-        triples.entry(bucket(ts)).or_default().push(b);
-    }
-    let mut result = vec![];
-    for (end, bs) in triples {
-        if bs.len() != 3 || bs[2].datetime != end {
-            continue;
+        // Strictly ordered five-minute labels imply exactly three rows
+        // in an end-labelled quarter iff the two preceding slots exist.
+        // A midnight label closes the previous day just like any other end.
+        if dt.minute() % 15 == 0
+            && previous == Some(ts - 300)
+            && penultimate == Some(ts - 600)
+            && start.is_none_or(|first| b.datetime.as_str() >= first)
+            && canonical_endpoint(&b.datetime, ts)
+        {
+            if start.is_some() {
+                result.push(merge_complete_triple(&raw[i - 2..=i]));
+            } else {
+                latest = Some(i);
+            }
         }
-        let high = bs.iter().map(|b| b.high).fold(f64::NEG_INFINITY, f64::max);
-        let low = bs.iter().map(|b| b.low).fold(f64::INFINITY, f64::min);
-        result.push(Kline {
-            datetime: end,
-            open: bs[0].open,
-            high,
-            low,
-            close: bs[2].close,
-            volume: bs.iter().map(|b| b.volume).sum(),
-            hold: bs[2].hold,
-        });
+        penultimate = previous;
+        previous = Some(ts);
+    }
+    if let Some(i) = latest {
+        result.push(merge_complete_triple(&raw[i - 2..=i]));
     }
     Ok(result)
 }
+
+// parse_time already validated the instant. Check the exact zero-padded
+// shape without allocating a formatted String on every completed quarter.
+// Preserve the original comparison for compact or extended-year input.
+fn canonical_endpoint(text: &str, ts: i64) -> bool {
+    const SHAPE: &[u8] = b"0000-00-00 00:00:00";
+    (text.len() == SHAPE.len()
+        && text.bytes().zip(SHAPE).all(|(b, &mask)| {
+            if mask == b'0' {
+                b.is_ascii_digit()
+            } else {
+                b == mask
+            }
+        }))
+        || text == label(ts)
+}
+
+fn merge_complete_triple(bs: &[Kline]) -> Kline {
+    Kline {
+        datetime: bs[2].datetime.clone(),
+        open: bs[0].open,
+        high: bs.iter().map(|b| b.high).fold(f64::NEG_INFINITY, f64::max),
+        low: bs.iter().map(|b| b.low).fold(f64::INFINITY, f64::min),
+        close: bs[2].close,
+        volume: bs.iter().map(|b| b.volume).sum(),
+        hold: bs[2].hold,
+    }
+}
+
 pub fn warning_context(raw: &[Kline], warning_ts: &str) -> Result<Option<WarningContext>> {
     let bars = completed_bars(raw, parse_time(warning_ts)?)?;
     let mut tr = Vec::new();

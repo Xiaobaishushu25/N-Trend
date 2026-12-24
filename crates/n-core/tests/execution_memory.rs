@@ -1,6 +1,6 @@
 //! Offline retained/peak allocation probe. Run this binary alone, single-threaded.
 //! Only isolated copies of existing *offline* SQLite backups are opened by the
-//! engine. No account configuration, market updates, or broker calls.
+//! engine. Market replay uses local candles and an in-memory broker only.
 use n_core::trader::{
     execution::ExecutionSnapshotCache, CtpTraderClient, ExecutionConfig, ExecutionEngine,
 };
@@ -69,6 +69,11 @@ impl Drop for Scratch {
 #[ignore = "set NTREND_MEMORY_BACKUP to an offline trader_instances directory"]
 fn offline_execution_memory() {
     let root = PathBuf::from(std::env::var_os("NTREND_MEMORY_BACKUP").unwrap());
+    let (scratch, sources, paths) = copy_backups(root);
+    baseline(&scratch, sources, paths);
+}
+
+fn copy_backups(root: PathBuf) -> (Scratch, Vec<PathBuf>, Vec<PathBuf>) {
     let dir = std::env::temp_dir().join(format!("ntrend-memory-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir(&dir).unwrap();
     let scratch = Scratch(dir);
@@ -96,6 +101,10 @@ fn offline_execution_memory() {
         }
         paths.push(tmp.join("trader_config.json"));
     }
+    (scratch, sources, paths)
+}
+
+fn baseline(scratch: &Scratch, sources: Vec<PathBuf>, paths: Vec<PathBuf>) {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -246,4 +255,162 @@ fn offline_execution_memory() {
         assert!(direct.get(key) == Some(v), "export mismatch in {key}");
     }
     assert!(direct == old);
+}
+
+#[test]
+#[ignore = "set NTREND_MEMORY_BACKUP and NTREND_MEMORY_KLINES to offline SQLite backups"]
+fn historical_replay_memory() {
+    use n_core::{
+        fetch::kline::Kline,
+        trader::{
+            broker::{BrokerClient, ReplayBroker},
+            candidates,
+            execution::ReplayClock,
+        },
+    };
+    use sha2::{Digest, Sha256};
+    use std::{collections::BTreeMap, sync::Arc};
+    let db = std::env::var_os("NTREND_MEMORY_KLINES")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            PathBuf::from(std::env::var_os("NTREND_MEMORY_BACKUP").unwrap())
+                .parent()
+                .unwrap()
+                .join("server_klines.sqlite3")
+        });
+    let db = rusqlite::Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .unwrap();
+    let mut raw = BTreeMap::<String, Vec<Kline>>::new();
+    let mut query=db.prepare("SELECT symbol,ts,open,high,low,close,volume,hold FROM klines WHERE timeframe='5m' AND source='raw' ORDER BY symbol,ts").unwrap();
+    let mut rows = query.query([]).unwrap();
+    while let Some(r) = rows.next().unwrap() {
+        raw.entry(r.get(0).unwrap()).or_default().push(Kline {
+            datetime: r.get(1).unwrap(),
+            open: r.get(2).unwrap(),
+            high: r.get(3).unwrap(),
+            low: r.get(4).unwrap(),
+            close: r.get(5).unwrap(),
+            volume: r.get(6).unwrap(),
+            hold: r.get(7).unwrap(),
+        });
+    }
+    let mut digest = Sha256::new();
+    let mut bars = 0;
+    assert!(!raw.is_empty());
+    measure("complete_15m", || {
+        for (symbol, series) in &raw {
+            let converted = candidates::completed_bars(series, i64::MAX).unwrap();
+            bars += converted.len();
+            digest.update(symbol.as_bytes());
+            for b in converted {
+                digest.update(b.datetime.as_bytes());
+                for n in [b.open, b.high, b.low, b.close, b.volume, b.hold] {
+                    digest.update(n.to_le_bytes());
+                }
+            }
+        }
+    });
+    println!(
+        "symbols={} raw={} completed={} digest={:x}",
+        raw.len(),
+        raw.values().map(Vec::len).sum::<usize>(),
+        bars,
+        digest.finalize()
+    );
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let _entered = rt.enter();
+    let replay = || BrokerClient::Replay(Arc::new(ReplayBroker::default()));
+    let (symbol, series) = raw.iter().max_by_key(|(_, s)| s.len()).unwrap();
+    let clock = Arc::new(ReplayClock::new(0));
+    let engine = ExecutionEngine::with_config_path(replay(), ExecutionConfig::default(), None)
+        .with_clock(clock.clone());
+    rt.block_on(engine.set_definition(candidates::definition(
+        candidates::P2,
+        candidates::Parameters::reference_snapshot(),
+    )))
+    .unwrap();
+    let start = series.len().saturating_sub(48);
+    measure("p2_rolling_close", || {
+        rt.block_on(async {
+            for i in start..series.len() {
+                clock
+                    .advance(candidates::parse_time(&series[i].datetime).unwrap())
+                    .unwrap();
+                engine
+                    .on_completed_15m(symbol, &series[..=i])
+                    .await
+                    .unwrap();
+            }
+        })
+    });
+    let state = rt.block_on(engine.replay_evidence()).unwrap();
+    println!(
+        "rolling_symbol={symbol} steps={} cursor={} orders={}",
+        series.len() - start,
+        state["strategy_bars"],
+        state["orders"].as_object().unwrap().len()
+    );
+    assert!(!state["strategy_bars"].as_object().unwrap().is_empty());
+    let root = PathBuf::from(std::env::var_os("NTREND_MEMORY_BACKUP").unwrap());
+    let (_scratch, _, paths) = copy_backups(root);
+    let mut labels = BTreeMap::<String, Vec<String>>::new();
+    let mut q = db
+        .prepare("SELECT symbol,ts FROM klines WHERE timeframe='15m' ORDER BY symbol,ts")
+        .unwrap();
+    let mut rows = q.query([]).unwrap();
+    while let Some(r) = rows.next().unwrap() {
+        labels
+            .entry(r.get(0).unwrap())
+            .or_default()
+            .push(r.get(1).unwrap());
+    }
+    assert!(!labels.is_empty());
+    let engines = paths
+        .into_iter()
+        .map(|path| {
+            ExecutionEngine::with_config_path(replay(), ExecutionConfig::default(), Some(path))
+        })
+        .collect::<Vec<_>>();
+    let mut caches: Vec<_> = engines
+        .iter()
+        .map(|_| ExecutionSnapshotCache::default())
+        .collect();
+    let reconcile = || {
+        rt.block_on(async {
+            for e in &engines {
+                for (symbol, ts) in &labels {
+                    e.reconcile_entry_age(symbol, ts).await.unwrap();
+                }
+            }
+        })
+    };
+    reconcile();
+    let conditions = || {
+        rt.block_on(async {
+            let mut rows = Vec::new();
+            for e in &engines {
+                let mut orders = e.list_conditions().await;
+                orders.sort_by(|a, b| a.id.cmp(&b.id));
+                for c in orders {
+                    rows.push((c.id, c.bars_waited, c.state));
+                }
+            }
+            serde_json::to_vec(&rows).unwrap()
+        })
+    };
+    let before = conditions();
+    for (e, cache) in engines.iter().zip(&mut caches) {
+        rt.block_on(e.snapshot_fields(cache, true)).unwrap();
+    }
+    measure("published_age_recheck", reconcile);
+    assert_eq!(before, conditions());
+    println!(
+        "age_instances={} symbols={} digest={:x}",
+        engines.len(),
+        labels.len(),
+        Sha256::digest(&before)
+    );
 }

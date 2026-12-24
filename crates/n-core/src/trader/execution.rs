@@ -3839,40 +3839,41 @@ impl ExecutionEngine {
             return Ok(());
         }
         let mut s = self.state.lock().await;
-        let stopped: HashSet<String> = s
-            .conditions
-            .keys()
-            .filter(|id| s.entry_stopped(id))
-            .cloned()
-            .collect();
-        let mut expired = Vec::new();
-        let mut durable_changed = false;
-        for o in s.conditions.values_mut().filter(|o| o.symbol == symbol) {
+        // Read first. Taking a mutable iterator on the shared map would
+        // clone every historical condition even on a no-op refresh.
+        let mut updates = Vec::new();
+        for (key, o) in s.conditions.iter().filter(|(_, o)| o.symbol == symbol) {
             if matches!(
                 o.state,
                 ConditionState::Pending
                     | ConditionState::WaitingConfirm
                     | ConditionState::Triggered
-            ) || (o.state == ConditionState::Rejected && !stopped.contains(&o.id))
+            ) || (o.state == ConditionState::Rejected && !s.entry_stopped(&o.id))
             {
                 let waited = o.bars_waited.max(
                     bars.iter()
                         .filter(|ts| ts.as_str() > o.warning_bar_ts.as_str())
                         .count(),
                 );
-                durable_changed |= o.bars_waited != waited;
-                o.bars_waited = waited;
-                if o.frozen
+                let expires = o.frozen
                     .as_ref()
                     .is_none_or(|f| f.definition.strategy_id == N_STRATEGY)
-                    && o.bars_waited > o.max_wait_bars
-                {
-                    o.state = ConditionState::Expired;
-                    expired.push(o.id.clone());
+                    && waited > o.max_wait_bars;
+                if waited != o.bars_waited || expires {
+                    updates.push((key.clone(), waited, expires));
                 }
             }
         }
-        durable_changed |= !expired.is_empty();
+        let durable_changed = !updates.is_empty();
+        let mut expired = Vec::new();
+        for (key, waited, expires) in updates {
+            let o = s.conditions.get_mut(&key).expect("condition under the same lock");
+            o.bars_waited = waited;
+            if expires {
+                o.state = ConditionState::Expired;
+                expired.push(o.id.clone());
+            }
+        }
         for id in expired {
             s.abort_entry(&id, "plan_expired");
         }

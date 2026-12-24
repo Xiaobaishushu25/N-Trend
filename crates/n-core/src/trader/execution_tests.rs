@@ -1708,6 +1708,38 @@ async fn zero_or_stale_account_funds_block_new_entries_but_never_block_stop_exit
 }
 
 #[tokio::test]
+async fn age_recheck_shares_unchanged_conditions_and_keeps_previous_snapshot_intact() {
+    let counter = Counter::new();
+    let engine = counter.engine(ExecutionMode::FullAuto, 2);
+    ready(&engine, vec![], vec![]).await;
+    let id = register(&engine, 1000., 990.).await;
+    let before = engine.state.lock().await.conditions.clone();
+    let bar = "2026-10-16 10:00:00".to_owned();
+    engine
+        .reconcile_entry_age("PB0", std::slice::from_ref(&bar))
+        .await
+        .unwrap();
+    assert!(Arc::ptr_eq(
+        &before.0,
+        &engine.state.lock().await.conditions.0
+    ));
+    let next = "2026-10-16 10:15:00".to_owned();
+    engine
+        .reconcile_entry_age("PB0", &[bar.clone(), next.clone()])
+        .await
+        .unwrap();
+    let after = engine.state.lock().await.conditions.clone();
+    assert_eq!(before[&id].bars_waited, 0);
+    assert_eq!(after[&id].bars_waited, 1);
+    engine.reconcile_entry_age("PB0", &[bar]).await.unwrap();
+    engine.reconcile_entry_age("PB0", &[next]).await.unwrap();
+    assert!(Arc::ptr_eq(
+        &after.0,
+        &engine.state.lock().await.conditions.0
+    ));
+}
+
+#[tokio::test]
 async fn legacy_funds_rejection_is_migrated_to_wait_and_expiry_prevents_late_reentry() {
     let counter = Counter::new();
     let engine = counter.engine(ExecutionMode::FullAuto, 2);
