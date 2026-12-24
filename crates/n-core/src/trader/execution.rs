@@ -18,6 +18,7 @@ use execution_store::ExecutionStore;
 mod execution_timing;
 #[path = "quote_index.rs"]
 mod quote_index;
+pub use quote_index::QuoteRoutingSnapshot;
 use super::client::CtpTraderClient;
 use super::model::*;
 use super::overnight::{append_snapshot_jsonl, check_pre_close_checkpoint, OvernightSnapshot};
@@ -316,7 +317,7 @@ impl ConditionOrder {
             frozen.definition.strategy_id.as_str(),
             frozen.definition.exit_policy.as_str(),
         ) {
-            (N_STRATEGY, "n_exit_v1") => {
+            (N_STRATEGY | super::candidates::p4::ID, "n_exit_v1") => {
                 self.tier == PositionTier::Large && lots >= 2 && target_distance > risk + 1e-6
             }
             (super::candidates::P2, "p2_fixed_exit_v1") => true,
@@ -1582,6 +1583,7 @@ impl ExecutionState {
 }
 
 pub struct ExecutionEngine {
+    energy_bars: std::sync::RwLock<Vec<Arc<crate::storage::energy_regime::BarObservation>>>,
     clock: Arc<dyn ExecutionClock>,
     client: BrokerClient,
     pub registry: Arc<StrategyRegistry>,
@@ -1590,7 +1592,7 @@ pub struct ExecutionEngine {
     config_path: Option<PathBuf>,
     state_path: Option<PathBuf>,
     store: std::sync::Mutex<Option<ExecutionStore>>,
-    state: Mutex<ExecutionState>,
+    state: quote_index::StateCell,
     settlement_projection: RwLock<Option<execution_settlement::ProjectionCache>>,
     drive_lock: Mutex<()>,
     /// 行情路由的入场阻断集合；由 `n-headless` 单向推送，重启后重新计算。
@@ -1770,6 +1772,7 @@ impl ExecutionEngine {
             state.persistence_error = lock_error;
         }
         Self {
+            energy_bars: Default::default(),
             clock: Arc::new(clock::SystemClock),
             client: client.into(),
             registry: Arc::new(StrategyRegistry::default()),
@@ -1778,7 +1781,7 @@ impl ExecutionEngine {
             config_path,
             state_path,
             store: std::sync::Mutex::new(store),
-            state: Mutex::new(state),
+            state: quote_index::StateCell::new(state),
             settlement_projection: RwLock::new(None),
             drive_lock: Mutex::new(()),
             route_entry_blocks: RwLock::new(std::collections::BTreeSet::new()),
@@ -1786,6 +1789,7 @@ impl ExecutionEngine {
         }
     }
 
+    #[track_caller]
     fn save(&self, state: &mut ExecutionState) -> Result<()> {
         if let Some(error) = &state.persistence_error {
             anyhow::bail!("{error}");
@@ -1811,10 +1815,12 @@ impl ExecutionEngine {
                 .as_mut()
                 .ok_or_else(|| anyhow::anyhow!("执行状态数据库未打开"))
                 .and_then(|store| store.save(state));
-            execution_timing::record(|timings| {
-                timings.save_count += 1;
-                timings.save_total += save_started.elapsed();
-            });
+            let elapsed = save_started.elapsed();
+            if elapsed.as_millis() >= 50 {
+                tracing::warn!(site = %std::panic::Location::caller(), elapsed_ms = elapsed.as_millis(), "EXEC_SLOW_SAVE");
+            }
+            let site = std::panic::Location::caller();
+            execution_timing::record(|timings| timings.saved(site, elapsed));
             if let Err(e) = result {
                 state.persistence_error = Some(format!("执行状态保存失败，禁止报单: {e}"));
                 anyhow::bail!("{}", state.persistence_error.as_ref().unwrap());
@@ -1878,6 +1884,15 @@ impl ExecutionEngine {
         });
         (exchange, commission)
     }
+    pub fn publish_energy_bar(&self, bar: Arc<crate::storage::energy_regime::BarObservation>) {
+        if let Ok(mut bars) = self.energy_bars.write() {
+            if bars.first().is_none_or(|current| current.bar_end < bar.bar_end) {
+                bars.insert(0, bar);
+                bars.truncate(2);
+            }
+        }
+    }
+
     /// Filter outside the execution lock. Includes triggered orders that never filled.
     pub async fn triggers_since(&self, since: &str) -> Vec<ConditionOrder> {
         let orders = self.state.lock().await.conditions.0.clone();
@@ -2789,10 +2804,7 @@ impl ExecutionEngine {
     ) -> Result<ReconcileEvents> {
         let fallback_config = self.get_config().await;
         let identity = self.identity.read().await.clone();
-        let lock_started = Instant::now();
         let mut guard = self.state.lock().await;
-        execution_timing::record(|timings| timings.state_lock_wait += lock_started.elapsed());
-        let _state_lock_hold = execution_timing::StateLockHold::start();
 
         let was_ready_connected = guard.broker_ready && guard.broker_connected;
         let old_entry_funds = guard.entry_funds.clone();
@@ -3760,7 +3772,7 @@ impl ExecutionEngine {
     /// （它们仍可能被 `drive` 重报）；但声明了 `terminal_rejections` 的策略
     /// （P3/P4/B5 等）拒单就是终态，残留授权不得再把旧合约重新拉进订阅，否则
     /// 旧合约 Tick 会与同品种新主力共用一个主连别名（2026-12-18 串台误撤）。
-    pub(super) fn condition_wants_quotes(&self, o: &ConditionOrder, authorized: bool) -> bool {
+    pub(super) fn condition_wants_quotes(registry: &StrategyRegistry, o: &ConditionOrder, authorized: bool) -> bool {
         if !o.state.is_terminal() {
             return true;
         }
@@ -3768,7 +3780,7 @@ impl ExecutionEngine {
             return false;
         }
         !o.frozen.as_ref().is_some_and(|f| {
-            self.registry
+            registry
                 .shared_strategy(&f.definition)
                 .is_ok_and(|strategy| strategy.entry_constraints().terminal_rejections)
         })
@@ -3776,7 +3788,7 @@ impl ExecutionEngine {
 
     pub async fn requested_contracts(&self) -> Vec<String> {
         let s = self.state.lock().await;
-        let contracts = self.primary_contracts(&s)
+        let contracts = Self::primary_contracts(&self.registry, &s)
             .chain(s.shadow_contracts())
             .collect::<std::collections::BTreeSet<_>>()
             .into_iter()
@@ -3784,11 +3796,11 @@ impl ExecutionEngine {
         contracts
     }
 
-    fn primary_contracts<'a>(&'a self, s: &'a ExecutionState) -> impl Iterator<Item = String> + 'a {
+    fn primary_contracts<'a>(registry: &'a StrategyRegistry, s: &'a ExecutionState) -> impl Iterator<Item = String> + 'a {
         s.conditions
             .values()
             // A terminal condition never trades again; see `condition_wants_quotes`.
-            .filter(move |o| self.condition_wants_quotes(o, s.authorized_entries.contains(&o.id)))
+            .filter(move |o| Self::condition_wants_quotes(registry, o, s.authorized_entries.contains(&o.id)))
             .map(|o| o.instrument_id.clone())
             .chain(
                 s.positions
@@ -3827,11 +3839,15 @@ impl ExecutionEngine {
 
     pub async fn contract_symbol_map(&self) -> HashMap<String, String> {
         let s = self.state.lock().await;
+        Self::contract_map_locked(&self.registry, &s)
+    }
+
+    fn contract_map_locked(registry: &StrategyRegistry, s: &ExecutionState) -> HashMap<String, String> {
         let mut map = HashMap::new();
         for o in s
             .conditions
             .values()
-            .filter(|o| self.condition_wants_quotes(o, s.authorized_entries.contains(&o.id)))
+            .filter(|o| Self::condition_wants_quotes(registry, o, s.authorized_entries.contains(&o.id)))
         {
             if !o.instrument_id.is_empty() && !o.symbol.is_empty() {
                 map.insert(o.instrument_id.to_uppercase(), o.symbol.to_uppercase());
@@ -3874,7 +3890,7 @@ impl ExecutionEngine {
                 );
                 let expires = o.frozen
                     .as_ref()
-                    .is_none_or(|f| f.definition.strategy_id == N_STRATEGY)
+                    .is_none_or(|f| f.definition.uses_n_entry())
                     && waited > o.max_wait_bars;
                 if waited != o.bars_waited || expires {
                     updates.push((key.clone(), waited, expires));
@@ -3906,7 +3922,7 @@ impl ExecutionEngine {
         let s = self.state.lock().await;
         s.conditions
             .values()
-            .filter(|o| self.condition_wants_quotes(o, s.authorized_entries.contains(&o.id)))
+            .filter(|o| Self::condition_wants_quotes(&self.registry, o, s.authorized_entries.contains(&o.id)))
             .map(|o| o.symbol.clone())
             .chain(
                 s.positions
@@ -4015,6 +4031,9 @@ impl ExecutionEngine {
     /// exchange is closed. It does not make cached books tradable, clear event
     /// gaps, release latched exits, or clear broker/persistence/strategy errors.
     pub async fn market_recovered(&self) -> bool {
+        if !self.state.needs_recovery() {
+            return false;
+        }
         let mut s = self.state.lock().await;
         if s.finish_shadow_gaps(self.now_utc().timestamp()) {
             if let Err(error) = self.save(&mut s) {
@@ -4113,10 +4132,7 @@ impl ExecutionEngine {
         execution_timing::record(|t| t.identity_wait += identity_started.elapsed());
         let mut next = 0usize;
         while next < events.len() {
-            let lock_wait = Instant::now();
             let mut state = self.state.lock().await;
-            execution_timing::record(|timings| timings.state_lock_wait += lock_wait.elapsed());
-            let state_lock_hold = execution_timing::StateLockHold::start();
             let cpu = execution_timing::thread_cpu();
             let slice_started = Instant::now();
             let mut processed = 0usize;
@@ -4145,7 +4161,6 @@ impl ExecutionEngine {
                             timings.flush_quotes += flush_started.elapsed()
                         });
                     }
-                    drop(state_lock_hold);
                     return Err(error);
                 }
                 next += 1;
@@ -4160,7 +4175,6 @@ impl ExecutionEngine {
                 self.save(&mut state)?;
                 execution_timing::record(|timings| timings.flush_quotes += flush_started.elapsed());
             }
-            drop(state_lock_hold);
             drop(state);
             if let Some(delta) = cpu.and_then(|start| execution_timing::thread_cpu()?.checked_sub(start)) {
                 execution_timing::record(|t| *t.slice_cpu.get_or_insert_default() += delta);
@@ -4197,10 +4211,7 @@ impl ExecutionEngine {
     ) -> Result<()> {
         let fallback_config = self.get_config().await;
         let identity = self.identity.read().await.clone();
-        let lock_started = Instant::now();
         let mut s = self.state.lock().await;
-        execution_timing::record(|timings| timings.state_lock_wait += lock_started.elapsed());
-        let _state_lock_hold = execution_timing::StateLockHold::start();
         self.observe_quotes_locked(&mut s, quotes, persist, None, &fallback_config, &identity)
     }
 
@@ -4391,6 +4402,24 @@ impl ExecutionEngine {
                     q.last <= cond.entry_price
                 };
                 if hit {
+                    if cond.frozen.as_ref().is_some_and(|f| f.definition.is_p4_v5()) {
+                        let ts = self.now_local().format("%Y-%m-%d %H:%M:%S").to_string();
+                        let bar = self.energy_bars.read().ok().and_then(|bars| {
+                            bars.iter().find(|b| b.bar_end < ts && b.snapshot.observed_at < ts).cloned()
+                        });
+                        let (reason, values) = crate::storage::energy_regime::entry_filter(
+                            bar.as_deref(), &ts, &cond.symbol, &cond.direction,
+                        );
+                        let order = s.conditions.get_mut(&cond.id).unwrap();
+                        order.trigger_ts = Some(ts);
+                        let frozen = Arc::make_mut(order.frozen.as_mut().unwrap());
+                        frozen.plan.evidence["energy_v2"] = values.clone();
+                        if let Some(reason) = reason {
+                            self.reject_strategy_entry(s, &cond.id, reason)["values"] = values;
+                            must_persist = true;
+                            continue;
+                        }
+                    }
                     if constraints.one_per_symbol {
                         match self.portfolio_decision(s, &cond, self.now_utc().timestamp()) {
                             EntryDecision::Allow => {}
@@ -4753,7 +4782,7 @@ impl ExecutionEngine {
                     .get(&d.revision)
                     .unwrap_or(&serde_json::Value::Null),
             ))
-        } else if pos.origin.strategy_id == p4::ID {
+        } else if pos.origin.strategy_id == p4::ID && definition.is_none_or(|d| !d.is_p4_v5()) {
             Some(p4::protection_reason_at(
                 pos,
                 pos.current_stop_price,
@@ -4844,10 +4873,7 @@ impl ExecutionEngine {
         let auction_frozen = Self::auction_frozen(&self.now_local());
         // 检查点 ③ 的快照：发单/重试前最后一道闸，O(1) 集合查找。
         let route_blocks = self.route_entry_blocks.read().await.clone();
-        let lock_started = Instant::now();
         let mut s = self.state.lock().await;
-        execution_timing::record(|timings| timings.state_lock_wait += lock_started.elapsed());
-        let state_lock_hold = execution_timing::StateLockHold::start();
         let cfg = s.active_config.as_ref().unwrap_or(&cfg).clone();
         let state = &mut *s;
         // 保护价开关读取**当前**配置而不是建仓时的冻结快照：
@@ -5034,7 +5060,6 @@ impl ExecutionEngine {
             .min_by_key(|(_, o)| (o.reason.is_none(), o.action_at))
             .map(|(r, _)| r.clone());
         if !s.broker_ready || s.error.is_some() {
-            drop(state_lock_hold);
             drop(s);
             return if let Some(reference) = cancel {
                 self.request_cancel(reference, now).await
@@ -5507,7 +5532,6 @@ impl ExecutionEngine {
                 if entry_state_changed {
                     self.save(&mut s)?;
                 }
-                drop(state_lock_hold);
                 drop(s);
                 return self.request_cancel(reference, now).await;
             }
@@ -5583,17 +5607,13 @@ impl ExecutionEngine {
         }
         s.last_action_at = now;
         self.save(&mut s)?;
-        drop(state_lock_hold);
         drop(s);
         let broker_started = Instant::now();
         #[cfg(test)]
         tests::shadow_r0::request();
         let result = self.client.insert_order(&req).await;
         execution_timing::record(|timings| timings.broker_requests += broker_started.elapsed());
-        let lock_started = Instant::now();
         let mut s = self.state.lock().await;
-        execution_timing::record(|timings| timings.state_lock_wait += lock_started.elapsed());
-        let _state_lock_hold = execution_timing::StateLockHold::start();
         let order = s.orders.get_mut(&r).unwrap();
         if order.phase == OrderPhase::Unknown {
             match result {
@@ -5684,8 +5704,11 @@ impl ExecutionEngine {
             return self.save(&mut s);
         }
         let mut expired = Vec::new();
-        for o in s.conditions.values_mut().filter(|o| {
+        // The store and published snapshots share this map. Even a no-op
+        // values_mut() would copy every archived condition and invalidate routing.
+        let updates = s.conditions.iter().filter(|(_, o)| {
             o.symbol == symbol
+                && (bar_ts > o.warning_bar_ts.as_str() || o.bars_waited > o.max_wait_bars)
                 && !matches!(
                     o.state,
                     ConditionState::Filled
@@ -5696,7 +5719,9 @@ impl ExecutionEngine {
                         | ConditionState::Invalidated
                         | ConditionState::Rejected
                 )
-        }) {
+        }).map(|(key, _)| key.clone()).collect::<Vec<_>>();
+        for key in updates {
+            let o = s.conditions.get_mut(&key).unwrap();
             if bar_ts > o.warning_bar_ts.as_str() {
                 o.bars_waited += 1;
             }

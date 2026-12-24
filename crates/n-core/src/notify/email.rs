@@ -532,6 +532,18 @@ pub fn format_price_compact(p: f64) -> String {
     }
 }
 
+/// 邮件标题前缀已包含【实盘开仓】/【实盘平仓】，去掉实例名开头重复的“实盘账户”。
+pub fn format_instance_title(name: &str) -> String {
+    let trimmed = name.trim();
+    let stripped = trimmed
+        .strip_prefix("实盘账户")
+        .map(|s| {
+            s.trim_start_matches(|c: char| c.is_whitespace() || c == '·' || c == '-' || c == '_')
+        })
+        .unwrap_or(trimmed);
+    stripped.trim().to_string()
+}
+
 fn fmt_account_section(account: Option<&crate::trader::TraderAccount>) -> String {
     if let Some(acc) = account {
         let margin_ratio = if acc.balance > 0.0 {
@@ -571,13 +583,15 @@ pub fn trade_open_email_payload(n: &LiveTradeOpenNotice) -> (String, String) {
     let symbol_title = format_symbol_title(&n.symbol, &n.instrument_id);
     let symbol_display = format_symbol_display(&n.symbol, &n.instrument_id);
     let price_str = format_price_compact(n.fill_price);
-    let inst_suffix = if n.instance_name.is_empty() {
+    let inst_title = format_instance_title(&n.instance_name);
+    let inst_suffix = if inst_title.is_empty() {
         String::new()
     } else {
-        format!(" · {}", n.instance_name)
+        format!(" · {inst_title}")
     };
+    // 标题避免使用 @数字，防止 QQ 邮箱客户端在列表视图中过滤丢弃成交价。
     let subject = format!(
-        "【实盘开仓】{} {}{}手 @{}{}{}",
+        "【实盘开仓】{} {}{}手 开{}{}{}",
         symbol_title, dir, n.volume, price_str, stop_str, inst_suffix
     );
 
@@ -674,6 +688,7 @@ pub fn trade_open_email_payload(n: &LiveTradeOpenNotice) -> (String, String) {
 }
 
 pub fn trade_close_email_payload(n: &LiveTradeCloseNotice) -> (String, String) {
+    let dir = if n.direction == "up" { "多" } else { "空" };
     let reason_short = format_exit_reason_short(&n.exit_reason);
     let reason_full = format_exit_reason(&n.exit_reason);
     let symbol_title = format_symbol_title(&n.symbol, &n.instrument_id);
@@ -688,14 +703,21 @@ pub fn trade_close_email_payload(n: &LiveTradeCloseNotice) -> (String, String) {
     } else {
         format!("(-{}点)", format_price_compact(n.realized_pnl_pts.abs()))
     };
-    let inst_suffix = if n.instance_name.is_empty() {
+    let exit_price_str = format_price_compact(n.exit_price);
+    let price_span_str = if n.fill_price > 0.0 {
+        format!("{}→{}", format_price_compact(n.fill_price), exit_price_str)
+    } else {
+        format!("平{exit_price_str}")
+    };
+    let inst_title = format_instance_title(&n.instance_name);
+    let inst_suffix = if inst_title.is_empty() {
         String::new()
     } else {
-        format!(" · {}", n.instance_name)
+        format!(" · {inst_title}")
     };
     let subject = format!(
-        "【实盘平仓】{} {} {}{}{}",
-        symbol_title, reason_short, pnl_amt_str, pnl_pts_str, inst_suffix
+        "【实盘平仓】{} {} {} {} {}{}{}",
+        symbol_title, dir, reason_short, price_span_str, pnl_amt_str, pnl_pts_str, inst_suffix
     );
 
     let equity_str = if let Some(acc) = n.account.as_ref() {
@@ -1035,7 +1057,7 @@ mod tests {
         let (subject, body) = trade_open_email_payload(&notice);
         assert_eq!(
             subject,
-            "【实盘开仓】RB2505 多1手 @3520 止损-300元 · 默认实盘"
+            "【实盘开仓】RB2505 多1手 开3520 止损-300元 · 默认实盘"
         );
         assert!(body.starts_with("成交：买入做多 1手 @3520.00 | 止损 3490.00（-300元） | 目标 3580.00（+600元） | 权益: 100000.00元"));
         assert!(body.contains("交易标的：rb2505"));
@@ -1047,6 +1069,15 @@ mod tests {
         assert!(body.contains("动态权益：100000.00 元"));
         assert!(body.contains("可用资金：85000.00 元"));
         assert!(body.contains("占用保证金：15000.00 元（保证金占用率 15.0%）"));
+
+        let mut p3_notice = notice.clone();
+        p3_notice.instance_name = "实盘账户P3策略".into();
+        let (p3_subject, p3_body) = trade_open_email_payload(&p3_notice);
+        assert_eq!(
+            p3_subject,
+            "【实盘开仓】RB2505 多1手 开3520 止损-300元 · P3策略"
+        );
+        assert!(p3_body.contains("交易实例：实盘账户P3策略（default）"));
     }
 
     #[test]
@@ -1085,7 +1116,7 @@ mod tests {
         let (subject, body) = trade_close_email_payload(&notice);
         assert_eq!(
             subject,
-            "【实盘平仓】RB2505 目标止盈 +550元(+55点) · 默认实盘"
+            "【实盘平仓】RB2505 多 目标止盈 3500→3555 +550元(+55点) · 默认实盘"
         );
         assert!(body.starts_with("平仓：目标止盈 1手 @3555.00（入场 3500.00） | 实际盈亏: +550.00元 (+55.00点, +1.10R) | 权益: 100550.00元"));
         assert!(body.contains("平仓原因：目标止盈 (Target 1.0R)"));
@@ -1132,7 +1163,7 @@ mod tests {
         let (subject, body) = trade_close_email_payload(&notice);
         assert_eq!(
             subject,
-            "【实盘平仓】V2701 5K不及预期 -25元(-5点) · 默认实盘"
+            "【实盘平仓】V2701 多 5K不及预期 4796→4791 -25元(-5点) · 默认实盘"
         );
         assert!(body.starts_with("平仓：5K不及预期 1手 @4791.00（入场 4796.00） | 实际盈亏: -25.00元 (-5.00点, -0.35R) | 权益: 60817.72元"));
         assert!(body.contains("交易标的：V0（v2701）"));
@@ -1142,5 +1173,32 @@ mod tests {
         assert!(body.contains("平仓滑点：0.00 点（合 0.00 元，完全吻合委托价）"));
         assert!(body.contains("走势5根K线未走出利润，系统主动保护性平仓离场，规避反向风险"));
         assert!(body.contains("动态权益：60817.72 元"));
+
+        let mut p3_notice = notice.clone();
+        p3_notice.instance_name = "实盘账户P3策略".into();
+        let (p3_subject, p3_body) = trade_close_email_payload(&p3_notice);
+        assert_eq!(
+            p3_subject,
+            "【实盘平仓】V2701 多 5K不及预期 4796→4791 -25元(-5点) · P3策略"
+        );
+        assert!(p3_body.contains("交易实例：实盘账户P3策略（default）"));
+
+        let mut short_notice = p3_notice.clone();
+        short_notice.direction = "down".into();
+        let (short_subject, _) = trade_close_email_payload(&short_notice);
+        assert_eq!(
+            short_subject,
+            "【实盘平仓】V2701 空 5K不及预期 4796→4791 -25元(-5点) · P3策略"
+        );
+    }
+
+    #[test]
+    fn test_format_instance_title_strips_redundant_prefix() {
+        assert_eq!(format_instance_title("实盘账户P3策略"), "P3策略");
+        assert_eq!(format_instance_title("实盘账户-P3策略"), "P3策略");
+        assert_eq!(format_instance_title("实盘账户 P3策略"), "P3策略");
+        assert_eq!(format_instance_title("实盘账户"), "");
+        assert_eq!(format_instance_title("默认实盘"), "默认实盘");
+        assert_eq!(format_instance_title(""), "");
     }
 }

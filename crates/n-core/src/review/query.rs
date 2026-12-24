@@ -342,7 +342,7 @@ pub(crate) fn selection(q: &ReviewQuery) -> (String, Vec<sea_orm::Value>) {
     };
     (format!("SELECT r.summary_json, e.snapshot_json, c.observation FROM review_current r
               LEFT JOIN continuation_live_v1 c USING(event_id,symbol,direction,warning_ts)
-              LEFT JOIN energy_regime_observations e USING(event_id,symbol,direction,warning_ts)
+              LEFT JOIN energy_warning_display_v2 e USING(event_id,symbol,direction,warning_ts)
               WHERE {} ORDER BY {null_order}{column_expr} {order},r.event_id DESC",conditions.join(" AND ")),values)
 }
 

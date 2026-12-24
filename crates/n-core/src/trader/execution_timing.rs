@@ -22,22 +22,10 @@ pub struct ExecutionTimings {
     pub broker_requests: Duration,
     pub save_count: u64,
     pub save_total: Duration,
+    /// Bounded per-cycle breakdown; the total also includes overflow sites.
+    pub save_sites: [Option<(&'static std::panic::Location<'static>, u64)>; 4],
     pub sqlite_write: Duration,
     pub sqlite_commit: Duration,
-}
-
-pub(super) struct StateLockHold(std::time::Instant);
-
-impl StateLockHold {
-    pub(super) fn start() -> Self {
-        Self(std::time::Instant::now())
-    }
-}
-
-impl Drop for StateLockHold {
-    fn drop(&mut self) {
-        record(|timings| timings.state_lock_hold += self.0.elapsed());
-    }
 }
 
 tokio::task_local! {
@@ -45,6 +33,28 @@ tokio::task_local! {
 }
 
 impl ExecutionTimings {
+    pub(super) fn saved(
+        &mut self,
+        site: &'static std::panic::Location<'static>,
+        elapsed: Duration,
+    ) {
+        self.save_count += 1;
+        self.save_total += elapsed;
+        for slot in &mut self.save_sites {
+            match slot {
+                Some((at, count)) if *at == site => {
+                    *count += 1;
+                    return;
+                }
+                None => {
+                    *slot = Some((site, 1));
+                    return;
+                }
+                _ => {}
+            }
+        }
+    }
+
     /// Collect nested execution timings for a single consumer cycle.
     pub async fn measure<F: Future>(operation: F) -> (F::Output, Self) {
         TIMINGS

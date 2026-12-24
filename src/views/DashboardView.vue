@@ -28,6 +28,7 @@ import {
   FolderPlus,
   GripVertical,
   LayoutColumns,
+  List,
   Lock,
   RotateClockwise,
   Settings,
@@ -45,9 +46,11 @@ import { confirmAction } from '../utils/confirm'
 import { notify } from '../utils/notify'
 import { reportPerformance } from '../utils/performanceLog'
 import { openSymbolContextMenu } from '../utils/symbolMenu'
+import { getSymbolSector, sortCodesBySector } from '../utils/sectors'
 import { usePlatform } from '../utils/platform'
 import ContinuationBadge from '../components/ContinuationBadge.vue'
 import EnergyRegimeBadge from '../components/EnergyRegimeBadge.vue'
+import EnergyEnvironmentPanel from '../components/EnergyEnvironmentPanel.vue'
 import { isV3MidFavorable, qualityText } from '../utils/signalQuality'
 import ReorderToggle from '../components/ReorderToggle.vue'
 import type { EnergyBarObservation, GroupRow, MarketSnapshot, PatternEvent, PrecloseCandidate, PrecloseSignal, SingleBarEvent, SymbolRow } from '../types'
@@ -313,15 +316,79 @@ function openChart(row: WatchRow) {
   router.push({ name: 'chart', params: { symbol: row.symbol.code } })
 }
 
-function rowProps(row: WatchRow): Record<string, unknown> {
+interface SectorHeaderRow {
+  __kind: 'sector-header'
+  key: string
+  label: string
+  color: string
+  count: number
+  isFirst: boolean
+}
+type TableRow = WatchRow | SectorHeaderRow
+function isSectorHeader(row: TableRow): row is SectorHeaderRow {
+  return '__kind' in row && row.__kind === 'sector-header'
+}
+
+const tableRows = computed<TableRow[]>(() => {
+  const list = rows.value
+  const out: TableRow[] = []
+  let i = 0
+  while (i < list.length) {
+    const sector = getSymbolSector(list[i].symbol.code)
+    let j = i + 1
+    while (j < list.length && getSymbolSector(list[j].symbol.code).id === sector.id) {
+      j++
+    }
+    out.push({
+      __kind: 'sector-header',
+      key: `__sector__:${sector.id}:${i}`,
+      label: sector.label,
+      color: sector.color,
+      count: j - i,
+      isFirst: i === 0,
+    })
+    for (let k = i; k < j; k++) out.push(list[k])
+    i = j
+  }
+  return out
+})
+
+const sectorBoundaryInfo = computed(() => {
+  const ends = new Set<string>()
+  const list = rows.value
+  for (let i = 0; i < list.length; i++) {
+    const code = list[i].symbol.code
+    const cur = getSymbolSector(code).id
+    if (i < list.length - 1 && getSymbolSector(list[i + 1].symbol.code).id !== cur) {
+      ends.add(code)
+    }
+  }
+  return { ends }
+})
+
+function rowProps(row: TableRow): Record<string, unknown> {
+  if (isSectorHeader(row)) {
+    return {
+      style: `--sector-color: ${row.color};`,
+      class: ['sector-header-row', { 'is-first-sector': row.isFirst }],
+      'data-sector-key': row.key,
+    }
+  }
+  const code = row.symbol.code
+  const sector = getSymbolSector(code)
+  const { ends } = sectorBoundaryInfo.value
   return {
-    style: `cursor: ${!tableReorderEnabled.value ? 'pointer' : listDragging.value ? 'grabbing' : 'grab'}`,
+    style: `cursor: ${!tableReorderEnabled.value ? 'pointer' : listDragging.value ? 'grabbing' : 'grab'}; --sector-color: ${sector.color};`,
     class: [
       row.flash ? (row.flash === 'up' ? 'row-flash-up' : 'row-flash-down') : '',
       row.symbol.is_followed ? 'row-followed' : '',
-      { 'insert-before': listDragging.value && insertBeforeCode.value === row.symbol.code },
+      {
+        'insert-before': listDragging.value && insertBeforeCode.value === code,
+        'sector-block-end': ends.has(code),
+      },
     ],
-    'data-code': row.symbol.code,
+    'data-code': code,
+    'data-sector': sector.label,
     onClick: () => {
       // 移动端/手机仿真模式：非拖拽模式下单触直接进K线图；拖拽开启时禁止跳转避免误触
       if (isMobile.value) {
@@ -375,6 +442,16 @@ function setupTableSortable() {
  * 拖拽移动判定：与K线页左侧列表同一套「光标在目标行上半 → 插到该行之前；
  * 下半 → 插到该行之后」规则，蓝线提示与实际落点完全一致。
  */
+function nextDataCode(el: Element | null | undefined): string | null {
+  let cur: Element | null | undefined = el
+  while (cur) {
+    const code = cur.getAttribute?.('data-code')
+    if (code) return code
+    cur = cur.nextElementSibling
+  }
+  return null
+}
+
 function onTableMove(evt: {
   related: HTMLElement | null
   relatedRect: { top: number; bottom: number; height: number } | null
@@ -384,10 +461,9 @@ function onTableMove(evt: {
   const related = evt.related as HTMLElement | null
   const isRow = !!related?.closest?.('tr[data-code]')
   if (!isRow || !related) {
-    // 目标是表格体本身（末尾空区域）：按默认逻辑插到末尾
+    // 经过板块标题行或末尾空白区域：跳过标题行找到下一个数据行作为蓝线边界
     const boundary = evt.willInsertAfter ? related?.nextElementSibling : related
-    insertBeforeCode.value =
-      (boundary as HTMLElement | null)?.getAttribute('data-code') ?? null
+    insertBeforeCode.value = nextDataCode(boundary)
     return true
   }
   const rect =
@@ -395,10 +471,8 @@ function onTableMove(evt: {
     (related.getBoundingClientRect() as { top: number; bottom: number; height: number })
   const mouseY = (evt.originalEvent as MouseEvent | null)?.clientY ?? rect.top + rect.height / 2
   const after = mouseY > rect.top + rect.height / 2
-  // 插入 related 之后时，边界是 related 的下一行；插入之前时，边界就是 related
   const boundary = after ? related.nextElementSibling : related
-  insertBeforeCode.value =
-    (boundary as HTMLElement | null)?.getAttribute('data-code') ?? null
+  insertBeforeCode.value = nextDataCode(boundary)
   return after ? 1 : -1
 }
 
@@ -416,20 +490,20 @@ async function persistTableOrder() {
     .map((tr) => tr.dataset.code)
     .filter((c): c is string => c != null)
   const currentCodes = rows.value.map((r) => r.symbol.code)
-  // 关键：Sortable 已直接移动了 DOM，Vue 并不知道。先把 tbody 恢复成 Vue 当前
-  // 渲染的顺序，随后 Vue 再基于新的数据顺序自己完成重排；否则 Vue 的 keyed diff
-  // 会拿“被手动移动过的 DOM”对比，产生重复/丢失的行。顺带做防御性去重。
-  const trsByCode = new Map<string, HTMLElement>()
-  for (const tr of [...tbody.querySelectorAll<HTMLElement>('tr[data-code]')]) {
-    const code = tr.dataset.code ?? ''
-    if (trsByCode.has(code)) {
+  // 关键：Sortable 已直接移动了 DOM，Vue 并不知道。先把 tbody（含板块标题行）
+  // 恢复成 Vue 当前渲染的顺序，随后 Vue 再基于新的数据顺序自己完成重排。
+  const trsByKey = new Map<string, HTMLElement>()
+  for (const tr of [...tbody.querySelectorAll<HTMLElement>('tr[data-code], tr[data-sector-key]')]) {
+    const key = tr.dataset.code ?? tr.dataset.sectorKey ?? ''
+    if (!key || trsByKey.has(key)) {
       tr.remove()
     } else {
-      trsByCode.set(code, tr)
+      trsByKey.set(key, tr)
     }
   }
-  for (const code of currentCodes) {
-    const tr = trsByCode.get(code)
+  for (const row of tableRows.value) {
+    const key = isSectorHeader(row) ? row.key : row.symbol.code
+    const tr = trsByKey.get(key)
     if (tr) tbody.appendChild(tr)
   }
   // 防御：codes 必须是当前行的完整排列（无重复、无缺失），否则回滚为服务端顺序
@@ -459,6 +533,107 @@ async function persistTableOrder() {
   } catch (err) {
     notify.error(String(err))
     await loadAll() // 落库失败则回滚为服务端顺序
+  }
+}
+
+const SECTOR_UNDO_KEY = 'ntrend_sector_sort_undo_v1'
+function loadSectorUndoMap(): Record<string, string[]> {
+  try {
+    const raw = localStorage.getItem(SECTOR_UNDO_KEY)
+    if (!raw) return {}
+    const parsed = JSON.parse(raw)
+    return parsed && typeof parsed === 'object' ? parsed : {}
+  } catch {
+    return {}
+  }
+}
+function saveSectorUndoMap(map: Record<string, string[]>) {
+  try {
+    localStorage.setItem(SECTOR_UNDO_KEY, JSON.stringify(map))
+  } catch {
+    // 忽略受限环境写入失败
+  }
+}
+
+const sectorUndoMap = ref<Record<string, string[]>>(loadSectorUndoMap())
+const sectorSorting = ref(false)
+const sectorOrderScope = computed(() =>
+  groupsStore.selectedId == null ? 'all' : `group:${groupsStore.selectedId}`,
+)
+const canUndoSectorSort = computed(() => {
+  const saved = sectorUndoMap.value[sectorOrderScope.value]
+  if (!saved || saved.length !== rows.value.length || saved.length < 2) return false
+  const currentSet = new Set(rows.value.map((r) => r.symbol.code))
+  return saved.every((c) => currentSet.has(c))
+})
+
+async function persistRowOrder(codes: string[]): Promise<boolean> {
+  const byCode = new Map(rows.value.map((r) => [r.symbol.code, r]))
+  const next = codes.map((c) => byCode.get(c)).filter((r): r is WatchRow => r != null)
+  if (next.length !== rows.value.length) return false
+  rows.value = next
+  const groupId = groupsStore.selectedId
+  try {
+    if (groupId != null) {
+      await api.reorderGroupSymbols(groupId, codes)
+    } else {
+      await api.reorderSymbols(codes)
+    }
+    groupsStore.bumpRevision()
+    return true
+  } catch (err) {
+    notify.error(String(err))
+    await loadAll()
+    return false
+  }
+}
+
+async function applySectorSort() {
+  if (sectorSorting.value || rows.value.length < 2) return
+  const currentCodes = rows.value.map((r) => r.symbol.code)
+  const sortedCodes = sortCodesBySector(currentCodes)
+  if (sortedCodes.every((c, i) => c === currentCodes[i])) {
+    message?.info?.('当前已按板块顺序排列')
+    return
+  }
+  const scope = sectorOrderScope.value
+  const prevSnapshot = sectorUndoMap.value[scope]
+  const nextMap = { ...sectorUndoMap.value, [scope]: currentCodes }
+  sectorUndoMap.value = nextMap
+  saveSectorUndoMap(nextMap)
+  sectorSorting.value = true
+  try {
+    const ok = await persistRowOrder(sortedCodes)
+    if (!ok) {
+      const rollback = { ...sectorUndoMap.value }
+      if (prevSnapshot) rollback[scope] = prevSnapshot
+      else delete rollback[scope]
+      sectorUndoMap.value = rollback
+      saveSectorUndoMap(rollback)
+      return
+    }
+    message?.success?.('已按板块整理，可继续自由拖拽或点击「撤销整理」恢复')
+  } finally {
+    sectorSorting.value = false
+  }
+}
+
+async function undoSectorSort() {
+  if (sectorSorting.value || !canUndoSectorSort.value) return
+  const scope = sectorOrderScope.value
+  const savedCodes = sectorUndoMap.value[scope]
+  if (!savedCodes) return
+  sectorSorting.value = true
+  try {
+    const ok = await persistRowOrder([...savedCodes])
+    if (!ok) return
+    const nextMap = { ...sectorUndoMap.value }
+    delete nextMap[scope]
+    sectorUndoMap.value = nextMap
+    saveSectorUndoMap(nextMap)
+    message?.success?.('已恢复整理前的顺序')
+  } finally {
+    sectorSorting.value = false
   }
 }
 
@@ -876,6 +1051,36 @@ const continuationColumn: DataTableColumn<WatchRow> = {
   render: (r) => r.signal ? h(ContinuationBadge, { snapshot: r.signal.continuation }) : '—',
 }
 
+const energyLegacyColumn: DataTableColumn<WatchRow> = {
+  title: '反转震荡',
+  key: 'energy_legacy',
+  width: 86,
+  align: 'center',
+  render: (r) => r.signal
+    ? h(EnergyRegimeBadge, { symbol: r.signal.symbol, direction: r.signal.direction, snapshot: r.signal.energy_regime, mode: 'legacy' })
+    : '—',
+}
+
+const energyErColumn: DataTableColumn<WatchRow> = {
+  title: 'ER23',
+  key: 'energy_er',
+  width: 96,
+  align: 'center',
+  render: (r) => r.signal
+    ? h(EnergyRegimeBadge, { symbol: r.signal.symbol, direction: r.signal.direction, snapshot: r.signal.energy_regime, mode: 'er' })
+    : '—',
+}
+
+const energyPeerColumn: DataTableColumn<WatchRow> = {
+  title: '板块方向',
+  key: 'energy_peer',
+  width: 98,
+  align: 'center',
+  render: (r) => r.signal
+    ? h(EnergyRegimeBadge, { symbol: r.signal.symbol, direction: r.signal.direction, snapshot: r.signal.energy_regime, mode: 'peer' })
+    : '—',
+}
+
 const energyColumn: DataTableColumn<WatchRow> = {
   title: '预警环境',
   key: 'energy',
@@ -890,12 +1095,14 @@ const columns: DataTableColumns<WatchRow> = [
   {
     title: '代码',
     key: 'code',
-    width: 96,
-    render: (r) =>
-      h('div', { class: 'cell-code-wrap' }, [
+    width: 100,
+    render: (r) => {
+      const sector = getSymbolSector(r.symbol.code)
+      return h('div', { class: 'cell-code-wrap', title: `板块：${sector.label}` }, [
         r.symbol.is_followed ? h(Star, { class: 'cell-star-icon' }) : null,
         h('span', { class: 'cell-code' }, r.symbol.code),
-      ]),
+      ])
+    },
   },
   {
     title: '名称',
@@ -1010,27 +1217,6 @@ const columns: DataTableColumns<WatchRow> = [
     },
   },
   {
-    title: '入场价',
-    key: 'entry',
-    width: 84,
-    align: 'right',
-    render: (r) => h('span', { class: 'cell-num' }, fmt(r.signal?.entry, 1)),
-  },
-  {
-    title: '止损价',
-    key: 'stop',
-    width: 84,
-    align: 'right',
-    render: (r) => h('span', { class: 'cell-num' }, fmt(r.signal?.stop, 1)),
-  },
-  {
-    title: '目标价',
-    key: 'target',
-    width: 84,
-    align: 'right',
-    render: (r) => h('span', { class: 'cell-num' }, fmt(r.signal?.target, 1)),
-  },
-  {
     title: '评分',
     key: 'score',
     width: 114,
@@ -1046,7 +1232,9 @@ const columns: DataTableColumns<WatchRow> = [
         : h('span', { class:'cell-empty' }, '—')
       // placeholder,
   },
-  energyColumn,
+  energyLegacyColumn,
+  energyErColumn,
+  energyPeerColumn,
   continuationColumn,
   {
     title: '启用',
@@ -1358,8 +1546,9 @@ const mobileColumnDefs: Record<MobileColumnKey, DataTableColumn<WatchRow>> = {
     key: 'symbol_info',
     minWidth: 80,
     width: 88,
-    render: (r) =>
-      h('div', { class: 'mobile-sym-cell' }, [
+    render: (r) => {
+      const sector = getSymbolSector(r.symbol.code)
+      return h('div', { class: 'mobile-sym-cell', title: `板块：${sector.label}` }, [
         h('div', { class: 'mobile-sym-name-row' }, [
           r.symbol.is_followed ? h(Star, { class: 'cell-star-icon mobile-star' }) : null,
           h(
@@ -1369,7 +1558,8 @@ const mobileColumnDefs: Record<MobileColumnKey, DataTableColumn<WatchRow>> = {
           ),
         ]),
         h('span', { class: 'mobile-sym-code' }, r.symbol.code),
-      ]),
+      ])
+    },
   },
   latest: {
     title: '最新价',
@@ -1469,8 +1659,29 @@ const mobileTableScrollX = computed(() => {
   return mobileColumns.value.reduce((acc, col) => acc + (Number(col.width) || 75), 0)
 })
 
-const displayColumns = computed<DataTableColumns<WatchRow>>(() => {
-  return isMobile.value ? mobileColumns.value : columns
+const displayColumns = computed<DataTableColumns<TableRow>>(() => {
+  const base = isMobile.value ? mobileColumns.value : columns
+  const span = base.length
+  return base.map((col, idx) => {
+    const origRender = 'render' in col ? col.render : undefined
+    return {
+      ...col,
+      ...(idx === 0
+        ? { colSpan: (row: TableRow) => (isSectorHeader(row) ? span : 1) }
+        : {}),
+      render: (row: TableRow, rowIndex: number) => {
+        if (isSectorHeader(row)) {
+          if (idx !== 0) return null
+          return h('div', { class: 'sector-header-cell' }, [
+            h('span', { class: 'sector-header-dot', style: { backgroundColor: row.color } }),
+            h('span', { class: 'sector-header-title', style: { color: row.color } }, row.label),
+            h('span', { class: 'sector-header-count' }, `${row.count}`),
+          ])
+        }
+        return origRender ? origRender(row, rowIndex) : null
+      },
+    } as DataTableColumn<TableRow>
+  })
 })
 </script>
 
@@ -1575,22 +1786,7 @@ const displayColumns = computed<DataTableColumns<WatchRow>>(() => {
         </div>
       </n-popover>
     </div>
-    <div class="energy-strip">
-      <strong>能化环境 · 15 分钟</strong>
-      <template v-if="latestEnergy">
-        <time>{{ latestEnergy.bar_end.slice(0, 16) }} 收盘</time>
-        <EnergyRegimeBadge :snapshot="latestEnergy.snapshot" />
-        <span v-if="latestEnergy.snapshot.efficiency != null">
-          路径效率 {{ (latestEnergy.snapshot.efficiency * 100).toFixed(2) }}%
-        </span>
-        <span v-if="latestEnergy.snapshot.reversed != null">
-          {{ latestEnergy.snapshot.reversed ? '两次开盘反向' : '两次开盘未反向' }}
-        </span>
-        <span v-if="latestEnergy.snapshot.reason">{{ latestEnergy.snapshot.reason }}</span>
-      </template>
-      <span v-else-if="!energyError">等待首次收盘记录</span>
-      <span v-if="energyError">更新失败</span>
-    </div>
+    <EnergyEnvironmentPanel :observation="latestEnergy" :error="energyError" />
     <div class="group-bar">
       <n-tabs
         :value="groupsStore.selectedId == null ? 'all' : String(groupsStore.selectedId)"
@@ -1605,35 +1801,94 @@ const displayColumns = computed<DataTableColumns<WatchRow>>(() => {
         </template>
       </n-tabs>
       <div v-if="!isMobile" class="group-actions-desktop">
-        <n-space align="center" :size="8">
+        <span class="group-hint">双击行打开K线图</span>
+        <span class="group-divider" />
+        <div class="group-btn-cluster">
           <ReorderToggle
             v-model="tableReorderEnabled"
             title="拖拽排序开关；开启后可拖动表格行排序"
           />
-          <n-text depth="3" style="font-size: 12px">双击行打开K线图</n-text>
-          <n-button size="small" type="primary" ghost @click="openCreateGroup">
+          <n-button
+            size="small"
+            class="gb-btn"
+            :loading="sectorSorting"
+            :disabled="rows.length < 2"
+            title="按板块将当前视图排整齐（自动保留原序可撤销），整理后仍可自由拖拽"
+            @click="applySectorSort"
+          >
             <template #icon>
-              <n-icon :component="FolderPlus" />
+              <n-icon :component="List" :size="14" />
+            </template>
+            按板块整理
+          </n-button>
+          <n-button
+            v-if="canUndoSectorSort"
+            size="small"
+            class="gb-btn gb-btn-muted"
+            :loading="sectorSorting"
+            title="恢复最近一次「按板块整理」前的顺序"
+            @click="undoSectorSort"
+          >
+            <template #icon>
+              <n-icon :component="RotateClockwise" :size="14" />
+            </template>
+            撤销整理
+          </n-button>
+        </div>
+        <span class="group-divider" />
+        <div class="group-btn-cluster">
+          <n-button size="small" class="gb-btn gb-btn-primary" @click="openCreateGroup">
+            <template #icon>
+              <n-icon :component="FolderPlus" :size="14" />
             </template>
             新建分组
           </n-button>
           <n-button
             size="small"
+            class="gb-btn"
             :disabled="!groupsStore.groups.length"
             @click="openManageGroup"
           >
             <template #icon>
-              <n-icon :component="Settings" />
+              <n-icon :component="Settings" :size="14" />
             </template>
             管理分组
           </n-button>
-        </n-space>
+        </div>
       </div>
       <div v-else class="group-actions-mobile">
         <ReorderToggle
           v-model="tableReorderEnabled"
           title="拖拽排序开关；开启后可拖动表格行排序"
         />
+        <n-button
+          size="tiny"
+          quaternary
+          circle
+          :loading="sectorSorting"
+          :disabled="rows.length < 2"
+          title="按板块整理当前视图"
+          class="mobile-grp-btn"
+          @click="applySectorSort"
+        >
+          <template #icon>
+            <n-icon :component="List" size="16" />
+          </template>
+        </n-button>
+        <n-button
+          v-if="canUndoSectorSort"
+          size="tiny"
+          quaternary
+          circle
+          :loading="sectorSorting"
+          title="撤销整理，恢复原序"
+          class="mobile-grp-btn"
+          @click="undoSectorSort"
+        >
+          <template #icon>
+            <n-icon :component="RotateClockwise" size="16" />
+          </template>
+        </n-button>
         <n-button
           size="tiny"
           quaternary
@@ -1681,10 +1936,10 @@ const displayColumns = computed<DataTableColumns<WatchRow>>(() => {
       <n-data-table
         class="watch-table"
         :columns="displayColumns"
-        :data="rows"
+        :data="tableRows"
         :loading="loading"
         :row-props="rowProps"
-        :row-key="(r: WatchRow) => r.symbol.code"
+        :row-key="(r: TableRow) => isSectorHeader(r) ? r.key : r.symbol.code"
         :scroll-x="isMobile ? mobileTableScrollX : undefined"
         size="small"
         :bordered="false"
@@ -2072,23 +2327,12 @@ const displayColumns = computed<DataTableColumns<WatchRow>>(() => {
   min-height: 0;
 }
 
-.energy-strip {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 4px 12px;
-  align-items: center;
-  font-size: 12px;
-  line-height: 1.6;
-  font-variant-numeric: tabular-nums;
-}
-.energy-strip time { opacity: .75; }
-
 .group-bar {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  padding: 6px 12px;
+  padding: 5px 12px;
   border: 1px solid #eef1f5;
   border-radius: 10px;
   background: #fbfcfe;
@@ -2096,6 +2340,74 @@ const displayColumns = computed<DataTableColumns<WatchRow>>(() => {
 .group-tabs {
   flex: 1;
   min-width: 0;
+  --n-tab-text-color: #475569;
+  --n-tab-text-color-hover: #0f172a;
+  --n-tab-text-color-active: #1677ff;
+  --n-bar-color: #1677ff;
+  --n-tab-border-color: transparent;
+  --n-tab-font-weight-active: 600;
+}
+.group-actions-desktop {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-shrink: 0;
+}
+.group-btn-cluster {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.group-hint {
+  font-size: 11.5px;
+  color: #94a3b8;
+  white-space: nowrap;
+}
+.group-divider {
+  width: 1px;
+  height: 16px;
+  background: #e2e8f0;
+  flex-shrink: 0;
+}
+.group-bar :deep(.gb-btn) {
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 6px;
+  font-size: 12px;
+  font-weight: 500;
+  color: #334155;
+  background: #fff;
+  --n-border: 1px solid #e2e8f0;
+  --n-border-hover: 1px solid #cbd5e1;
+  --n-border-pressed: 1px solid #94a3b8;
+  --n-border-focus: 1px solid #93c5fd;
+  --n-color-hover: #f8fafc;
+  --n-color-pressed: #f1f5f9;
+  --n-text-color-hover: #0f172a;
+  --n-text-color-pressed: #0f172a;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.03);
+}
+.group-bar :deep(.gb-btn-muted) {
+  color: #64748b;
+  --n-border-hover: 1px solid #93c5fd;
+  --n-color-hover: #f0f7ff;
+  --n-text-color-hover: #1677ff;
+}
+.group-bar :deep(.gb-btn-primary) {
+  color: #1677ff;
+  background: #f0f7ff;
+  --n-border: 1px solid rgba(22, 119, 255, 0.32);
+  --n-border-hover: 1px solid rgba(22, 119, 255, 0.6);
+  --n-border-pressed: 1px solid #1677ff;
+  --n-border-focus: 1px solid #1677ff;
+  --n-color-hover: #e0efff;
+  --n-color-pressed: #d0e7ff;
+  --n-text-color-hover: #0958d9;
+  --n-text-color-pressed: #0958d9;
+}
+.group-bar :deep(.gb-btn.n-button--disabled) {
+  opacity: 0.45;
+  box-shadow: none;
 }
 .group-manage-wrap {
   display: flex;
@@ -2260,6 +2572,67 @@ const displayColumns = computed<DataTableColumns<WatchRow>>(() => {
 .watch-table :deep(tbody tr) {
   user-select: none;
 }
+/* 板块标题行 + 整块连续无缝左侧色带：用 ::before bottom:-1px 覆盖 td 横线，彻底消除断点 */
+.watch-table :deep(tbody tr.sector-header-row td) {
+  padding: 5px 12px 5px 16px;
+  background: #f4f6fa !important;
+  border-top: 10px solid #eef2f6;
+  border-bottom: 1px solid #e2e8f0;
+  user-select: none;
+  cursor: default;
+}
+.watch-table :deep(tbody tr.sector-header-row.is-first-sector td) {
+  border-top: none;
+}
+.watch-table :deep(tbody tr.sector-header-row td:first-child),
+.watch-table :deep(tbody tr[data-code] td:first-child) {
+  position: relative;
+  padding-left: 16px;
+}
+.watch-table :deep(tbody tr.sector-header-row td:first-child::before),
+.watch-table :deep(tbody tr[data-code] td:first-child::before) {
+  content: '';
+  position: absolute;
+  left: 0;
+  top: 0;
+  bottom: -1px;
+  width: 4px;
+  background: var(--sector-color, transparent);
+  pointer-events: none;
+  z-index: 2;
+}
+.watch-table :deep(tbody tr.sector-block-end td:first-child::before),
+.watch-table :deep(tbody tr:last-child td:first-child::before) {
+  bottom: 0;
+}
+.watch-table :deep(tbody tr.sector-block-end td) {
+  border-bottom-color: #dbe3ed;
+}
+.watch-table :deep(.sector-header-cell) {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  line-height: 1.3;
+}
+.watch-table :deep(.sector-header-dot) {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+.watch-table :deep(.sector-header-title) {
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.2px;
+}
+.watch-table :deep(.sector-header-count) {
+  font-size: 11px;
+  color: #64748b;
+  background: #e8edf4;
+  padding: 0 5px;
+  border-radius: 999px;
+  font-weight: 500;
+}
 .watch-table :deep(tbody tr.sl-table-ghost td) {
   opacity: 0.45;
   background: #eaf2ff;
@@ -2322,6 +2695,10 @@ const displayColumns = computed<DataTableColumns<WatchRow>>(() => {
 .is-mobile-layout .watch-table :deep(.n-data-table-th:first-child),
 .is-mobile-layout .watch-table :deep(.n-data-table-td:first-child) {
   padding-left: 6px;
+}
+.is-mobile-layout .watch-table :deep(tbody tr.sector-header-row td:first-child),
+.is-mobile-layout .watch-table :deep(tbody tr[data-code] td:first-child) {
+  padding-left: 10px;
 }
 .is-mobile-layout .watch-table :deep(.n-data-table-th:last-child),
 .is-mobile-layout .watch-table :deep(.n-data-table-td:last-child) {
@@ -2654,7 +3031,7 @@ const displayColumns = computed<DataTableColumns<WatchRow>>(() => {
 .cell-code-wrap {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
+  gap: 5px;
 }
 .cell-star-icon {
   width: 14px;

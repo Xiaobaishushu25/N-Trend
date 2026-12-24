@@ -84,12 +84,11 @@ async fn deliver_registration(
         return Ok(DeliveryResult::Skipped);
     }
     if e.entry_score < 2.5 {
-        let has_p4 = if let Some(manager) = ctx.instances.get() {
+        let has_v3_clean = if let Some(manager) = ctx.instances.get() {
             let mut found = false;
             for runtime in manager.all().await {
                 if !runtime.engine.paused().await
-                    && runtime.engine.definition().await.strategy_id
-                        == n_core::trader::candidates::p4::ID
+                    && runtime.engine.definition().await.uses_v3_clean()
                 {
                     found = true;
                     break;
@@ -97,10 +96,9 @@ async fn deliver_registration(
             }
             found
         } else {
-            ctx.execution_engine.definition().await.strategy_id
-                == n_core::trader::candidates::p4::ID
+            ctx.execution_engine.definition().await.uses_v3_clean()
         };
-        if !has_p4 {
+        if !has_v3_clean {
             return Ok(DeliveryResult::Skipped);
         }
     }
@@ -137,11 +135,15 @@ async fn deliver_registration(
     register_execution_signals(ctx, std::slice::from_ref(e)).await;
     let Some(manager) = ctx.instances.get() else {
         let engine = &ctx.execution_engine;
-        let strategy_id = engine.definition().await.strategy_id;
-        if strategy_id != n_core::trader::strategy::N_STRATEGY || e.entry_score < 2.5 {
+        let definition = engine.definition().await;
+        if !definition.accepts_symbol(&e.symbol) {
             return Ok(DeliveryResult::Done);
         }
-        let registered = registered_event_ids(engine.list_conditions().await, &strategy_id);
+        let strategy_id = &definition.strategy_id;
+        if !definition.uses_n_entry() || e.entry_score < 2.5 {
+            return Ok(DeliveryResult::Done);
+        }
+        let registered = registered_event_ids(engine.list_conditions().await, strategy_id);
         return if registered.contains(&e.id) {
             Ok(DeliveryResult::Done)
         } else {
@@ -153,15 +155,19 @@ async fn deliver_registration(
         if runtime.definition.id != "default" && warning_epoch < runtime.definition.created_at {
             continue;
         }
-        let strategy_id = runtime.engine.definition().await.strategy_id;
-        if strategy_id != n_core::trader::strategy::N_STRATEGY || e.entry_score < 2.5 {
+        let definition = runtime.engine.definition().await;
+        if !definition.accepts_symbol(&e.symbol) {
+            continue;
+        }
+        let strategy_id = &definition.strategy_id;
+        if !definition.uses_n_entry() || e.entry_score < 2.5 {
             continue;
         }
         if runtime.engine.paused().await {
             missing.push(runtime.definition.id.clone());
             continue;
         }
-        let registered = registered_event_ids(runtime.engine.list_conditions().await, &strategy_id);
+        let registered = registered_event_ids(runtime.engine.list_conditions().await, strategy_id);
         if !registered.contains(&e.id) {
             missing.push(runtime.definition.id.clone());
         }

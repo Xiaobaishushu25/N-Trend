@@ -1367,8 +1367,15 @@ fn infer_reason(
             "实例当前处于暂停状态；历史暂停时间未记录".into(),
         );
     }
+    if !index.definition.accepts_symbol(&signal.symbol) {
+        return (
+            "not_routed",
+            "not_routed_energy_basket".into(),
+            "P4 V5 高顺 B 仅接收能化八品种".into(),
+        );
+    }
     if signal.entry_score.is_some_and(|score| score < 2.5)
-        && index.definition.strategy_id != super::candidates::p4::ID
+        && !index.definition.uses_v3_clean()
     {
         return (
             "not_routed",

@@ -695,6 +695,75 @@ async fn ready_with_funds(
         .await
         .unwrap();
 }
+#[tokio::test]
+async fn p4_v5_energy_entry_uses_two_lots_and_frozen_definition_at_trigger() {
+    for score in [2.5, 3.5, 4.1] {
+        check_energy_trigger(true, score).await;
+    }
+    check_energy_trigger(false, 3.6).await;
+}
+
+async fn check_energy_trigger(allow: bool, score: f64) {
+    let counter = Counter::new();
+    let clock = chrono::DateTime::parse_from_rfc3339("2026-12-07T11:15:00+08:00").unwrap();
+    let engine = counter.engine(ExecutionMode::SemiAuto, 1)
+        .with_clock(Arc::new(ReplayClock::new(clock.timestamp())));
+    let catalog = engine.registry.catalog();
+    let preset = catalog["presets"].as_array().unwrap().iter()
+        .find(|p| p["id"] == candidates::p4::ID && p["definition"]["code_version"] == "5").unwrap();
+    let definition: StrategyDefinition = serde_json::from_value(preset["definition"].clone()).unwrap();
+    engine.registry.validate(&definition).unwrap();
+    assert!(!definition.accepts_symbol("PB0"));
+    let mut invalid = definition.clone();
+    invalid.sizing_policy = "n_score_v1".into();
+    assert!(engine.registry.validate(&invalid).is_err());
+    engine.state.lock().await.definition = definition;
+    ready(&engine, vec![], vec![]).await;
+    engine.reconcile_entry_age("BU0", &["2026-12-07 11:00:00".into()]).await.unwrap();
+    engine.dispatch(StrategyEvent::Signal {
+        source: N_STRATEGY.into(),
+        payload: json!({
+            "id": 123, "symbol": "BU0", "instrument_id": "bu2611", "direction": "up",
+            "entry": 1000., "stop": 970., "target": 1200., "entry_score": score,
+            "warning_ts": "2026-12-07 11:00:00", "created_at_epoch": clock.timestamp()
+        }),
+    }).await.unwrap();
+    let id = engine.list_conditions().await[0].id.clone();
+    engine.state.lock().await.definition = StrategyDefinition::default();
+    if allow {
+        engine.publish_energy_bar(Arc::new(crate::storage::energy_regime::BarObservation {
+            bar_end: "2026-12-07 11:00:00".into(),
+            snapshot: serde_json::from_value(json!({
+                "version": "energy_open_er_v1", "observed_at": "2026-12-07 11:00:04",
+                "as_of": "2026-12-07 11:00:00", "status": "normal", "efficiency": 0.5,
+                "peers_pct": {"BU0": 1.0}, "openings": []
+            })).unwrap(),
+        }));
+    }
+    let q = ExecutionQuote {
+        instrument_id: "bu2611".into(), exchange_id: "SHFE".into(),
+        underlying_symbol: String::new(), last: 1001., bid: 1000., ask: 1002.,
+        tick: 1., lower: 500., upper: 2000., timestamp: engine.now_utc().timestamp(),
+    };
+    engine.on_quotes([("BU2611".into(), q)].into_iter().collect()).await.unwrap();
+    engine.drive().await.unwrap();
+    let state = engine.state.lock().await;
+    let order = &state.conditions[&id];
+    assert_eq!(order.origin.strategy_id, candidates::p4::ID);
+    assert_eq!(order.volume, 2);
+    assert_eq!(order.tier, PositionTier::Large);
+    assert_eq!(order.max_wait_bars, crate::analyze::outcome::PENDING_BARS);
+    if allow {
+        assert_eq!(order.state, ConditionState::WaitingConfirm);
+        assert_eq!(order.frozen.as_ref().unwrap().plan.evidence["energy_v2"]["er23"], 0.5);
+    } else {
+        assert_eq!(order.state, ConditionState::Rejected);
+        assert_eq!(order.note, "energy_unavailable");
+    }
+    assert!(order.trigger_ts.is_some());
+    assert!(counter.inserts().is_empty());
+}
+
 async fn register(engine: &ExecutionEngine, entry: f64, stop: f64) -> String {
     engine
         .register_condition(

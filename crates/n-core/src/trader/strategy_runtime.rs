@@ -461,6 +461,7 @@ impl ExecutionEngine {
         Ok(())
     }
     pub async fn bind(&self, account_id: &str, instance_id: &str) -> Result<()> {
+        self.state.instance.get_or_init(|| instance_id.to_owned());
         *self.identity.write().await = (account_id.into(), instance_id.into());
         let cfg = self.get_config().await;
         let mut s = self.state.lock().await;
@@ -514,7 +515,7 @@ impl ExecutionEngine {
             .filter(|c| {
                 c.frozen
                     .as_ref()
-                    .is_some_and(|f| f.definition.strategy_id != N_STRATEGY)
+                    .is_some_and(|f| !f.definition.uses_n_entry())
             })
             .map(|c| c.symbol.clone())
             .collect::<Vec<_>>();
@@ -549,17 +550,17 @@ impl ExecutionEngine {
     }
     pub async fn market_subscriptions(&self) -> Vec<MarketSubscription> {
         let s = self.state.lock().await;
-        self.market_subscriptions_locked(&s)
+        Self::market_subscriptions_locked(&self.registry, &s)
     }
 
-    pub(super) fn market_subscriptions_locked(&self, s: &ExecutionState) -> Vec<MarketSubscription> {
+    pub(super) fn market_subscriptions_locked(registry: &StrategyRegistry, s: &ExecutionState) -> Vec<MarketSubscription> {
         let mut definitions =
             HashMap::from([(s.definition.revision.clone(), s.definition.clone())]);
         for c in s
             .conditions
             .values()
             .filter(|c| {
-                self.condition_wants_quotes(c, s.authorized_entries.contains(&c.id))
+                Self::condition_wants_quotes(registry, c, s.authorized_entries.contains(&c.id))
                     || s.positions.get(&c.id).is_some_and(|p| !p.is_closed)
             })
         {
@@ -569,7 +570,7 @@ impl ExecutionEngine {
         }
         definitions
             .values()
-            .filter_map(|d| self.registry.strategy(d).ok())
+            .filter_map(|d| registry.strategy(d).ok())
             .flat_map(|strategy| strategy.subscriptions())
             .collect()
     }
@@ -1500,6 +1501,11 @@ impl ExecutionEngine {
         let id = uuid::Uuid::new_v4().to_string();
         let score = plan.evidence["entry_score"].as_f64().unwrap_or(0.0);
         let is_n = definition.strategy_id == N_STRATEGY;
+        let uses_n_entry = definition.uses_n_entry();
+        let large = definition.is_p4_v5() || (is_n && score >= 3.5);
+        if definition.is_p4_v5() {
+            anyhow::ensure!(volume == 2, "P4 V5 高顺 B 仅允许两手计划");
+        }
         let c = ConditionOrder {
             origin: TradeOrigin {
                 account_id,
@@ -1518,7 +1524,7 @@ impl ExecutionEngine {
             symbol: plan.symbol.clone(),
             instrument_id: plan.instrument_id.clone(),
             direction: if sign > 0.0 { "up" } else { "down" }.into(),
-            tier: if is_n && score >= 3.5 {
+            tier: if large {
                 PositionTier::Large
             } else {
                 PositionTier::Small
@@ -1532,7 +1538,7 @@ impl ExecutionEngine {
             warning_bar_ts: plan.evidence["warning_ts"].as_str().unwrap_or("").into(),
             trigger_ts: None,
             bars_waited: 0,
-            max_wait_bars: if is_n { PENDING_BARS } else { usize::MAX },
+            max_wait_bars: if uses_n_entry { PENDING_BARS } else { usize::MAX },
             state: ConditionState::Pending,
             created_at: plan.created_at,
             note: plan.reason.clone(),
@@ -1546,7 +1552,7 @@ impl ExecutionEngine {
                 .unwrap_or(&plan.evidence);
             s.comparison.attach_evidence(&id, evidence.clone());
         }
-        if !is_n {
+        if !uses_n_entry {
             s.entry_symbols_ready.insert(plan.symbol.clone());
         }
         s.conditions.insert(id.clone(), c);
@@ -1564,10 +1570,7 @@ impl ExecutionEngine {
     ) -> Result<()> {
         let fallback = self.get_config().await;
         let identity = self.identity.read().await.clone();
-        let lock_started = Instant::now();
         let mut guard = self.state.lock().await;
-        execution_timing::record(|timings| timings.state_lock_wait += lock_started.elapsed());
-        let _state_lock_hold = execution_timing::StateLockHold::start();
         self.dispatch_observation_locked(&mut guard, &event, &fallback, &identity, persist)
     }
 
@@ -1711,12 +1714,14 @@ impl ExecutionEngine {
             } else {
                 None
             };
+            let live_context = matches!(event, StrategyEvent::Quote(_))
+                || (matches!(event, StrategyEvent::Timer { .. }) && strategy.timer_uses_live_context());
             let positions = guard
                 .positions
                 .values()
                 .filter(|p| p.origin.strategy_version == d.revision)
                 .filter(|p| {
-                    !matches!(event, StrategyEvent::Quote(_)) || !p.is_closed || p.volume > 0
+                    !live_context || !p.is_closed || p.volume > 0
                 })
                 .filter(|p| {
                     !matches!(event, StrategyEvent::ContractBarsClosed { .. })
@@ -1724,7 +1729,7 @@ impl ExecutionEngine {
                 })
                 .cloned()
                 .collect::<Vec<_>>();
-            let orders = if matches!(event, StrategyEvent::Quote(_)) {
+            let orders = if live_context {
                 guard.unsettled_orders_for_revision(&d.revision)
             } else {
                 guard
@@ -1734,7 +1739,7 @@ impl ExecutionEngine {
                     .cloned()
                     .collect::<Vec<_>>()
             };
-            let conditions = if matches!(event, StrategyEvent::Quote(_)) {
+            let conditions = if live_context {
                 guard.active_conditions_for_revision(&d.revision, &unsettled_conditions)
             } else {
                 guard

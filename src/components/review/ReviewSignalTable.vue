@@ -203,11 +203,25 @@ const columns = computed<DataTableColumns<ReviewSummary>>(() => [
     render: (row) => h(ContinuationBadge, { snapshot: row.continuation, progress: true }),
   },
   {
-    title: '能化环境',
-    key: 'energy_regime',
-    width: 156,
+    title: '反转震荡',
+    key: 'energy_legacy',
+    width: 86,
     align: 'center',
-    render: (row) => h(EnergyRegimeBadge, { symbol: row.symbol, direction: row.direction, snapshot: row.energy_regime }),
+    render: (row) => h(EnergyRegimeBadge, { symbol: row.symbol, direction: row.direction, snapshot: row.energy_regime, mode: 'legacy' }),
+  },
+  {
+    title: 'ER23',
+    key: 'energy_er',
+    width: 96,
+    align: 'center',
+    render: (row) => h(EnergyRegimeBadge, { symbol: row.symbol, direction: row.direction, snapshot: row.energy_regime, mode: 'er' }),
+  },
+  {
+    title: '板块方向',
+    key: 'energy_peer',
+    width: 98,
+    align: 'center',
+    render: (row) => h(EnergyRegimeBadge, { symbol: row.symbol, direction: row.direction, snapshot: row.energy_regime, mode: 'peer' }),
   },
   {
     title: '评分',
@@ -645,7 +659,7 @@ watch(
         :loading="published.browserLoading"
         :bordered="false"
         :single-line="false"
-        :scroll-x="1318"
+        :scroll-x="1442"
         flex-height
         size="small"
         class="table"

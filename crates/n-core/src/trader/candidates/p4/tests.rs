@@ -163,7 +163,20 @@ fn registry_preset_is_paired_and_invalid_parameters_are_rejected() {
     r.validate(&v3).unwrap();
     assert_eq!(v3.code_version, V3);
     assert_eq!(v3.exit_policy, AK_EXIT);
-    let p = preset();
+    let v5 = definition_v5();
+    r.validate(&v5).unwrap();
+    assert_eq!(preset()["definition"], serde_json::to_value(&v5).unwrap());
+    assert_eq!(v5.strategy_id, ID);
+    assert_eq!(v5.code_version, "5");
+    assert_eq!(v5.exit_policy, "n_exit_v1");
+    assert_eq!(v5.sizing_policy, "fixed_v1");
+    let mut mixed_v5 = v5.clone();
+    mixed_v5.parameters = v3.parameters.clone();
+    assert!(r.validate(&mixed_v5).is_err());
+    let mut mixed_v5 = v5;
+    mixed_v5.exit_policy = AK_EXIT.into();
+    assert!(r.validate(&mixed_v5).is_err());
+    let p = legacy_preset();
     assert_eq!(p["definition"]["code_version"], V3);
     assert_eq!(p["definition"]["exit_policy"], AK_EXIT);
     for key in V2_EXIT_PARAMETERS {
@@ -235,6 +248,58 @@ fn registry_preset_is_paired_and_invalid_parameters_are_rejected() {
     ] {
         let _ = &mut bad;
         assert!(P4Strategy::new(bad).is_err());
+    }
+}
+
+#[test]
+fn v5_uses_original_entry_floor_and_split_exit_in_both_directions() {
+    let registry = StrategyRegistry::default();
+    let d = definition_v5();
+    let strategy = registry.strategy(&d).unwrap();
+    let exit = registry.exit(&d.exit_policy).unwrap();
+    let mut payload = signal();
+    payload["id"] = json!(123);
+    payload["grade"] = json!("C级");
+    payload["v3_clean"] = Value::Null;
+    let intents = |p: &Value| {
+        run(strategy.as_ref(), StrategyEvent::Signal {
+            source: N_STRATEGY.into(), payload: p.clone(),
+        }, &mut Value::Null, &[], &[])
+    };
+    payload["entry_score"] = json!(4.1);
+    assert!(intents(&payload).is_empty());
+    payload["symbol"] = json!("BU0");
+    payload["instrument_id"] = json!("bu2701");
+    payload["entry_score"] = json!(2.49);
+    assert!(intents(&payload).is_empty());
+    for score in [2.5, 3.49, 3.5, 4.1] {
+        payload["entry_score"] = json!(score);
+        let actions = intents(&payload);
+        let [TradeIntent::Open(plan)] = actions.as_slice() else {
+            panic!("P4 V5 expected a single entry plan");
+        };
+        assert_eq!(plan.requested_volume, 2);
+    }
+    for short in [false, true] {
+        let sign = if short { -1. } else { 1. };
+        let mut p = position(short);
+        p.tier = crate::trader::PositionTier::Large;
+        p.volume = 2;
+        p.target_price = 1000. + sign * 60.;
+        let first = exit.on_quote(&p, &quote(1000. + sign * 20.), &d.parameters);
+        assert_eq!(first.close, Some(("target_1r".into(), Some(1))));
+        p.volume = 1;
+        let filled = exit.on_partial_close(&p, "target_1r", 1, &d.parameters, None);
+        assert!(filled.first_target_completed);
+        assert_eq!(filled.stop, p.fill_price);
+        p.lot1_closed = true;
+        p.current_stop_price = filled.stop;
+        p.max_mfe_r = 1.6;
+        let trail = exit.on_quote(&p, &quote(1000. + sign * 32.), &d.parameters);
+        assert_eq!(trail.stop, 1000. + sign * 16.);
+        assert!(trail.close.is_none());
+        let target = exit.on_quote(&p, &quote(p.target_price), &d.parameters);
+        assert_eq!(target.close, Some(("target_s1".into(), None)));
     }
 }
 

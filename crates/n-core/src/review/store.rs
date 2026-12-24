@@ -1047,7 +1047,7 @@ impl ReviewEngine {
             .query_one(sql(
                 "SELECT r.detail_json,r.summary_json,e.snapshot_json,c.observation FROM review_results r
                  LEFT JOIN continuation_live_v1 c USING(event_id,symbol,direction,warning_ts)
-                 LEFT JOIN energy_regime_observations e USING(event_id,symbol,direction,warning_ts)
+                 LEFT JOIN energy_warning_display_v2 e USING(event_id,symbol,direction,warning_ts)
                  WHERE r.event_id=? AND r.result_version=?",
                 vec![event_id.into(), version.into()],
             ))

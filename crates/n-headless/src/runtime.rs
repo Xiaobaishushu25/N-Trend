@@ -63,7 +63,7 @@ async fn handle_quote_gap(quote_ctx: &ServerContext, reason: &str, since: Option
     }
 }
 
-async fn handle_market_recovered(quote_ctx: &ServerContext) {
+pub(crate) async fn handle_market_recovered(quote_ctx: &ServerContext) {
     if let Some(manager) = quote_ctx.instances.get() {
         for r in manager.all().await {
             if r.engine.market_recovered().await {
@@ -113,15 +113,19 @@ async fn handle_shadow_quote_gap(quote_ctx: &ServerContext, since: Option<i64>) 
     }
 }
 
-async fn dispatch_quote_events(
+pub(crate) async fn dispatch_quote_events(
     quote_ctx: &ServerContext,
     events: Vec<(String, ExecutionQuote)>,
     received_at: i64,
+    received: Instant,
     checkpoint: Option<i64>,
 ) {
     if events.is_empty() && checkpoint.is_none() {
         return;
     }
+    static NEXT_BATCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let batch_id = NEXT_BATCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dispatch = Instant::now();
     let events: Vec<_> = events
         .into_iter()
         .map(|(symbol, quote)| ReceivedExecutionQuote {
@@ -131,15 +135,26 @@ async fn dispatch_quote_events(
         })
         .collect();
     if let Some(manager) = quote_ctx.instances.get() {
-        let dispatch = Instant::now();
-        for r in manager.all().await {
-            let subscriptions = r.engine.quote_route_symbols().await;
-            let events = filter_quote_events(&events, &subscriptions);
+        let listing = Instant::now();
+        let accounts = manager.all().await;
+        let list_us = listing.elapsed().as_micros();
+        let mut stages = Vec::with_capacity(accounts.len());
+        for r in &accounts {
+            let lookup = Instant::now();
+            let (revision, plan) = r.engine.quote_routing().await;
+            let filtering = Instant::now();
+            let events = filter_quote_events(&events, &plan.symbols);
+            let enqueue = Instant::now();
+            let count = events.len();
+            let stage = |send_us| (r.definition.id.as_str(), revision, count,
+                (filtering - lookup).as_micros(), (enqueue - filtering).as_micros(), send_us);
             if events.is_empty() && checkpoint.is_none() {
+                stages.push(stage(0));
                 continue;
             }
             match r.quote_tx.try_send(QuoteBatch {
-                events, checkpoint, dispatch_elapsed: dispatch.elapsed(), enqueued: Some(Instant::now()),
+                batch_id, received: Some(received),
+                events, checkpoint, dispatch_elapsed: enqueue - dispatch, enqueued: Some(enqueue),
             }) {
                 Ok(()) => {}
                 Err(tokio::sync::mpsc::error::TrySendError::Full(batch))
@@ -168,12 +183,18 @@ async fn dispatch_quote_events(
                     tracing::warn!(instance_id = %r.definition.id, "实例行情消费者已关闭");
                 }
             }
+            stages.push(stage(enqueue.elapsed().as_micros()));
+        }
+        if received.elapsed() >= Duration::from_millis(20) {
+            tracing::warn!(batch_id, pre_dispatch_us = (dispatch - received).as_micros(),
+                list_us, dispatch_us = dispatch.elapsed().as_micros(),
+                account_revision_ticks_lookup_filter_send_us = ?stages, "EXEC_SLOW_DISPATCH");
         }
     }
     if quote_ctx.instances.get().is_none() {
         if let Err(e) = apply_execution_quote_batch(
             &quote_ctx.execution_engine,
-            QuoteBatch { events, checkpoint, ..Default::default() },
+            QuoteBatch { batch_id, received: Some(received), events, checkpoint, ..Default::default() },
         )
         .await
         {
@@ -209,12 +230,16 @@ fn market_checkpoint(last: &mut i64, at: i64) -> Option<i64> {
 
 struct SignalRegistrationTarget {
     engine: Arc<n_core::trader::ExecutionEngine>,
-    strategy_id: String,
+    definition: n_core::trader::strategy::StrategyDefinition,
     created_at: Option<i64>,
     registered: std::collections::HashSet<i64>,
 }
 
 impl SignalRegistrationTarget {
+    fn accepts(&self, symbol: &str, score: f64) -> bool {
+        self.definition.accepts_symbol(symbol) && (score >= 2.5 || self.definition.uses_v3_clean())
+    }
+
     fn needs(&self, id: i64, warning_ts: &str) -> bool {
         !self.registered.contains(&id)
             && self.created_at.is_none_or(|created| {
@@ -619,11 +644,11 @@ pub async fn register_execution_signals(
         if engine.paused().await {
             continue;
         }
-        let strategy_id = engine.definition().await.strategy_id;
-        let registered = registered_event_ids(engine.list_conditions().await, &strategy_id);
+        let definition = engine.definition().await;
+        let registered = registered_event_ids(engine.list_conditions().await, &definition.strategy_id);
         targets.push(SignalRegistrationTarget {
             engine,
-            strategy_id,
+            definition,
             created_at,
             registered,
         });
@@ -636,8 +661,7 @@ pub async fn register_execution_signals(
                 && enabled.iter().any(|e| e.code == s.symbol)
                 && targets.iter().any(|t| {
                     t.needs(s.id, &s.warning_ts)
-                        && (s.entry_score >= 2.5
-                            || t.strategy_id == n_core::trader::candidates::p4::ID)
+                        && t.accepts(&s.symbol, s.entry_score)
                 })
         })
         .collect::<Vec<_>>();
@@ -728,8 +752,7 @@ pub async fn register_execution_signals(
             let engine = &target.engine;
             if !target.needs(signal.id, &signal.warning_ts)
                 || engine.paused().await
-                || (signal.entry_score < 2.5
-                    && target.strategy_id != n_core::trader::candidates::p4::ID)
+                || !target.accepts(&signal.symbol, signal.entry_score)
             {
                 continue;
             }
@@ -771,9 +794,9 @@ pub async fn register_execution_signals(
 }
 
 #[derive(Clone, Debug, Default)]
-struct CtpSubscriptionPlan {
+pub(crate) struct CtpSubscriptionPlan {
     subscribe_contracts: Vec<String>,
-    raw_codes: Vec<String>,
+    pub(crate) raw_codes: Vec<String>,
     contract_to_symbol: std::collections::HashMap<String, String>,
     /// Only the current main contract for each continuous symbol (e.g. `EB2701` -> `EB0`).
     /// Keeps held/old contracts out of `live_chart` updates.
@@ -981,60 +1004,41 @@ async fn record_quote_route(
     changed
 }
 
-async fn collect_ctp_subscriptions(
+pub(crate) async fn collect_ctp_subscriptions(
     quote_ctx: &ServerContext,
     continuous_cache: &mut std::collections::HashMap<String, (String, Instant)>,
 ) -> CtpSubscriptionPlan {
     use n_core::trader::model::is_actual_futures_contract;
     use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+    let started = Instant::now();
     let mut raw_set = BTreeSet::<String>::new();
     let mut contracts_by_upper = BTreeMap::<String, String>::new();
     let mut contract_to_symbol = HashMap::<String, String>::new();
     let mut main_contract_to_symbol = HashMap::<String, String>::new();
     let mut continuous_symbols = BTreeSet::<String>::new();
 
-    let mut record_engine =
-        |contracts: Vec<String>,
-         mapping: HashMap<String, String>,
-         subs: Vec<n_core::trader::strategy::MarketSubscription>| {
-            for c in contracts {
-                raw_set.insert(c.clone());
-                if is_actual_futures_contract(&c) {
-                    contracts_by_upper.entry(c.to_uppercase()).or_insert(c);
-                } else {
-                    continuous_symbols.insert(c.to_uppercase());
-                }
+    let mut record_engine = |plan: &n_core::trader::execution::QuoteRoutingSnapshot| {
+        for code in plan.contracts.iter().chain(plan.subscriptions.iter().map(|s| &s.symbol)) {
+            raw_set.insert(code.clone());
+            if is_actual_futures_contract(code) {
+                contracts_by_upper.entry(code.to_uppercase()).or_insert_with(|| code.clone());
+            } else {
+                continuous_symbols.insert(code.to_uppercase());
             }
-            for (inst_upper, sym_upper) in mapping {
-                contract_to_symbol.entry(inst_upper).or_insert(sym_upper);
-            }
-            for sub in subs {
-                raw_set.insert(sub.symbol.clone());
-                if is_actual_futures_contract(&sub.symbol) {
-                    contracts_by_upper
-                        .entry(sub.symbol.to_uppercase())
-                        .or_insert(sub.symbol);
-                } else {
-                    continuous_symbols.insert(sub.symbol.to_uppercase());
-                }
-            }
-        };
+        }
+        for (contract, symbol) in plan.mapping.iter() {
+            contract_to_symbol.entry(contract.clone()).or_insert_with(|| symbol.clone());
+        }
+    };
 
-    record_engine(
-        quote_ctx.execution_engine.requested_contracts().await,
-        quote_ctx.execution_engine.contract_symbol_map().await,
-        quote_ctx.execution_engine.market_subscriptions().await,
-    );
+    record_engine(&quote_ctx.execution_engine.quote_routing().await.1);
     if let Some(manager) = quote_ctx.instances.get() {
         for r in manager.all().await {
-            record_engine(
-                r.engine.requested_contracts().await,
-                r.engine.contract_symbol_map().await,
-                r.engine.market_subscriptions().await,
-            );
+            record_engine(&r.engine.quote_routing().await.1);
         }
     }
+    let account_plans = started.elapsed();
     for sym in quote_ctx.realtime_hub.chart_symbols().await {
         if !is_actual_futures_contract(&sym) {
             continuous_symbols.insert(sym.to_uppercase());
@@ -1107,6 +1111,9 @@ async fn collect_ctp_subscriptions(
         .live_chart
         .sync_contracts(&chart_contracts);
 
+    if started.elapsed() >= Duration::from_millis(50) {
+        tracing::warn!(accounts_us = account_plans.as_micros(), total_ms = started.elapsed().as_millis(), "EXEC_SUBSCRIPTION_PLAN");
+    }
     CtpSubscriptionPlan {
         subscribe_contracts: contracts_by_upper.into_values().collect(),
         raw_codes: raw_set.into_iter().collect(),
@@ -1311,6 +1318,8 @@ fn spawn_execution(ctx: Arc<ServerContext>, execution: &tokio::runtime::Handle) 
         while let Some(events) = rx.recv().await {
             let queue_age = events.enqueued.map(|t| t.elapsed()).unwrap_or_default();
             let dispatch_elapsed = events.dispatch_elapsed;
+            let batch_id = events.batch_id;
+            let receive_to_consumer = events.received.map(|t| t.elapsed()).unwrap_or_default();
             let queued_batches_at_start = rx.len().saturating_add(1);
             let events = drain_quote_batches(&mut rx, events);
             let batch_quotes = events.events.len();
@@ -1355,6 +1364,7 @@ fn spawn_execution(ctx: Arc<ServerContext>, execution: &tokio::runtime::Handle) 
             let phases = [
                 ("queue_age_ms", queue_age.as_millis()),
                 ("dispatch_ms", dispatch_elapsed.as_millis()),
+                ("receive_to_consumer_ms", receive_to_consumer.as_millis()),
                 ("yield_wait_ms", execution.yield_wait.as_millis()),
                 ("yield_max_ms", execution.yield_max.as_millis()),
                 ("candidates_us", execution.candidates.as_micros()),
@@ -1388,6 +1398,7 @@ fn spawn_execution(ctx: Arc<ServerContext>, execution: &tokio::runtime::Handle) 
                         batch_quotes,
                         processing_ms,
                         queue_age_ms = queue_age.as_millis(),
+                        batch_id, receive_to_consumer_ms = receive_to_consumer.as_millis(),
                         dispatch_ms = dispatch_elapsed.as_millis(),
                         queued_batches_at_start,
                         quote_queue_batches = rx.len(),
@@ -1410,6 +1421,7 @@ fn spawn_execution(ctx: Arc<ServerContext>, execution: &tokio::runtime::Handle) 
                         state_lock_hold_ms = execution.state_lock_hold.as_millis(),
                         broker_request_ms = execution.broker_requests.as_millis(),
                         save_count = execution.save_count,
+                        save_sites = ?execution.save_sites,
                         save_ms = execution.save_total.as_millis(),
                         sqlite_write_ms = execution.sqlite_write.as_millis(),
                         sqlite_commit_ms = execution.sqlite_commit.as_millis(),
@@ -1533,6 +1545,7 @@ fn spawn_execution(ctx: Arc<ServerContext>, execution: &tokio::runtime::Handle) 
                         .await
                     {
                         Ok(batch) => {
+                            let received = Instant::now();
                             let received_at = chrono::Utc::now().timestamp();
                             let (Some(id), Some(gap), Some(next), Some(events)) = (
                                 batch["stream_id"].as_str().filter(|id| !id.is_empty()),
@@ -1625,7 +1638,7 @@ fn spawn_execution(ctx: Arc<ServerContext>, execution: &tokio::runtime::Handle) 
                                     .note_progress(crate::quote_route::SourceId::Tianqin);
                             }
                             let checkpoint = market_checkpoint(&mut last_checkpoint, poll_started);
-                            dispatch_quote_events(&quote_ctx, quotes, received_at, checkpoint)
+                            dispatch_quote_events(&quote_ctx, quotes, received_at, received, checkpoint)
                                 .await;
                             last_complete_poll = Some(poll_started);
                         }
@@ -1851,6 +1864,7 @@ fn spawn_execution(ctx: Arc<ServerContext>, execution: &tokio::runtime::Handle) 
                                         // endpoint that accepts and immediately closes must
                                         // keep backing off. Reset only after a real SSE event.
                                         stream_backoff.reset();
+                                        let received = Instant::now();
                                         let received_at = chrono::Utc::now().timestamp();
                                         let mut raw_events = vec![first];
                                         while raw_events.len() < 256 {
@@ -2004,7 +2018,7 @@ fn spawn_execution(ctx: Arc<ServerContext>, execution: &tokio::runtime::Handle) 
                                             }
                                             last_complete_poll = Some(received_at);
                                             let checkpoint = market_checkpoint(&mut last_checkpoint, received_at);
-                                            dispatch_quote_events(&quote_ctx, events, received_at, checkpoint).await;
+                                            dispatch_quote_events(&quote_ctx, events, received_at, received, checkpoint).await;
                                         }
                                     }
                                     Err(e) => {
@@ -3554,13 +3568,13 @@ mod quote_delivery_tests {
         let definition = engine.definition().await;
         let first = SignalRegistrationTarget {
             engine: engine.clone(),
-            strategy_id: definition.strategy_id.clone(),
+            definition: definition.clone(),
             created_at: None,
             registered: registered_event_ids(conditions.clone(), &definition.strategy_id),
         };
         let other = SignalRegistrationTarget {
             engine: registration_engine(),
-            strategy_id: String::new(),
+            definition: Default::default(),
             created_at: None,
             registered: Default::default(),
         };
@@ -3581,7 +3595,7 @@ mod quote_delivery_tests {
                 .timestamp();
         let target = SignalRegistrationTarget {
             engine: registration_engine(),
-            strategy_id: String::new(),
+            definition: Default::default(),
             created_at: Some(created),
             registered: Default::default(),
         };

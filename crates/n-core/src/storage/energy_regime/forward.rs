@@ -5,7 +5,7 @@ use chrono::NaiveDate;
 use n_protocol::review::{EnergyTrigger, ReviewSummary};
 use sea_orm::Value;
 
-const FIXED: f64 = 0.22652695834972625;
+pub(super) const FIXED: f64 = 0.22652695834972625;
 fn sql(s: &str, args: Vec<Value>) -> Statement {
     Statement::from_sql_and_values(DbBackend::Sqlite, s, args)
 }
@@ -30,7 +30,20 @@ CREATE TRIGGER IF NOT EXISTS energy_warning_v2 AFTER INSERT ON energy_regime_lin
  BEGIN
  INSERT OR IGNORE INTO energy_context_v2(phase,instance_id,observation_id,event_id,warning_ts,symbol,direction,anchor_ts)
  VALUES('warning','',NEW.event_id||'/'||NEW.created_at,NEW.event_id,NEW.warning_ts,NEW.symbol,NEW.direction,NEW.warning_ts);
- END;").await?;
+ END;
+CREATE VIEW IF NOT EXISTS energy_warning_display_v2 AS
+ SELECT o.event_id,o.symbol,o.direction,o.warning_ts,
+ CASE WHEN json_valid(o.snapshot_json) AND o.symbol IN ('BU0','EB0','EG0','MA0','PP0','L0','V0','SA0')
+ THEN CASE WHEN json_extract(o.snapshot_json,'$.peers_pct') IS NULL THEN
+   COALESCE((SELECT json_set(o.snapshot_json,'$.peers_pct',json_object(o.symbol,v.peer_pct))
+     FROM energy_context_v2 v JOIN pattern_events p ON p.id=v.event_id
+     WHERE v.event_id=o.event_id AND v.warning_ts=o.warning_ts
+       AND v.phase='warning' AND v.instance_id='' AND v.observation_id=p.id||'/'||p.created_at
+       AND v.symbol=o.symbol AND v.direction=o.direction AND v.state='ok'
+       AND v.bar_end=json_extract(o.snapshot_json,'$.as_of') AND v.peer_pct IS NOT NULL
+   ),o.snapshot_json) ELSE o.snapshot_json END
+ ELSE o.snapshot_json END AS snapshot_json
+ FROM energy_regime_observations o;").await?;
     Ok(())
 }
 
@@ -273,12 +286,7 @@ pub async fn flush(db: &DatabaseConnection) -> Result<()> {
                 continue;
             }
             let current = times.first() == Some(&end);
-            let waiting = phase == "trigger"
-                && times.get(1) == Some(&end)
-                && times
-                    .first()
-                    .and_then(|t| NaiveDateTime::parse_from_str(t, TS).ok())
-                    .is_some_and(|t| dt - t <= Duration::seconds(120));
+            let waiting = phase == "trigger" && prior_bar_allowed(&times, &end, dt);
             if !current && !waiting {
                 status = "stale";
                 break;

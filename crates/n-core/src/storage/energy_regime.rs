@@ -1,4 +1,4 @@
-//! Forward-only observation of the energy basket. Never consulted by strategy code.
+//! Forward-only observation of the energy basket. The opt-in N V2 uses completed snapshots at first touch.
 use super::entities::pattern_events;
 use crate::session::SessionCalendar;
 use anyhow::Result;
@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, HashMap};
 pub mod forward;
 
 const VERSION: &str = "energy_open_er_v1";
-const BASKET: [&str; 8] = ["BU0", "EB0", "EG0", "MA0", "PP0", "L0", "V0", "SA0"];
+pub(crate) const BASKET: [&str; 8] = ["BU0", "EB0", "EG0", "MA0", "PP0", "L0", "V0", "SA0"];
 const WINDOW: usize = 23;
 const TS: &str = "%Y-%m-%d %H:%M:%S";
 
@@ -247,6 +247,51 @@ async fn calculate_close(
     Ok(calculate(prices(db, &cutoff).await?, &cutoff))
 }
 
+fn prior_bar_allowed(times: &[String], end: &str, dt: NaiveDateTime) -> bool {
+    times.get(1).is_some_and(|t| t == end)
+        && times.first()
+            .and_then(|t| NaiveDateTime::parse_from_str(t, TS).ok())
+            .is_some_and(|t| dt - t <= Duration::seconds(120))
+}
+
+pub(crate) fn entry_filter(
+    bar: Option<&BarObservation>,
+    ts: &str,
+    symbol: &str,
+    direction: &str,
+) -> (Option<&'static str>, serde_json::Value) {
+    let times = expected_closes(ts).unwrap_or_default();
+    let expected = times.first();
+    let prior_bar = bar.is_some_and(|b| NaiveDateTime::parse_from_str(ts, TS)
+        .is_ok_and(|dt| prior_bar_allowed(&times, &b.bar_end, dt)));
+    let s = bar.map(|b| &b.snapshot);
+    let er = s.and_then(|s| s.efficiency);
+    let peer = s.and_then(|s| s.peers_pct.as_ref()?.get(symbol).copied());
+    let evidence = serde_json::json!({
+        "trigger_ts": ts, "prior_bar": prior_bar, "expected": expected, "bar_end": bar.map(|b| &b.bar_end),
+        "observed_at": s.map(|s| &s.observed_at), "er23": er,
+        "threshold": forward::FIXED, "peer_pct": peer,
+    });
+    let reason = match (bar, expected, er, peer) {
+        (Some(b), Some(end), Some(er), Some(peer))
+            if (&b.bar_end == end || prior_bar) && b.snapshot.as_of.as_ref() == Some(&b.bar_end)
+                && b.snapshot.observed_at.as_str() < ts
+                && b.snapshot.observed_at >= b.bar_end
+                && BASKET.contains(&symbol) && er.is_finite() && peer.is_finite() =>
+        {
+            if er < forward::FIXED {
+                Some("energy_low_er")
+            } else if (direction == "up" && peer > 0.) || (direction == "down" && peer < 0.) {
+                None
+            } else {
+                Some("energy_not_aligned")
+            }
+        }
+        _ => Some("energy_unavailable"),
+    };
+    (reason, evidence)
+}
+
 #[derive(serde::Serialize)]
 pub struct BarObservation {
     pub bar_end: String,
@@ -426,7 +471,7 @@ pub async fn display(
         let query = Statement::from_sql_and_values(
             DbBackend::Sqlite,
             format!(
-                "SELECT event_id,snapshot_json FROM energy_regime_observations WHERE event_id IN ({})",
+                "SELECT event_id,snapshot_json FROM energy_warning_display_v2 WHERE event_id IN ({})",
                 vec!["?"; chunk.len()].join(",")
             ),
             chunk.iter().map(|id| (*id).into()),
@@ -472,6 +517,31 @@ mod tests {
         data
     }
     const WARNING: &str = "2026-12-07 11:15:00";
+    #[test]
+    fn energy_entry_filter_strict_trigger_cutoff_and_direction() {
+        let mut snapshot = calculate(sample(), WARNING).0;
+        snapshot.observed_at = "2026-12-07 11:00:02".into();
+        snapshot.efficiency = Some(forward::FIXED);
+        let mut bar = BarObservation { bar_end: snapshot.as_of.clone().unwrap(), snapshot };
+        let check = |b: &BarObservation, dir: &str| entry_filter(Some(b), WARNING, "BU0", dir).0;
+        for (peer, dir, allow) in [(1., "up", true), (-1., "down", true),
+            (1., "down", false), (-1., "up", false), (0., "up", false)] {
+            bar.snapshot.peers_pct.as_mut().unwrap().insert("BU0".into(), peer);
+            assert_eq!(check(&bar, dir).is_none(), allow);
+        }
+        bar.snapshot.efficiency = Some(forward::FIXED - 1e-9);
+        assert_eq!(check(&bar, "up"), Some("energy_low_er"));
+        bar.snapshot.efficiency = Some(0.5);
+        bar.snapshot.peers_pct.as_mut().unwrap().insert("BU0".into(), 1.);
+        let (reason, values) = entry_filter(Some(&bar), "2026-12-07 11:17:00", "BU0", "up");
+        assert!(reason.is_none());
+        assert_eq!(values["prior_bar"], true);
+        assert_eq!(entry_filter(Some(&bar), "2026-12-07 11:17:01", "BU0", "up").0,
+            Some("energy_unavailable"));
+        bar.snapshot.observed_at = WARNING.into();
+        assert_eq!(check(&bar, "up"), Some("energy_unavailable"));
+    }
+
     #[test]
     fn strict_time_openings_zero_and_missing() {
         let mut data = sample();
@@ -572,6 +642,23 @@ mod tests {
         observe(&db, &e).await?;
         let live = display(&db, std::slice::from_ref(&e)).await;
         assert_eq!(live[&e.id], saved.snapshot);
+        // First warning after an upgrade may reference a pre-upgrade close.
+        e.id += 1;
+        e.symbol = "BU0".into();
+        pattern_events::Entity::insert(e.clone().into_active_model())
+            .exec(&db)
+            .await?;
+        db.execute_unprepared("UPDATE energy_regime_bars SET snapshot_json=json_set(
+            json_remove(snapshot_json,'$.peers_pct'),'$.observed_at','2026-12-07 11:00:05')
+            WHERE bar_end='2026-12-07 11:00:00'").await?;
+        observe(&db, &e).await?;
+        forward::flush(&db).await?;
+        let live = display(&db, std::slice::from_ref(&e)).await;
+        let peer = live[&e.id].peers_pct.as_ref().unwrap()["BU0"];
+        assert!((peer - saved.snapshot.peers_pct.unwrap()["BU0"]).abs() < 1e-10);
+        db.execute_unprepared("UPDATE energy_context_v2 SET phase='trigger'").await?;
+        let live = display(&db, std::slice::from_ref(&e)).await;
+        assert!(live[&e.id].peers_pct.is_none());
         Ok(())
     }
 

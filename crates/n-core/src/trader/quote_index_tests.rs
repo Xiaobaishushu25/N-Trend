@@ -76,6 +76,9 @@ async fn indexed_candidates_and_routes_match_full_scans_after_mutation_and_resto
             let order = s.condition_order();
             assert_eq!(s.quote_candidate_ids(), s.filter_quote_candidates(&order));
         }
+        let (_, plan) = engine.quote_routing().await;
+        assert_eq!(*plan.contracts, engine.requested_contracts().await);
+        assert_eq!(*plan.mapping, engine.contract_symbol_map().await);
         assert_eq!(
             *engine.quote_route_symbols().await,
             reference_routes(&engine).await
@@ -218,4 +221,40 @@ async fn quote_index_load_profile() {
             1 + 30 * (9 + 185 + 413 + 826)
         );
     }
+}
+
+#[tokio::test]
+async fn published_route_is_coherent_on_unlock_and_rollback_and_recovery_is_not_lost() {
+    let counter = Counter::new();
+    let e = counter.engine(ExecutionMode::FullAuto, 2);
+    let id = seeded(&e, 4).await;
+    e.market_recovered().await;
+    let (initial, original) = e.quote_routing().await;
+    let saved = {
+        let mut s = e.state.lock().await;
+        let saved = s.clone();
+        s.conditions.get_mut(&id).unwrap().instrument_id = "zz2701".into();
+        let (rev, current) =
+            tokio::time::timeout(std::time::Duration::from_millis(200), e.quote_routing())
+                .await
+                .unwrap();
+        assert_eq!(rev, initial);
+        assert!(Arc::ptr_eq(&current, &original));
+        saved
+    };
+    let (updated, plan) = e.quote_routing().await;
+    assert!(updated > initial);
+    assert!(plan.symbols.contains("ZZ2701"));
+    assert!(plan.mapping.contains_key("ZZ2701"));
+    *e.state.lock().await = saved;
+    let (restored, plan) = e.quote_routing().await;
+    assert!(restored > updated);
+    assert_eq!(plan.symbols, original.symbols);
+    assert_eq!(plan.mapping, original.mapping);
+    e.market_poll_failed().await;
+    assert!(e.market_recovered().await);
+    assert!(!e.market_recovered().await);
+    e.shadow_quote_gap(Some(123)).await.unwrap();
+    assert!(!e.market_recovered().await);
+    assert!(e.state.lock().await.shadow_gap_since.is_none());
 }

@@ -93,6 +93,9 @@ export function strategyOverview(definition?: StrategyDefinition | null, executi
   if (typeof p.min_v3_clean === 'number') parts.push(`V3-Clean >= ${p.min_v3_clean}`)
   if (typeof p.max_target_atr === 'number') parts.push(`目标 <= ${p.max_target_atr} ATR`)
   if (definition?.strategy_id === 'n_p2') parts.push('固定一手 · 原 S1 全平')
+  if (definition?.strategy_id === 'n_p4_v1' && definition.code_version === '5') {
+    parts.push('高顺 B · 能化八品种 · 固定两手 · 1R 分批追踪')
+  }
   if (definition?.strategy_id === 'n_pattern' && execution) {
     parts.push(`大仓 ${execution.default_large_volume} 手 / 小仓 ${execution.default_small_volume} 手`)
   }

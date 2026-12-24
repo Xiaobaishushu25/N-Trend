@@ -22,8 +22,8 @@ struct Subscriptions {
     authorized: Weak<HashSet<String>>,
     definition: StrategyDefinition,
     versions: [u64; 3],
-    base: Arc<HashSet<String>>,
-    symbols: Arc<HashSet<String>>,
+    primary: Arc<Vec<String>>,
+    snapshot: Arc<QuoteRoutingSnapshot>,
 }
 
 fn matches_source<T>(cached: &Weak<T>, current: &SharedState<T>) -> bool {
@@ -124,51 +124,218 @@ impl ExecutionState {
     }
 }
 
-impl ExecutionEngine {
-    /// One coherent routing snapshot for the whole delivery. Keep the original
-    /// subscription rules (including legacy rejected entries and shadow books).
-    pub async fn quote_route_symbols(&self) -> Arc<HashSet<String>> {
-        let mut s = self.state.lock().await;
-        s.refresh_quote_index();
-        let versions = [
-            s.comparison.version(),
-            s.target_ak.version(),
-            s.p3_runner.version(),
-        ];
-        let cached = s.quote_index.subscriptions.as_ref().filter(|c| {
-            matches_source(&c.authorized, &s.authorized_entries) && c.definition == s.definition
-        });
-        let base = if let Some(c) = cached {
-            if c.versions == versions {
-                return c.symbols.clone();
-            }
-            c.base.clone()
-        } else {
-            Arc::new(
-                self.primary_contracts(&s)
-                    .chain(
-                        self.market_subscriptions_locked(&s)
-                            .into_iter()
-                            .map(|sub| sub.symbol),
-                    )
-                    .map(|symbol| symbol.to_uppercase())
-                    .collect::<HashSet<_>>(),
-            )
-        };
-        let mut symbols = base.clone();
-        for code in s.shadow_contracts() {
-            let code = code.to_uppercase();
-            if !symbols.contains(&code) {
-                Arc::make_mut(&mut symbols).insert(code);
+/// Immutable view shared by source subscription planning and tick filtering.
+/// No execution objects (orders, positions, strategy state) are retained.
+pub struct QuoteRoutingSnapshot {
+    pub contracts: Arc<Vec<String>>,
+    pub mapping: Arc<HashMap<String, String>>,
+    pub subscriptions: Arc<Vec<MarketSubscription>>,
+    pub symbols: Arc<HashSet<String>>,
+}
+
+fn routes(registry: &StrategyRegistry, s: &mut ExecutionState) -> Arc<QuoteRoutingSnapshot> {
+    s.refresh_quote_index();
+    let versions = [
+        s.comparison.version(),
+        s.target_ak.version(),
+        s.p3_runner.version(),
+    ];
+    let cached = s.quote_index.subscriptions.as_ref().filter(|c| {
+        matches_source(&c.authorized, &s.authorized_entries) && c.definition == s.definition
+    });
+    let (primary, mapping, subscriptions) = if let Some(c) = cached {
+        if c.versions == versions {
+            return c.snapshot.clone();
+        }
+        (
+            c.primary.clone(),
+            c.snapshot.mapping.clone(),
+            c.snapshot.subscriptions.clone(),
+        )
+    } else {
+        (
+            Arc::new(ExecutionEngine::primary_contracts(registry, s).collect::<Vec<_>>()),
+            Arc::new(ExecutionEngine::contract_map_locked(registry, s)),
+            Arc::new(ExecutionEngine::market_subscriptions_locked(registry, s)),
+        )
+    };
+    let mut contracts = primary.as_ref().clone();
+    contracts.extend(s.shadow_contracts());
+    contracts.sort_unstable();
+    contracts.dedup();
+    // A shadow book version may advance with no change in live contracts.
+    if let Some(c) = &mut s.quote_index.subscriptions {
+        if Arc::ptr_eq(&primary, &c.primary) && contracts == *c.snapshot.contracts {
+            c.versions = versions;
+            return c.snapshot.clone();
+        }
+    }
+    let symbols = contracts
+        .iter()
+        .chain(subscriptions.iter().map(|sub| &sub.symbol))
+        .map(|symbol| symbol.to_uppercase())
+        .collect();
+    let snapshot = Arc::new(QuoteRoutingSnapshot {
+        contracts: Arc::new(contracts),
+        mapping,
+        subscriptions,
+        symbols: Arc::new(symbols),
+    });
+    s.quote_index.subscriptions = Some(Subscriptions {
+        authorized: Arc::downgrade(&s.authorized_entries.0),
+        definition: s.definition.clone(),
+        versions,
+        primary,
+        snapshot: snapshot.clone(),
+    });
+    snapshot
+}
+
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    OnceLock, RwLock as SyncRwLock,
+};
+
+struct Publisher {
+    registry: Arc<StrategyRegistry>,
+    current: SyncRwLock<(u64, Arc<QuoteRoutingSnapshot>)>,
+}
+
+impl Publisher {
+    fn read(&self) -> (u64, Arc<QuoteRoutingSnapshot>) {
+        self.current
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    fn publish(&self, state: &mut ExecutionState) {
+        let next = routes(&self.registry, state);
+        let (revision, old) = self.read();
+        if !Arc::ptr_eq(&old, &next) {
+            // One writer under the execution lock. Only swap pointers under
+            // the publication lock, including when restoring an older state.
+            *self.current.write().unwrap_or_else(|e| e.into_inner()) =
+                (revision.wrapping_add(1), next);
+        }
+    }
+}
+
+fn recovery_pending(s: &ExecutionState) -> bool {
+    s.shadow_gap_since.is_some()
+        || s.shadow_restart_at.is_some()
+        || s.market_error.as_deref() == Some(MARKET_CONNECTION_ERROR)
+}
+
+/// Every state write, including unsaved observations and rollback, passes
+/// through the same unlock boundary. Read-only guards skip publication.
+pub(super) struct StateCell {
+    inner: Mutex<ExecutionState>,
+    publisher: OnceLock<Publisher>,
+    pub(super) instance: OnceLock<String>,
+    recovery: AtomicBool,
+}
+
+impl StateCell {
+    pub(super) fn new(state: ExecutionState) -> Self {
+        Self {
+            recovery: AtomicBool::new(recovery_pending(&state)),
+            inner: Mutex::new(state),
+            publisher: OnceLock::new(),
+            instance: OnceLock::new(),
+        }
+    }
+
+    pub(super) fn needs_recovery(&self) -> bool {
+        self.recovery.load(Ordering::Acquire)
+    }
+
+    // Exclusive construction only, before the engine is shared.
+    pub(super) fn get_mut(&mut self) -> &mut ExecutionState {
+        self.inner.get_mut()
+    }
+
+    #[track_caller]
+    pub(super) fn lock(&self) -> impl std::future::Future<Output = StateGuard<'_>> {
+        let site = std::panic::Location::caller();
+        async move {
+            let started = Instant::now();
+            let state = self.inner.lock().await;
+            let acquired = Instant::now();
+            let wait = acquired.duration_since(started);
+            execution_timing::record(|t| t.state_lock_wait += wait);
+            StateGuard {
+                cell: self,
+                state,
+                site,
+                acquired,
+                wait,
+                written: false,
             }
         }
-        s.quote_index.subscriptions = Some(Subscriptions {
-            authorized: Arc::downgrade(&s.authorized_entries.0),
-            definition: s.definition.clone(),
-            versions,
-            base,
-            symbols: symbols.clone(),
+    }
+}
+
+pub(super) struct StateGuard<'a> {
+    cell: &'a StateCell,
+    state: tokio::sync::MutexGuard<'a, ExecutionState>,
+    site: &'static std::panic::Location<'static>,
+    acquired: Instant,
+    wait: std::time::Duration,
+    written: bool,
+}
+
+impl std::ops::Deref for StateGuard<'_> {
+    type Target = ExecutionState;
+    fn deref(&self) -> &ExecutionState {
+        &self.state
+    }
+}
+
+impl std::ops::DerefMut for StateGuard<'_> {
+    fn deref_mut(&mut self) -> &mut ExecutionState {
+        self.written = true;
+        &mut self.state
+    }
+}
+
+impl Drop for StateGuard<'_> {
+    fn drop(&mut self) {
+        let before_publish = Instant::now();
+        if self.written {
+            if let Some(p) = self.cell.publisher.get() {
+                p.publish(&mut self.state);
+            }
+            self.cell
+                .recovery
+                .store(recovery_pending(&self.state), Ordering::Release);
+        }
+        let held = self.acquired.elapsed();
+        execution_timing::record(|t| t.state_lock_hold += held);
+        if held.as_millis() >= 50 || self.wait.as_millis() >= 50 {
+            tracing::warn!(instance_id = ?self.cell.instance.get(), site = %self.site, task = ?tokio::task::try_id(),
+                wait_ms = self.wait.as_millis(), hold_ms = held.as_millis(),
+                publish_us = before_publish.elapsed().as_micros(), "EXEC_STATE_LOCK");
+        }
+    }
+}
+
+impl ExecutionEngine {
+    /// InstanceManager initializes this before making the account visible.
+    /// Standalone engines initialize lazily, after registry configuration.
+    pub async fn quote_routing(&self) -> (u64, Arc<QuoteRoutingSnapshot>) {
+        if let Some(p) = self.state.publisher.get() {
+            return p.read();
+        }
+        let mut s = self.state.lock().await;
+        let p = self.state.publisher.get_or_init(|| Publisher {
+            registry: self.registry.clone(),
+            current: SyncRwLock::new((1, routes(&self.registry, &mut s))),
         });
-        symbols
+        p.read()
+    }
+
+    pub async fn quote_route_symbols(&self) -> Arc<HashSet<String>> {
+        self.quote_routing().await.1.symbols.clone()
     }
 }

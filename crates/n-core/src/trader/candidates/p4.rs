@@ -11,6 +11,7 @@ pub const VERSION: &str = "2";
 pub const EXIT: &str = "p4_exit_v1";
 pub const V3: &str = "3";
 pub const V4: &str = "4";
+pub const V5: &str = "5";
 pub const AK_EXIT: &str = "p4_fixed_s1_ak_exit_v1";
 pub const SIZING: &str = "p4_risk_budget_v1";
 const MAX_TARGET_ATR: f64 = 3.5;
@@ -471,7 +472,23 @@ pub fn definition_v4(parameters: P4Parameters) -> StrategyDefinition {
 
 const V2_EXIT_PARAMETERS: [&str; 3] = ["s1_lock_ratio", "trail_activate_r", "trail_distance_r"];
 
+pub fn definition_v5() -> StrategyDefinition {
+    StrategyDefinition {
+        strategy_id: ID.into(),
+        code_version: V5.into(),
+        sizing_policy: "fixed_v1".into(),
+        ..Default::default()
+    }
+}
+
 pub fn validate_definition(d: &StrategyDefinition) -> Result<()> {
+    if d.is_p4_v5() {
+        ensure!(
+            d.exit_policy == "n_exit_v1" && d.sizing_policy == "fixed_v1" && d.parameters.is_null(),
+            "P4 V5 高顺 B 固定两手，使用原策略分批退出，不接受旧版参数"
+        );
+        return Ok(());
+    }
     if d.strategy_id != ID {
         ensure!(
             !matches!(d.exit_policy.as_str(), EXIT | AK_EXIT) && d.sizing_policy != SIZING,
@@ -521,6 +538,7 @@ pub fn register(r: &mut StrategyRegistry) {
             V4,
         )?))
     });
+    r.register_strategy(ID, V5, |_| Ok(crate::trader::strategy::p4_high_alignment()));
     r.register_sizing(SIZING, Arc::new(RiskBudget));
     r.register_exit(EXIT, Arc::new(P4Exit));
     r.register_exit(AK_EXIT, Arc::new(ak::FixedS1AkExit));
@@ -529,7 +547,15 @@ pub fn register(r: &mut StrategyRegistry) {
 pub fn preset() -> Value {
     json!({
         "id": ID,
-        "label": "P4 V3 · 原生 S1 全平 + 首根反向 K 保护",
+        "label": "P4 V5 · 高顺 B · 能化固定两手分批追踪",
+        "definition": definition_v5()
+    })
+}
+
+pub fn legacy_preset() -> Value {
+    json!({
+        "id": "n_p4_v3",
+        "label": "P4 V3（旧版对照）· 原生 S1 全平 + 首根反向 K 保护",
         "definition": definition_v3(P4Parameters::reference_snapshot())
     })
 }

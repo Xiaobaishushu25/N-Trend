@@ -988,6 +988,9 @@ interface StrategyNoteMeta {
 const STRATEGY_NOTE_MAP: Record<string, StrategyNoteMeta> = {
   zero_volume_at_price: { category: '金额风控', text: '拟报价格下允许手数为零', tooltip: '按当前拟报价格复核后没有可批准的开仓手数，本次信号终止。' },
   v3_score_below_min: { category: 'V3 评分筛选', text: 'V3-Clean 综合评分未达门槛', tooltip: '该信号按 score_v3 计算的 V3-Clean 综合评分低于 P4 设定的准入下限。' },
+  energy_low_er: { category: '能化高顺', text: '板块 ER23 偏低', tooltip: '首次触价时，能化八品种最近 23 根 15 分钟线的路径效率低于 0.226527（显示值取整）。' },
+  energy_not_aligned: { category: '能化高顺', text: '同行逆向或持平', tooltip: '剔除自身后的七品种累计等权收益须与交易方向一致。' },
+  energy_unavailable: { category: '能化高顺', text: '缺少有效板块快照', tooltip: '首次触价前快照缺失、过期或数据不完整。本次跳过，不事后补开。' },
   v3_clean_unavailable: { category: 'V3 评分筛选', text: 'V3-Clean 评分数据不可用', tooltip: '预警产生时未能取得完整的 V3-Clean 特征或分值，P4 保守跳过该信号。' },
   s1_wick_at_least_half: { category: '入场筛选', text: 'S1 目标侧影线达到 50%', tooltip: '按拟报限价判断执行目标为 S1。做多看上影线，做空看下影线，影线占 S1 K 线振幅至少 50% 时拦截开仓。' },
   contract_rollover: { category: '换月保护', text: '主力合约已切换，撤销待开仓单', tooltip: '待开仓信号绑定的实际合约与当前主力合约不同，撤销剩余开仓意图。' },

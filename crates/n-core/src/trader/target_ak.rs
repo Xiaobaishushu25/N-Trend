@@ -417,8 +417,10 @@ impl Book {
         self.0.values().any(|r| r.lane != Lane::Live)
     }
     pub(super) fn summary(&self, history: &[TradeRecord]) -> Value {
+        // Only trades with an AK record can contribute to either lane.
         let actual: HashMap<_, _> = history
             .iter()
+            .filter(|r| self.0.contains_key(&r.condition_order_id))
             .map(|r| (r.condition_order_id.as_str(), r))
             .collect();
         let summarize = |lane| {

@@ -1043,6 +1043,9 @@ impl CandidateStrategy {
     }
 }
 impl Strategy for CandidateStrategy {
+    fn timer_uses_live_context(&self) -> bool {
+        true
+    }
     fn handles_event(&self, event: &StrategyEvent) -> bool {
         matches!(event, StrategyEvent::Signal { source, .. } if source == N_STRATEGY)
             || matches!(event, StrategyEvent::Quote(_) | StrategyEvent::Timer { .. })
@@ -1123,7 +1126,7 @@ impl Strategy for CandidateStrategy {
         let mut state: State = if value.is_null() {
             State::default()
         } else {
-            serde_json::from_value(value.clone())?
+            State::deserialize(&*value)?
         };
         let mut actions = vec![];
         match event {

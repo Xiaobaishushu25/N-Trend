@@ -643,3 +643,64 @@ fn old_binary_can_load_sqlite_records_written_by_new_binary_on_rollback() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn p2_timer_live_context_preserves_holiday_exit_cancellation_and_clocks() {
+    use crate::trader::candidates;
+    let def = candidates::definition(candidates::P2, parameters());
+    let strategy = StrategyRegistry::default().strategy(&def).unwrap();
+    assert!(strategy.timer_uses_live_context());
+    let mut s = ExecutionState::default();
+    for (id, status) in [
+        ("pending", ConditionState::Working),
+        ("partial", ConditionState::PartFilled),
+        ("closing", ConditionState::Closing),
+        ("done", ConditionState::Closed),
+        ("late", ConditionState::Canceled),
+    ] {
+        let mut c = test_condition(id, "PB0", "pb2611");
+        c.state = status;
+        c.origin.signal_id = id.into();
+        c.origin.strategy_version = def.revision.clone();
+        s.conditions.insert(id.into(), c);
+    }
+    let pos: ManagedPosition = serde_json::from_value(json!({"id":"closing","condition_order_id":"closing",
+        "symbol":"PB0","instrument_id":"pb2611","direction":"up","tier":"large","fill_price":1001.,
+        "initial_stop_price":980.,"target_price":1043.,"risk":21.,"volume":1,"open_ts":"2026-09-30 10:00:00",
+        "bars_held":0,"max_mfe_r":0.,"max_mae_r":0.,"trailing_grade":0,"current_stop_price":980.,
+        "lot1_closed":false,"is_closed":false})).unwrap();
+    let mut closed = pos.clone();
+    closed.id = "done".into();
+    closed.is_closed = true;
+    closed.volume = 0;
+    let event = StrategyEvent::Timer {
+        timestamp: candidates::parse_time("2026-09-30 14:46:01").unwrap(),
+    };
+    let run = |conditions: &[ConditionOrder], positions: &[ManagedPosition]| {
+        let mut state = json!({"seen":["keep"],"decisions":{},"pending":{"partial":{"buckets":{}},"closing":{"buckets":{}},"done":{"buckets":{}}},
+            "holding":{"closing":{"buckets":{}},"done":{"buckets":{}}}});
+        let ctx = StrategyContext {
+            instance_id: "test",
+            conditions,
+            positions,
+            orders: &[],
+            account: None,
+            quotes: &Default::default(),
+            config: &ExecutionConfig::default(),
+            allow_entries: false,
+        };
+        let intents = strategy.on_event(&event, &ctx, &mut state).unwrap();
+        assert!(intents
+            .iter()
+            .any(|i| matches!(i,TradeIntent::Close{position_id,..} if position_id=="closing")));
+        assert!(intents.iter().any(
+            |i| matches!(i,TradeIntent::CancelEntry{condition_id,..} if condition_id=="pending")
+        ));
+        (serde_json::to_value(intents).unwrap(), state)
+    };
+    let full = s.conditions.values().cloned().collect::<Vec<_>>();
+    let live = s.active_conditions_for_revision(&def.revision, &HashSet::from(["late".into()]));
+    assert!(live.iter().any(|c| c.id == "late"));
+    assert!(!live.iter().any(|c| c.id == "done"));
+    assert_eq!(run(&full, &[pos.clone(), closed]), run(&live, &[pos]));
+}

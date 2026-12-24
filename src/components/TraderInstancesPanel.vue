@@ -356,7 +356,8 @@ const isP3 = computed(() => strategy.value?.strategy_id === 'n_p3_v1')
 const isP4 = computed(() => strategy.value?.strategy_id === 'n_p4_v1')
 const isP4V3 = computed(() => isP4.value && ['3', '4'].includes(strategy.value?.code_version || ''))
 const isP4V4 = computed(() => isP4.value && strategy.value?.code_version === '4')
-const isBudgeted = computed(() => isP3.value || isP4.value)
+const isP4V5 = computed(() => isP4.value && strategy.value?.code_version === '5')
+const isBudgeted = computed(() => isP3.value || (isP4.value && !isP4V5.value))
 const isP3Single = computed(() => isP3.value && ['4', '5', '6'].includes(strategy.value?.code_version || ''))
 const isP3FixedRr = computed(() => isP3.value && ['5', '6'].includes(strategy.value?.code_version || ''))
 const isP3V6 = computed(() => isP3.value && strategy.value?.code_version === '6')
@@ -373,6 +374,15 @@ function lockP3SingleParameters() {
 function onStrategyVersionChanged() {
   lockP3SingleParameters()
   if (!strategy.value || !isP4.value) return
+  if (isP4V5.value) {
+    applyPreset('n_p4_v1')
+    return
+  }
+  if (strategy.value.sizing_policy === 'fixed_v1') {
+    const version = strategy.value.code_version
+    applyPreset('n_p4_v3')
+    strategy.value.code_version = version
+  }
   strategy.value.exit_policy = isP4V3.value ? 'p4_fixed_s1_ak_exit_v1' : 'p4_exit_v1'
   try {
     const next = JSON.parse(parameters.value)
@@ -456,7 +466,7 @@ const localDate = (timestamp: number) => {
 const from = ref(localDate(Date.now() - 30 * 86400000))
 const to = ref(localDate(Date.now()))
 const number = (v: unknown, digits = 2) => typeof v === 'number' && Number.isFinite(v) ? v.toFixed(digits) : '—'
-const moduleLabel = (id: string) => ({ n_b5_six: '六品种 B5', b5_structural_exit_v1: 'B5 结构目标与固定止损', n_pattern: 'N 字形', n_exit_v1: '现有 N 字形退出', n_score_v1: '现有评分分档', fixed_v1: '计划手数', protect_only_v1: '保护价退出', n_p2: 'P2 · ATR / 原 S1', p2_fixed_exit_v1: 'P2 固定止损与原 S1', candidate_one_lot_v1: 'P2 固定一手', n_p3_v1: 'P3 · 金额预算', p3_exit_v1: 'P3 S1 / 分批追踪', risk_budget_v1: '含成本金额预算', n_p4_v1: 'P4 · V3-Clean 评分', p4_exit_v1: 'P4 S1锁盈与延迟追踪', p4_fixed_s1_ak_exit_v1: 'P4 原生 S1 全平与反向 K 保护', p4_risk_budget_v1: 'P4 单手金额预算' }[id] || id)
+const moduleLabel = (id: string) => ({ n_b5_six: '六品种 B5', b5_structural_exit_v1: 'B5 结构目标与固定止损', n_pattern: 'N 字形', n_exit_v1: '现有 N 字形退出', n_score_v1: '现有评分分档', fixed_v1: '计划手数', protect_only_v1: '保护价退出', n_p2: 'P2 · ATR / 原 S1', p2_fixed_exit_v1: 'P2 固定止损与原 S1', candidate_one_lot_v1: 'P2 固定一手', n_p3_v1: 'P3 · 金额预算', p3_exit_v1: 'P3 S1 / 分批追踪', risk_budget_v1: '含成本金额预算', n_p4_v1: 'P4', p4_exit_v1: 'P4 S1锁盈与延迟追踪', p4_fixed_s1_ak_exit_v1: 'P4 原生 S1 全平与反向 K 保护', p4_risk_budget_v1: 'P4 单手金额预算' }[id] || id)
 
 const connectionTooltip = computed(() => {
   if (trader.errorMsg) return trader.errorMsg
@@ -480,7 +490,7 @@ function presetKey(p: { id?: string; definition: { strategy_id: string; code_ver
 }
 
 function applyPreset(id: string) {
-  const preset = presets.value.find(p => presetKey(p) === id || p.definition.strategy_id === id)
+  const preset = presets.value.find(p => presetKey(p) === id || (id !== 'n_pattern' && p.definition.strategy_id === id))
   if (!preset) {
     if (id === 'n_pattern' && strategy.value) {
       strategy.value = { ...strategy.value, strategy_id: id, code_version: '1', exit_policy: 'n_exit_v1', sizing_policy: 'n_score_v1', parameters: null }
@@ -490,6 +500,15 @@ function applyPreset(id: string) {
   }
   strategy.value = JSON.parse(JSON.stringify(preset.definition)) as StrategyDefinition
   parameters.value = JSON.stringify(strategy.value.parameters, null, 2)
+  if (isP4V5.value) {
+    const catalog = trader.instanceCatalog
+    const original = catalog?.instances.find(row => row.instance.id === catalog.default_instance_id)
+    if (config.value && original?.config) {
+      const { mode, quote_source } = config.value
+      config.value = { ...original.config, mode, quote_source }
+    }
+    return
+  }
   if (config.value) Object.assign(config.value, { min_entry_risk_ticks: 10, default_large_volume: 1, default_small_volume: 1, entry_offset_ticks: 0, exit_offset_ticks: 0, max_chase_ticks: 0, entry_wait_seconds: 3, order_wait_seconds: 3 })
 }
 
@@ -627,7 +646,7 @@ function openConfigure() {
     config.value.quote_source = 'ctp'
   }
   strategy.value = { ...selected.value.strategy }
-  parameters.value = JSON.stringify(selected.value.strategy.parameters ?? {}, null, 2)
+  parameters.value = JSON.stringify(selected.value.strategy.parameters ?? null, null, 2)
   renameInstanceName.value = selected.value.instance.name
   dialogError.value = ''
   dialog.value = 'configure'
@@ -657,7 +676,7 @@ async function create() {
     const candidateConfig: ExecutionConfig = { mode: 'SemiAuto', max_risk_percent: 1, daily_loss_limit_r: 3, default_large_volume: 1, default_small_volume: 1, order_wait_seconds: 3, entry_offset_ticks: 0, exit_offset_ticks: 0, max_chase_ticks: 0, entry_wait_seconds: 3, max_exit_slippage_ticks: 0, min_entry_risk_ticks: 10, quote_source: 'ctp' }
     if (creatingSimnow) dialogStatus.value = '正在创建暂停实例，并等待柜台验证账号、密码和认证码…'
     const result = await api.traderInstanceRequest<{ instance_id: string }>('create', undefined, { name: name.value, ...(creatingSimnow ? { simnow: { ...simnow.value } } : { account }), copy_from: copyFrom.value,
-      ...(preset ? { strategy: preset.definition, config: candidateConfig } : {}) })
+      ...(preset ? { strategy: preset.definition, ...(preset.definition.strategy_id === 'n_p4_v1' && preset.definition.code_version === '5' ? { copy_from: 'default' } : { config: candidateConfig }) } : {}) })
     // Record this before follow-up refreshes: the server may already have
     // created the instance even if a later client refresh fails.
     createdInstanceId = result.instance_id
@@ -1541,7 +1560,8 @@ watch(
                   <option v-for="p in presets" :key="presetKey(p)" :value="presetKey(p)">{{ p.label }}</option>
                 </select>
               </div>
-              <p v-if="createPreset === 'n_p4_v1'" class="field-hint">P4 V3 固定一手，默认风险预算 600 元。到原生 S1 全平，+1R 前的首根完整反向 15m K 可收紧一次止损。</p>
+              <p v-if="createPreset === 'n_p4_v1' && presets.some(p => p.definition.strategy_id === 'n_p4_v1' && p.definition.code_version === '5')" class="field-hint">P4 V5 高顺 B 固定两手。仅能化八品种，首次触价检查 ER23 和同行方向。1R 平一手，余仓保本追踪。其余执行配置沿用默认实例。</p>
+              <p v-else-if="createPreset === 'n_p4_v3' || createPreset === 'n_p4_v1'" class="field-hint">P4 V3 固定一手，默认风险预算 600 元。到原生 S1 全平，+1R 前的首根完整反向 15m K 可收紧一次止损。</p>
               <p v-else-if="createPreset === 'n_p3_v1'" class="field-hint">P3 V6 按 600 元含成本预算最多开一手。沿用 V5 准入，符合开盘快速到价条件时转入 5 分钟 AK 保护。</p>
               <p v-else-if="createPreset === 'n_p2_v2'" class="field-hint">P2 V2 准入门槛评分为 2.5（原版 P2 为 3.0），其余固定一手、10 tick 最小风险与 ATR 过滤规则保持一致。</p>
               <p v-else-if="createPreset" class="field-hint">候选策略使用固定一手、10 tick 最小风险和半自动模式。创建后请核对费用与日历；六品种 B5 固定交易 EG、PP、PVC、JD、SR、CJ。</p>
@@ -1686,7 +1706,8 @@ watch(
                   <select v-model="strategy.code_version" class="form-select" @change="onStrategyVersionChanged">
                     <option v-for="s in trader.instanceCatalog?.modules.strategies.filter(s => s.id === strategy?.strategy_id)" :key="s.version" :value="s.version">{{ s.version }}</option>
                   </select>
-                  <span v-if="isP4V4" class="field-hint">P4 V4（开发中）：V3 基础 + ATR20/ATR60 扩张态门槛；0=仅记录，&gt;0 拦截低于门槛的信号。</span>
+                  <span v-if="isP4V5" class="field-hint">高顺 B 只接收能化八品种，评分 ≥ 2.5，首次触价检查高 ER 和同行方向。固定两手，不按评分分档。套用时复制默认实例配置，保留本实例模式和行情源。</span>
+                  <span v-else-if="isP4V4" class="field-hint">P4 V4（开发中）：V3 基础 + ATR20/ATR60 扩张态门槛；0=仅记录，&gt;0 拦截低于门槛的信号。</span>
                   <span v-else-if="isP4V3" class="field-hint">P4 V3：原生 S1 全平与首根反向 K 保护。</span>
                   <span v-else-if="isP4" class="field-hint">P4 V2：S1 锁盈与延迟追踪。</span>
                   <span v-else-if="isP3V6" class="field-hint">持仓有利跳空、开盘未达 S1，60 秒内首次触及原生 S1 时暂停固定止盈。完整反向 5 分钟 K 线极值外一跳保护，只收紧。</span>
@@ -1699,24 +1720,24 @@ watch(
 
                 <div class="form-row">
                   <label class="form-label">退出模块</label>
-                  <select v-model="strategy.exit_policy" class="form-select" :disabled="isBudgeted">
+                  <select v-model="strategy.exit_policy" class="form-select" :disabled="isBudgeted || isP4V5">
                     <option v-for="id in trader.instanceCatalog?.modules.exit_policies" :key="id" :value="id">{{ moduleLabel(id) }}</option>
                   </select>
                 </div>
 
                 <div class="form-row">
                   <label class="form-label">仓位模块</label>
-                  <select v-model="strategy.sizing_policy" class="form-select" :disabled="isBudgeted">
+                  <select v-model="strategy.sizing_policy" class="form-select" :disabled="isBudgeted || isP4V5">
                     <option v-for="id in trader.instanceCatalog?.modules.sizing_policies" :key="id" :value="id">{{ moduleLabel(id) }}</option>
                   </select>
                 </div>
 
-                <div class="form-row">
+                <div v-if="!isP4V5" class="form-row">
                   <label class="form-label">大仓手数</label>
                   <input v-model.number="config.default_large_volume" type="number" min="1" class="form-input" :disabled="isBudgeted" required>
                 </div>
 
-                <div class="form-row">
+                <div v-if="!isP4V5" class="form-row">
                   <label class="form-label">小仓手数</label>
                   <input v-model.number="config.default_small_volume" type="number" min="1" class="form-input" :disabled="isBudgeted" required>
                 </div>
@@ -1770,7 +1791,7 @@ watch(
                 </div>
               </div>
 
-              <div v-if="isP4" class="form-grid">
+              <div v-if="isP4 && !isP4V5" class="form-grid">
                 <div class="form-row">
                   <label class="form-label">单笔风险预算（元）</label>
                   <input v-model.number="p3Budget" type="number" min="1" step="any" class="form-input" required>
@@ -1833,12 +1854,13 @@ watch(
                   </div>
               </div>
 
-              <div class="form-row full-width">
+              <div v-if="!isP4V5" class="form-row full-width">
                 <label class="form-label">策略模块参数 (JSON)</label>
                 <textarea v-model="parameters" rows="4" spellcheck="false" class="form-textarea font-mono" />
               </div>
 
               <p v-if="isB5" class="field-hint">六品种 B5：最近合格 A、不合并摆点、目标成本比≤10%、A 净实体同向；小时不顺向同组同向最多两单，同 A 两次原止损后停试。固定一手，独立生成新预警。</p>
+              <p v-else-if="isP4V5" class="field-hint">1R 平一手，成交后余仓保本。浮盈达到 1.6R 后跟踪距离为 0.8R，保留远端 S1 目标。旧条件单和持仓沿用冻结版本。</p>
               <p v-else-if="isP4" class="field-hint">固定一手，Grade A/B、S1 ATR20% ≥0.30%、净 RR ≥0.6。已有条件单和持仓由各自冻结的版本管理。</p>
               <p v-else-if="isP3Single" class="field-hint">最多一手，原生 S1 不足 1R 时仍按实际 1R 全平。修改配置只影响之后的新信号。</p>
               <p v-else-if="isP3" class="field-hint">P3 按含成本风险预算开 0～2 手，入场委托三秒未全成撤销剩余量。双手分批模式确认首手成交后才保护余仓。S1 净盈亏比准入按原生结构计算。修改配置只影响之后的新信号。</p>

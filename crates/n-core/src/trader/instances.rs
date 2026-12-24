@@ -60,6 +60,8 @@ struct Catalog {
 }
 #[derive(Debug, Default)]
 pub struct QuoteBatch {
+    pub batch_id: u64,
+    pub received: Option<std::time::Instant>,
     pub enqueued: Option<std::time::Instant>,
     pub dispatch_elapsed: std::time::Duration,
     pub events: Vec<ReceivedExecutionQuote>,
@@ -212,6 +214,7 @@ impl InstanceManager {
                 .clone();
             let runtime = if d.id == DEFAULT_INSTANCE {
                 default.bind(&account.id, &d.id).await?;
+                default.quote_routing().await;
                 let (quote_tx, quote_rx) = tokio::sync::mpsc::channel(64);
                 Arc::new(InstanceRuntime {
                     control: Mutex::new(()),
@@ -282,6 +285,7 @@ impl InstanceManager {
         engine.registry = self.registry.clone();
         let engine = Arc::new(engine);
         let _ = engine.pause(true).await;
+        engine.quote_routing().await;
         let (quote_tx, quote_rx) = tokio::sync::mpsc::channel(64);
         Arc::new(InstanceRuntime {
             definition: d,
@@ -405,6 +409,7 @@ impl InstanceManager {
         if let Some(definition) = definition {
             engine.set_definition(definition).await?;
         }
+        engine.quote_routing().await;
         let (quote_tx, quote_rx) = tokio::sync::mpsc::channel(64);
         Ok(Arc::new(InstanceRuntime {
             control: Mutex::new(()),

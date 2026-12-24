@@ -191,6 +191,7 @@ async fn record_energy_closes(ctx: Arc<ServerContext>) {
     let mut ticker = tokio::time::interval(Duration::from_secs(5));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut last = None;
+    let mut cached = None;
     while !ctx.is_shutting_down.load(Ordering::Relaxed) {
         ticker.tick().await;
         if !ctx.scheduler_running.load(Ordering::Relaxed) {
@@ -198,7 +199,26 @@ async fn record_energy_closes(ctx: Arc<ServerContext>) {
         }
         let now = chrono::Utc::now().naive_utc() + chrono::Duration::hours(8);
         match n_core::storage::energy_regime::record_due_bar(&ctx.db, now, last).await {
-            Ok(saved) => last = saved,
+            Ok(saved) => {
+                if cached.is_none() || saved != last {
+                    match n_core::storage::energy_regime::latest(&ctx.db).await {
+                        Ok(bar) => {
+                            cached = bar.map(Arc::new);
+                            last = saved;
+                        }
+                        Err(error) => tracing::warn!("读取能化收盘快照失败: {error:#}"),
+                    }
+                }
+                if let Some(bar) = &cached {
+                    if let Some(manager) = ctx.instances.get() {
+                        for rt in manager.all().await {
+                            rt.engine.publish_energy_bar(bar.clone());
+                        }
+                    } else {
+                        ctx.execution_engine.publish_energy_bar(bar.clone());
+                    }
+                }
+            }
             Err(error) => tracing::warn!("能化环境收盘记录失败，将重试: {error:#}"),
         }
     }

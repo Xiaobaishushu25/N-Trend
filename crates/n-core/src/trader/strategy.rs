@@ -57,6 +57,23 @@ pub struct StrategyDefinition {
     #[serde(default)]
     pub parameters: Value,
 }
+impl StrategyDefinition {
+    pub fn is_p4_v5(&self) -> bool {
+        self.strategy_id == super::candidates::p4::ID && self.code_version == super::candidates::p4::V5
+    }
+
+    pub fn uses_n_entry(&self) -> bool {
+        self.strategy_id == N_STRATEGY || self.is_p4_v5()
+    }
+
+    pub fn uses_v3_clean(&self) -> bool {
+        self.strategy_id == super::candidates::p4::ID && !self.is_p4_v5()
+    }
+
+    pub fn accepts_symbol(&self, symbol: &str) -> bool {
+        !self.is_p4_v5() || crate::storage::energy_regime::BASKET.contains(&symbol)
+    }
+}
 impl Default for StrategyDefinition {
     fn default() -> Self {
         Self {
@@ -275,6 +292,12 @@ pub trait Strategy: Send + Sync {
     fn handles_event(&self, _event: &StrategyEvent) -> bool {
         true
     }
+    /// Opt in only if the timer needs the same active positions, unsettled
+    /// orders and associated conditions as a quote. Archives remain available
+    /// by default, including to third-party implementations.
+    fn timer_uses_live_context(&self) -> bool {
+        false
+    }
     fn event_state_scope(&self, _event: &StrategyEvent) -> EventStateScope {
         EventStateScope::Full
     }
@@ -395,6 +418,9 @@ impl Strategy for SharedStrategy {
     fn handles_event(&self, event: &StrategyEvent) -> bool {
         self.0.handles_event(event)
     }
+    fn timer_uses_live_context(&self) -> bool {
+        self.0.timer_uses_live_context()
+    }
     fn event_state_scope(&self, event: &StrategyEvent) -> EventStateScope {
         self.0.event_state_scope(event)
     }
@@ -441,7 +467,9 @@ impl Default for StrategyRegistry {
             strategy_cache: Arc::new(RwLock::new(HashMap::new())),
             validated_cache: Arc::new(RwLock::new(HashMap::new())),
         };
-        r.register_strategy(N_STRATEGY, N_VERSION, |_| Ok(Box::new(NPatternStrategy)));
+        r.register_strategy(N_STRATEGY, N_VERSION, |_| {
+            Ok(Box::new(NPatternStrategy { energy_only: false }))
+        });
         r.register_exit("n_exit_v1", Arc::new(NExitPolicy));
         r.register_exit("protect_only_v1", Arc::new(ProtectOnly));
         r.register_sizing("n_score_v1", Arc::new(NScoreSizing));
@@ -576,13 +604,20 @@ impl StrategyRegistry {
         presets.push(super::b5::preset());
         presets.push(super::candidates::p3::preset());
         presets.push(super::candidates::p4::preset());
+        presets.push(super::candidates::p4::legacy_preset());
         serde_json::json!({"strategies":self.strategies.keys().map(|(id,v)|serde_json::json!({"id":id,"version":v})).collect::<Vec<_>>(),
             "exit_policies":self.exits.keys().collect::<Vec<_>>(), "sizing_policies":self.sizing.keys().collect::<Vec<_>>(),
             "presets":presets})
     }
 }
 
-struct NPatternStrategy;
+pub(super) fn p4_high_alignment() -> Box<dyn Strategy> {
+    Box::new(NPatternStrategy { energy_only: true })
+}
+
+struct NPatternStrategy {
+    energy_only: bool,
+}
 impl Strategy for NPatternStrategy {
     fn handles_event(&self, event: &StrategyEvent) -> bool {
         matches!(event,StrategyEvent::Signal{source,..} if source==N_STRATEGY)
@@ -596,7 +631,12 @@ impl Strategy for NPatternStrategy {
         let StrategyEvent::Signal { source, payload: p } = event else {
             return Ok(vec![]);
         };
-        if source != N_STRATEGY || !c.allow_entries {
+        if source != N_STRATEGY
+            || !c.allow_entries
+            || (self.energy_only
+                && !crate::storage::energy_regime::BASKET
+                    .contains(&p["symbol"].as_str().unwrap_or("")))
+        {
             return Ok(vec![]);
         }
         let score = p["entry_score"].as_f64().unwrap_or(0.0);
@@ -635,7 +675,7 @@ impl Strategy for NPatternStrategy {
             stop_price: Some(stop),
             target_price: Some(target),
             risk_per_unit: risk,
-            requested_volume: 1,
+            requested_volume: if self.energy_only { 2 } else { 1 },
             created_at: p["created_at_epoch"]
                 .as_i64()
                 .unwrap_or_else(|| chrono::Utc::now().timestamp()),

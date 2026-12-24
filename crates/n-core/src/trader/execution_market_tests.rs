@@ -221,3 +221,32 @@ async fn failed_scoped_callback_preserves_clock_and_archive_and_pauses_entries()
         json!({"clock":7,"decisions":{"old":"keep"}})
     );
 }
+
+#[tokio::test]
+async fn idle_bar_shares_conditions_but_overdue_and_advancing_bars_still_write() {
+    let counter = Counter::new();
+    let e = counter.engine(ExecutionMode::FullAuto, 2);
+    ready(&e, vec![], vec![]).await;
+    let id = register(&e, 1000., 990.).await;
+    let bar = |ts: &'static str| e.on_price_update("PB0", 1000., 990., 995., ts, true);
+    let before = e.state.lock().await.conditions.clone();
+    bar("2026-10-16 09:45:00").await.unwrap();
+    bar("2026-10-16 10:00:00").await.unwrap();
+    assert!(Arc::ptr_eq(&before.0, &e.state.lock().await.conditions.0));
+    bar("2026-10-16 10:15:00").await.unwrap();
+    bar("2026-10-16 10:15:00").await.unwrap();
+    assert_eq!(before[&id].bars_waited, 0);
+    {
+        let mut s = e.state.lock().await;
+        let c = s.conditions.get_mut(&id).unwrap();
+        assert_eq!(c.bars_waited, 1);
+        c.warning_bar_ts = "2026-10-16 11:00:00".into();
+        c.max_wait_bars = 0;
+    }
+    bar("2026-10-16 10:30:00").await.unwrap();
+    let s = e.state.lock().await;
+    assert_eq!(s.conditions[&id].state, ConditionState::Expired);
+    assert_eq!(s.conditions[&id].bars_waited, 1);
+    assert!(s.entry_stops.contains_key(&id));
+    assert!(counter.inserts().is_empty());
+}

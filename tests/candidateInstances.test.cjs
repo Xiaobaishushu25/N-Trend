@@ -4,13 +4,15 @@ const fs = require('node:fs')
 const vm = require('node:vm')
 const ts = require('typescript')
 
-function setup({ p3V4 = false } = {}) {
+function setup({ p3V4 = false, p4V5 = false } = {}) {
   const preset = { label: 'P2', definition: { strategy_id: 'n_p2', code_version: '1', revision: '1', exit_policy: 'p2_fixed_exit_v1', sizing_policy: 'candidate_one_lot_v1', parameters: { fees: { id: 'frozen' }, calendar: { id: 'frozen-calendar' } } } }
   const p2v2Preset = { label: 'P2 V2', definition: { strategy_id: 'n_p2', code_version: '2', revision: '1', exit_policy: 'p2_fixed_exit_v1', sizing_policy: 'candidate_one_lot_v1', parameters: { fees: { id: 'frozen' }, calendar: { id: 'frozen-calendar' } } } }
   const p3Preset = { label: p3V4 ? 'P3 V4' : 'P3', definition: { strategy_id: 'n_p3_v1', code_version: p3V4 ? '4' : '3', revision: '1', exit_policy: 'p3_exit_v1', sizing_policy: 'risk_budget_v1', parameters: { fees: { id: 'p3-fees' }, calendar: { id: 'p3-calendar' }, risk_budget_yuan: 600, max_lots: p3V4 ? 1 : 2, exit_mode: 'fixed_s1', min_net_rr: 1, entry_cutoffs: {} } } }
   const p4Preset = { label: 'P4 V3', definition: { strategy_id: 'n_p4_v1', code_version: '3', revision: '1', exit_policy: 'p4_fixed_s1_ak_exit_v1', sizing_policy: 'p4_risk_budget_v1', parameters: { fees: { id: 'p4-fees' }, calendar: { id: 'p4-calendar' }, risk_budget_yuan: 600, max_lots: 1, min_v3_clean: 38, min_net_rr: 0.6, max_target_atr: 3.5, no_follow_stop_r: -0.6, entry_cutoffs: {} } } }
+  const p4New = { id: 'n_p4_v1', label: 'P4 V5', definition: { strategy_id: 'n_p4_v1', code_version: '5', revision: '1', exit_policy: 'n_exit_v1', sizing_policy: 'fixed_v1', parameters: null } }
+  const p4Presets = p4V5 ? [p4New, { ...p4Preset, id: 'n_p4_v3' }] : [p4Preset]
   const calls = []
-  const trader = { instanceCatalog: { instances: [], modules: { presets: [preset, p2v2Preset, p3Preset, p4Preset] } }, selectedInstanceId: 'default',
+  const trader = { instanceCatalog: { instances: [], modules: { presets: [preset, p2v2Preset, p3Preset, ...p4Presets] } }, selectedInstanceId: 'default',
     async loadInstances() {}, async selectInstance(id) { this.selectedInstanceId = id } }
   const context = { exports: {}, Date, console, crypto: { randomUUID: () => 'fixture' }, defineEmits: () => () => {},
     require(name) {
@@ -165,6 +167,37 @@ test('deletion requires a paused instance and exact name, then returns to defaul
   assert.equal(calls[0][2].action, 'delete')
   assert.equal(trader.selectedInstanceId, 'default')
   assert.equal(ui.dialog.value, null)
+})
+
+test('P4 V5 stays in P4, switches back to V3 and leaves original N on v1', async () => {
+  const { ui, trader, calls } = setup({ p4V5: true })
+  trader.instanceCatalog.default_instance_id = 'default'
+  trader.instanceCatalog.instances.push({ instance: { id: 'default' }, config: { mode: 'FullAuto', entry_wait_seconds: 7 } })
+  ui.config.value = { mode: 'MonitorOnly', quote_source: 'ctp' }
+  ui.applyPreset('n_p4_v3')
+  ui.strategy.value.code_version = '5'
+  ui.onStrategyVersionChanged()
+  assert.equal(ui.strategy.value.strategy_id, 'n_p4_v1')
+  assert.equal(ui.strategy.value.code_version, '5')
+  assert.equal(ui.strategy.value.exit_policy, 'n_exit_v1')
+  assert.equal(ui.strategy.value.sizing_policy, 'fixed_v1')
+  assert.equal(ui.parameters.value, 'null')
+  assert.equal(ui.config.value.entry_wait_seconds, 7)
+  assert.equal(ui.config.value.mode, 'MonitorOnly')
+  ui.strategy.value.code_version = '3'
+  ui.onStrategyVersionChanged()
+  assert.equal(ui.strategy.value.exit_policy, 'p4_fixed_s1_ak_exit_v1')
+  assert.equal(ui.strategy.value.sizing_policy, 'p4_risk_budget_v1')
+  assert.equal(JSON.parse(ui.parameters.value).max_lots, 1)
+  ui.applyPreset('n_pattern')
+  assert.equal(ui.strategy.value.code_version, '1')
+  assert.equal(ui.strategy.value.sizing_policy, 'n_score_v1')
+  ui.createPreset.value = 'n_p4_v1'
+  ui.contracts.value = [{ symbol: 'bu2701', multiplier: '10', margin: '10', open: '3', close: '3', today: '3' }]
+  await ui.create()
+  assert.equal(calls[0][2].strategy.code_version, '5')
+  assert.equal(calls[0][2].copy_from, 'default')
+  assert.equal(calls[0][2].config, undefined)
 })
 
 test('P4 V3 creation and version switching pair the native S1 and AK exit', async () => {

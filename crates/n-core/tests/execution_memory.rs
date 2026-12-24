@@ -414,3 +414,144 @@ fn historical_replay_memory() {
         Sha256::digest(&before)
     );
 }
+
+#[test]
+#[ignore = "five checkpointed offline accounts; run alone with --test-threads=1"]
+fn night_timer_and_idle_bars() {
+    use n_core::trader::{
+        broker::{BrokerClient, ReplayBroker},
+        execution::ReplayClock,
+        strategy::StrategyEvent,
+    };
+    use sha2::{Digest, Sha256};
+    use std::sync::Arc;
+    let root = PathBuf::from(std::env::var_os("NTREND_MEMORY_BACKUP").unwrap());
+    let (_scratch, sources, paths) = copy_backups(root);
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let _enter = rt.enter();
+    let now = n_core::trader::candidates::parse_time("2026-11-30 10:00:00").unwrap();
+    let engines = paths
+        .into_iter()
+        .map(|path| {
+            ExecutionEngine::with_config_path(
+                BrokerClient::Replay(Arc::new(ReplayBroker::default())),
+                ExecutionConfig::default(),
+                Some(path),
+            )
+            .with_clock(Arc::new(ReplayClock::new(now)))
+        })
+        .collect::<Vec<_>>();
+    let mut caches: Vec<_> = engines
+        .iter()
+        .map(|_| ExecutionSnapshotCache::default())
+        .collect();
+    for (e, c) in engines.iter().zip(&mut caches) {
+        rt.block_on(e.quote_routing());
+        rt.block_on(e.on_price_update("ZZPROBE0", 1., 1., 1., "2026-11-30 09:00:00", true))
+            .unwrap();
+        rt.block_on(e.snapshot_fields(c, true)).unwrap();
+    }
+    let timer = |e: &ExecutionEngine, i| {
+        rt.block_on(e.dispatch(StrategyEvent::Timer { timestamp: now + i }))
+            .unwrap()
+    };
+    for (index, e) in engines.iter().enumerate() {
+        println!(
+            "account={} strategy={}",
+            index,
+            rt.block_on(e.definition()).strategy_id
+        );
+        measure("timer20", || {
+            for i in 0..20 {
+                timer(e, i);
+            }
+        });
+    }
+    measure("idle_bar_5", || {
+        for e in &engines {
+            rt.block_on(e.on_price_update("ZZPROBE0", 1., 1., 1., "2026-11-30 09:15:00", true))
+                .unwrap();
+        }
+    });
+    measure("combined_5", || {
+        for minute in [30, 45] {
+            let ts = format!("2026-11-30 09:{minute}:00");
+            for (e, c) in engines.iter().zip(&mut caches) {
+                rt.block_on(e.snapshot_fields(c, true)).unwrap();
+                timer(e, minute);
+                rt.block_on(e.on_price_update("ZZPROBE0", 1., 1., 1., &ts, true))
+                    .unwrap();
+            }
+        }
+    });
+    println!("workload_end");
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        let sample = || {
+            for line in std::fs::read_to_string("/proc/self/status")
+                .unwrap()
+                .lines()
+            {
+                if line.starts_with("VmRSS:")
+                    || line.starts_with("VmHWM:")
+                    || line.starts_with("VmSwap:")
+                {
+                    println!("{line}");
+                }
+            }
+        };
+        println!(
+            "MALLOC_ARENA_MAX={:?}",
+            std::env::var_os("MALLOC_ARENA_MAX")
+        );
+        sample();
+        if std::env::var_os("NTREND_PROBE_TRIM").as_deref() == Some(std::ffi::OsStr::new("1")) {
+            let start = std::time::Instant::now();
+            // SAFETY: no pointers, glibc's process-local trim in the isolated test only.
+            let released = unsafe { libc::malloc_trim(0) };
+            println!(
+                "idle_trim released={released} elapsed={:?}",
+                start.elapsed()
+            );
+            sample();
+        }
+    }
+    for (i, e) in engines.iter().enumerate() {
+        let v = rt.block_on(e.replay_evidence()).unwrap();
+        let mut hash = Sha256::new();
+        for field in [
+            "conditions",
+            "positions",
+            "orders",
+            "closes",
+            "strategy_states",
+            "last_bars",
+            "strategy_bars",
+            "paused",
+            "strategy_error",
+            "entry_stops",
+            "authorized_entries",
+        ] {
+            let mut part = v[field].clone();
+            // Opening pre-assessment backups stamps migration wall time.
+            // Normalize only that timestamp, never live/system classifications.
+            if matches!(field, "positions" | "orders") {
+                for row in part.as_object_mut().unwrap().values_mut() {
+                    if row["execution_assessment"]["classified_by"] == "legacy_migration" {
+                        row["execution_assessment"]["classified_at"] = 0.into();
+                    }
+                }
+            }
+            part.sort_all_objects();
+            if let Some(a) = part.as_array_mut() {
+                a.sort_by_key(|x| x.to_string());
+            }
+            hash.update(serde_json::to_vec(&part).unwrap());
+        }
+        println!("check={i} digest={:x}", hash.finalize());
+    }
+    assert_eq!(sources.len(), engines.len());
+}
