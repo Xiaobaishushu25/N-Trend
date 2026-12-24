@@ -26,10 +26,40 @@ pub fn automatic_backup_window(now: chrono::DateTime<chrono::Utc>) -> bool {
     (16 * 60 + 30..19 * 60 + 30).contains(&(local.hour() * 60 + local.minute()))
 }
 
+/// Prebuilt archives may be copied during additional breaks. Leave ten
+/// minutes for the throttled stream and never continue into a closed window.
+pub fn backup_transfer_window(now: chrono::DateTime<chrono::Utc>, starting: bool) -> bool {
+    use chrono::Timelike;
+    let local = now + chrono::Duration::hours(8);
+    let minute = local.hour() * 60 + local.minute();
+    let margin = if starting { 10 } else { 0 };
+    [(210, 495), (705, 790), (930, 1170)]
+        .into_iter()
+        .any(|(start, end)| (start..end - margin).contains(&minute))
+}
+
+pub const BACKUP_STAMP: &str = "%Y-%m-%d-%H%M%S";
+pub const BACKUP_KEEP: usize = 2;
+
 #[cfg(test)]
 mod tests {
     use super::automatic_backup_window;
     use chrono::{TimeZone, Utc};
+
+    #[test]
+    fn transfer_windows_are_separate_from_snapshot_creation() {
+        let at = |h, m| Utc.with_ymd_and_hms(2026, 12, 23, h, m, 0).unwrap();
+        for time in [at(23, 30), at(4, 0), at(7, 45)] {
+            assert!(super::backup_transfer_window(time, true));
+            assert!(!automatic_backup_window(time));
+        }
+        for time in [at(1, 0), at(5, 30), at(11, 30), at(13, 0), at(18, 30)] {
+            assert!(!super::backup_transfer_window(time, false));
+        }
+        assert!(super::backup_transfer_window(at(11, 19), true));
+        assert!(!super::backup_transfer_window(at(11, 20), true));
+        assert!(super::backup_transfer_window(at(11, 29), false));
+    }
 
     #[test]
     fn backup_window_is_anchored_to_shanghai_time_and_excludes_trading_hours() {

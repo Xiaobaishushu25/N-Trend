@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, defineComponent, h, onMounted, ref } from 'vue'
+import { computed, defineComponent, h, onMounted, onUnmounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import {
   NAlert,
@@ -157,6 +157,17 @@ const authRecord = ref<AuthRecord>({
   device_token: '',
   device_role: 'pc_admin',
   device_name: 'Desktop PC',
+})
+// Suggest the same host on standard HTTPS. Never send a token while editing the URL.
+const httpsSuggestion = computed(() => {
+  try {
+    const url = new URL(authRecord.value.server_url.trim())
+    if (url.protocol !== 'http:' || ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname)
+        || url.username || url.password || url.search || url.hash || (url.port && url.port !== '8081')) return ''
+    url.protocol = 'https:'
+    url.port = ''
+    return url.toString().replace(/\/$/, '')
+  } catch { return '' }
 })
 const serverMeta = ref<MetaDto | null>(null)
 const serverStatus = ref<ServerStatusDto | null>(null)
@@ -725,6 +736,11 @@ const deviceColumns: DataTableColumns<DeviceItemDto> = [
 // ── 5. PC 数据库备份 ──
 const backupStatus = ref<BackupStatus | null>(null)
 const backingUp = ref(false)
+let backupTimer: ReturnType<typeof setInterval> | undefined
+onMounted(() => {
+  if (isTauri()) backupTimer = setInterval(loadBackupStatus, 30000)
+})
+onUnmounted(() => clearInterval(backupTimer))
 
 async function loadBackupStatus() {
   try {
@@ -873,11 +889,15 @@ onMounted(async () => {
           <n-scrollbar class="tab-scroll-area">
             <div class="tab-body-inner">
               <label class="section-title">服务地址与设备凭据</label>
+              <n-alert v-if="httpsSuggestion" type="warning" class="pairing-alert-tip">
+                已阻止远程 HTTP 明文连接。请确认服务器已启用 HTTPS，再更改地址并测试连接。
+                <n-button size="small" @click="authRecord.server_url = httpsSuggestion">改用 HTTPS 地址</n-button>
+              </n-alert>
               <div class="setting-card">
                 <div class="setting-card-row">
                   <div class="row-label">
                     服务器 API 地址
-                    <Tip text="权威服务端 API 地址，如 http://127.0.0.1:8081 或云服务器 HTTPS 域名" />
+                    <Tip text="远程访问请使用 HTTPS，SSH 隧道请填本机回环地址。公网 HTTP 已停用。" />
                   </div>
                   <n-input
                     v-model:value="authRecord.server_url"
@@ -895,7 +915,7 @@ onMounted(async () => {
                 <div class="setting-card-row">
                   <div class="row-label">
                     设备认证 Token
-                    <Tip text="本设备的认证令牌，配对后由服务端下发，妥善保存在系统凭据管理器中。" />
+                    <Tip text="本设备的认证令牌由服务端配对后下发，请勿分享令牌或本机配对配置文件。" />
                   </div>
                   <n-input
                     v-model:value="authRecord.device_token"
@@ -1555,7 +1575,12 @@ onMounted(async () => {
         <div class="tab-pane-container">
           <n-scrollbar class="tab-scroll-area">
             <div class="tab-body-inner">
-              <label class="section-title">PC 每日一致性备份</label>
+              <label class="section-title">数据库备份</label>
+              <n-text depth="3">
+                服务器每天 16:30 起在休市窗口生成快照，无需电脑在线。管理员客户端启动 3 分钟后，
+                在北京时间 03:30–08:15、11:45–13:10、15:30–19:30 补下载。各窗口结束前 10 分钟停止发起新下载。
+                快照包含主库和已登记的交易实例。启用凭据备份后，CTP 登录信息随快照加密保存，无需每次输入密码。
+              </n-text>
               <div class="setting-card">
                 <div class="setting-card-row">
                   <div class="row-label">备份目录位置</div>
@@ -1564,18 +1589,19 @@ onMounted(async () => {
                   </n-text>
                 </div>
                 <div class="setting-card-row">
-                  <div class="row-label">今日备份状态</div>
+                  <div class="row-label">本机最新快照</div>
                   <n-space align="center">
-                    <n-tag :type="backupStatus?.last_backup_date ? 'success' : 'warning'" size="small" round>
-                      {{ backupStatus?.last_backup_date ? `已备份 (${backupStatus.last_backup_date})` : '今日未备份' }}
+                    <n-tag :type="backupStatus?.last_error ? 'warning' : 'info'" size="small" round>
+                      {{ backupStatus?.running ? '正在备份' : backupStatus?.last_backup_date ?? '暂无本地快照' }}
                     </n-tag>
-                    <n-text depth="3" style="font-size: 12px">保留最近 3 份每日快照 (已存 {{ backupStatus?.backup_count ?? 0 }} 份)</n-text>
+                    <n-text depth="3" style="font-size: 12px">服务器和本机各保留最近 2 份，本机已有 {{ backupStatus?.backup_count ?? 0 }} 份</n-text>
+                    <n-text v-if="backupStatus?.last_error" type="warning">{{ backupStatus.last_error }}</n-text>
                   </n-space>
                 </div>
                 <div class="setting-card-row">
                   <div class="row-label">备份操作</div>
                   <n-space>
-                    <n-button type="primary" size="small" :loading="backingUp" @click="triggerBackup">
+                    <n-button type="primary" size="small" :loading="backingUp" :disabled="backupStatus?.running && !backingUp" @click="triggerBackup">
                       <template #icon><n-icon :component="Database" /></template>
                       {{ backingUp ? '正在备份与下载...' : '立即执行快照备份' }}
                     </n-button>

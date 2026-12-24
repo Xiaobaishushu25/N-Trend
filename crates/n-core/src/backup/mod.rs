@@ -3,7 +3,9 @@
 use anyhow::{anyhow, Context, Result};
 use flate2::write::GzEncoder;
 use flate2::Compression;
-use sea_orm::{ConnectionTrait, DatabaseConnection, DbBackend, SqlxSqliteConnector, Statement};
+use sea_orm::{ConnectionTrait, DatabaseConnection};
+
+mod bundle;
 use sha2::{Digest, Sha256};
 use std::fs::File;
 use std::io::{Read, Write};
@@ -19,15 +21,10 @@ pub struct SnapshotResult {
     pub size_bytes: u64,
 }
 
-/// 在 WAL 模式下安全生成一致性 SQLite 数据库快照：
-/// 1. 获取全局备份互斥锁，确保同一时刻仅一个快照任务在执行
-/// 2. 使用 SQLite VACUUM INTO 生成物理隔离的副本
-/// 3. 对副本执行 PRAGMA integrity_check 校验物理一致性
-/// 4. 将副本使用 gzip 进行流式压缩
-/// 5. 计算 gzip 文件的 SHA-256 校验和并返回
 fn cleanup_raw_sqlite_artifacts(path: &Path) {
     let _ = std::fs::remove_file(path);
     let path_str = path.to_string_lossy();
+    let _ = std::fs::remove_file(format!("{path_str}-journal"));
     let _ = std::fs::remove_file(format!("{path_str}-shm"));
     let _ = std::fs::remove_file(format!("{path_str}-wal"));
 }
@@ -47,6 +44,7 @@ fn cleanup_stale_temp_snapshots(temp_dir: &Path) {
 
 pub async fn generate_database_snapshot(
     db: &DatabaseConnection,
+    data_dir: &Path,
     temp_dir: &Path,
 ) -> Result<SnapshotResult> {
     let _guard = match BACKUP_LOCK.try_lock() {
@@ -57,7 +55,21 @@ pub async fn generate_database_snapshot(
             ));
         }
     };
-    std::fs::create_dir_all(temp_dir).context("创建快照临时目录失败")?;
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder
+        .recursive(true)
+        .create(temp_dir)
+        .context("创建快照临时目录失败")?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(temp_dir, std::fs::Permissions::from_mode(0o700))?;
+    }
     cleanup_stale_temp_snapshots(temp_dir);
 
     let unique_id = uuid::Uuid::new_v4().to_string();
@@ -77,49 +89,7 @@ pub async fn generate_database_snapshot(
         return Err(anyhow!("VACUUM INTO 执行失败: {e}"));
     }
 
-    // 校验生成的快照一致性 (VACUUM INTO 重构了全新 B-tree，quick_check 快速且充分)
-    {
-        tracing::info!("🔍 对生成的 SQLite 快照执行完整性校验 (PRAGMA quick_check)...");
-        use sea_orm::sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
-        let options = SqliteConnectOptions::new()
-            .filename(&raw_temp_path)
-            .read_only(true);
-        let snapshot_db = match SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect_with(options)
-            .await
-        {
-            Ok(pool) => SqlxSqliteConnector::from_sqlx_sqlite_pool(pool),
-            Err(e) => {
-                cleanup_raw_sqlite_artifacts(&raw_temp_path);
-                return Err(anyhow!("打开快照校验连接失败: {e}"));
-            }
-        };
-
-        let check_result = snapshot_db
-            .query_one(Statement::from_string(
-                DbBackend::Sqlite,
-                "PRAGMA quick_check;".to_string(),
-            ))
-            .await;
-
-        let is_ok = check_result
-            .ok()
-            .flatten()
-            .and_then(|row| row.try_get_by_index::<String>(0).ok())
-            .map(|val| val == "ok")
-            .unwrap_or(false);
-
-        // 关闭连接后清理可能的 shm/wal
-        let _ = snapshot_db.close().await;
-
-        if !is_ok {
-            cleanup_raw_sqlite_artifacts(&raw_temp_path);
-            return Err(anyhow!("SQLite 快照完整性校验未通过！"));
-        }
-        tracing::info!("✓ 快照完整性校验通过 (ok)");
-    }
-
+    let root = data_dir.to_owned();
     // 压缩为 gzip 并单趟同步计算 SHA-256，放入 spawn_blocking 避免阻塞 Tokio 异步工作线程
     tracing::info!("🗜️ 正在压缩快照为 gzip 格式: {}", gz_temp_path.display());
     let raw_path_clone = raw_temp_path.clone();
@@ -145,6 +115,7 @@ pub async fn generate_database_snapshot(
             }
         }
 
+        bundle::append_and_check(&raw_path_clone, &root)?;
         let mut raw_file = File::open(&raw_path_clone).context("读取未压缩快照失败")?;
         let gz_file = File::create(&gz_path_clone).context("创建 gzip 文件失败")?;
 
@@ -166,6 +137,10 @@ pub async fn generate_database_snapshot(
             encoder.write_all(&buffer[..bytes_read])?;
         }
         let hashing_writer = encoder.finish().context("gzip 压缩完成写入失败")?;
+        hashing_writer
+            .inner
+            .sync_all()
+            .context("同步压缩快照失败")?;
         let sha256_hex = format!("{:x}", hashing_writer.hasher.finalize());
         let total_size = hashing_writer.bytes_written;
 

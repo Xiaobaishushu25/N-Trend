@@ -22,6 +22,7 @@ pub(super) fn spawn(ctx: Arc<ServerContext>, wake: Arc<Notify>, mode: CloseScanM
     );
     tokio::spawn(schedule(ctx.clone(), wake.clone()));
     tokio::spawn(record_energy_closes(ctx.clone()));
+    tokio::spawn(record_energy_context(ctx.clone()));
     tokio::spawn(async move {
         while let Err(error) = scan_jobs::recover(&ctx.db).await {
             if ctx.is_shutting_down.load(Ordering::Relaxed) {
@@ -148,6 +149,41 @@ async fn process(
         "[SCAN_QUEUE] symbol scan finished"
     );
     Ok(Next::Done)
+}
+
+// Persist the first trigger even for monitor-only, rejected and unfilled orders.
+// Conditions survive restarts. Use a short overlap and the database uniqueness key.
+async fn record_energy_context(ctx: Arc<ServerContext>) {
+    use n_core::storage::energy_regime::forward;
+    let clock = || chrono::Utc::now().naive_utc() + chrono::Duration::hours(8);
+    let mut since = clock() - chrono::Duration::minutes(10);
+    let mut ticker = tokio::time::interval(Duration::from_secs(10));
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    while !ctx.is_shutting_down.load(Ordering::Relaxed) {
+        ticker.tick().await;
+        if !ctx.scheduler_running.load(Ordering::Relaxed) {
+            continue;
+        }
+        if let Some(manager) = ctx.instances.get() {
+            let start = since.format(BAR_FORMAT).to_string();
+            let next = clock() - chrono::Duration::seconds(2);
+            let mut ok = true;
+            for rt in manager.all().await {
+                for order in rt.engine.triggers_since(&start).await {
+                    if let Err(error) = forward::enqueue(&ctx.db, &rt.definition.id, &order).await {
+                        tracing::warn!(%error, "保存能化触发时点失败，将重试");
+                        ok = false;
+                    }
+                }
+            }
+            if ok {
+                since = next;
+            }
+        }
+        if let Err(error) = forward::flush(&ctx.db).await {
+            tracing::warn!(%error, "能化环境分组失败，将重试");
+        }
+    }
 }
 
 // Keep market observations independent of repairs, warnings, and scan publication.

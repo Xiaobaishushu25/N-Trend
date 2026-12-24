@@ -71,6 +71,10 @@ export interface ReviewHoldingPoint {
   bars_held: number; hold_score: number | null; checks: Record<string, unknown>
 }
 export interface ReviewResultDetail {
+  energy_triggers?: {
+    instance_id: string; strategy_id: string; trigger_ts: string; bar_end: string | null
+    er23: number | null; peer_pct: number | null; regime: string | null
+  }[]
   summary: ReviewSummary; profile: string; cost_version: string; source_minutes: number; origin: string
   input_hash: string; calendar_version: string; parameter_hash: string; computed_at: string
   multiplier: number | null; multiplier_source: string; entry_price: number | null; exit_price: number | null

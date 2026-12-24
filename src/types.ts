@@ -231,6 +231,7 @@ export interface AnalysisDetail {
 
 /** 前向信号事件：预警K线收盘即创建，AB端点/预警K线/入场评分落库后永不回改 */
 export interface EnergyRegime {
+  peers_pct?: Record<string, number>
   version: string
   observed_at: string
   as_of: string | null
@@ -1019,6 +1020,8 @@ export interface DeviceRegisterResponse {
 export interface BackupStatus {
   last_backup_date: string | null
   backup_count: number
+  last_error: string | null
+  running: boolean
   backup_dir: string
 }
 

@@ -3,6 +3,7 @@ mod auth;
 mod cli;
 mod ctp_login;
 mod ctp_sidecar;
+mod daily_backup;
 mod instance_runtime;
 mod lock;
 mod market_watch;
@@ -79,7 +80,7 @@ fn resolve_data_dir() -> PathBuf {
 
 fn resolve_listen_addr() -> SocketAddr {
     let mut args = std::env::args().skip(1);
-    let mut host = "0.0.0.0".to_string();
+    let mut host = "127.0.0.1".to_string();
     let mut port = 8081u16;
 
     while let Some(a) = args.next() {
@@ -104,7 +105,7 @@ fn resolve_listen_addr() -> SocketAddr {
 
     format!("{host}:{port}")
         .parse()
-        .unwrap_or_else(|_| "0.0.0.0:8081".parse().unwrap())
+        .unwrap_or_else(|_| "127.0.0.1:8081".parse().unwrap())
 }
 
 fn print_help() {
@@ -112,7 +113,7 @@ fn print_help() {
         r#"ntrend-server (n-headless) - ntrend 权威服务端
 用法:
   cargo run -p n-headless -- --data-dir ./data
-  cargo run -p n-headless -- --data-dir /opt/ntrend/data --host 0.0.0.0 --port 8081
+  cargo run -p n-headless -- --data-dir /opt/ntrend/data --host 127.0.0.1 --port 8081
   cargo run -p n-headless -- --data-dir ./data --check-integrity
   cargo run -p n-headless -- --data-dir ./data --repair-integrity
   n-headless --export-execution-state ./data/trader_instances/default/trader_execution.json
@@ -335,6 +336,7 @@ async fn main() -> anyhow::Result<()> {
     runtime::spawn_runtime_tasks(ctx.clone(), close_scan_mode, execution_pool.handle());
     #[cfg(target_os = "linux")]
     memory::spawn(&ctx);
+    daily_backup::spawn(&ctx);
     // 实例级行情观测：轮询每个 CTP 桥接的 /market/health，与实例消费时间合并判定。
     market_watch::spawn_bridge_poller(ctx.clone());
 

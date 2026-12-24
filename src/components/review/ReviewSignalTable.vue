@@ -205,9 +205,9 @@ const columns = computed<DataTableColumns<ReviewSummary>>(() => [
   {
     title: '能化环境',
     key: 'energy_regime',
-    width: 84,
+    width: 156,
     align: 'center',
-    render: (row) => h(EnergyRegimeBadge, { symbol: row.symbol, snapshot: row.energy_regime }),
+    render: (row) => h(EnergyRegimeBadge, { symbol: row.symbol, direction: row.direction, snapshot: row.energy_regime }),
   },
   {
     title: '评分',

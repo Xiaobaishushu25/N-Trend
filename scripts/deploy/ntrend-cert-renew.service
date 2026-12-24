@@ -1,0 +1,10 @@
+[Unit]
+Description=Renew N-Trend short-lived HTTPS certificate
+After=network-online.target nginx.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/opt/ntrend-certbot/bin/certbot renew --cert-name ntrend-api --non-interactive --quiet --no-random-sleep-on-renew --deploy-hook "/usr/sbin/nginx -t && /usr/bin/systemctl reload nginx"
+TimeoutStartSec=15min
+Nice=10

@@ -33,6 +33,18 @@ pub struct CredentialStore {
 }
 
 impl CredentialStore {
+    #[cfg(test)]
+    pub(super) fn fixture(server_url: &str) -> Self {
+        Self {
+            auth_file_path: PathBuf::new(),
+            record: RwLock::new(AuthRecord {
+                server_url: server_url.to_string(),
+                device_token: "fixture-only".into(),
+                ..Default::default()
+            }),
+        }
+    }
+
     pub fn new(data_dir: &Path) -> Self {
         let auth_file_path = data_dir.join("client_auth.json");
         let mut record = AuthRecord::default();
@@ -84,7 +96,8 @@ impl CredentialStore {
         self.record.read().unwrap().device_id.clone()
     }
 
-    pub fn update_auth(&self, record: AuthRecord) -> Result<(), String> {
+    pub fn update_auth(&self, mut record: AuthRecord) -> Result<(), String> {
+        record.server_url = super::endpoint::validate(&record.server_url)?;
         // 1. Try saving token to OS Keyring
         if let Ok(entry) = keyring::Entry::new(KEYRING_SERVICE, KEYRING_USER) {
             if record.device_token.is_empty() {
@@ -108,4 +121,66 @@ impl CredentialStore {
         rec.device_token.clear();
         self.update_auth(rec)
     }
+}
+
+/// Opt-in operator check. Use the configured host only, never a caller-supplied
+/// destination. No token is printed, persisted or sent to the legacy origin.
+#[cfg(all(test, windows))]
+#[tokio::test]
+#[ignore = "requires the operator's configured PC and live TLS endpoint"]
+async fn live_https_wss_read_only() {
+    use super::{endpoint, RemoteApiClient};
+    use std::sync::Arc;
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+    let dir = PathBuf::from(std::env::var_os("APPDATA").unwrap()).join("com.ntrend.app");
+    let store = Arc::new(CredentialStore::new(&dir));
+    let original = reqwest::Url::parse(&store.get_server_url()).unwrap();
+    let host = original.host_str().unwrap();
+    assert_eq!(host, std::env::var("NTREND_VERIFIED_TLS_HOST").unwrap());
+    let origin = format!("https://{host}");
+    store.record.write().unwrap().server_url = origin.clone();
+    let client = RemoteApiClient::new(store.clone());
+    assert!(
+        client.get_meta().await.is_ok(),
+        "HTTPS meta or peer version failed"
+    );
+    assert!(!store.get_token().is_empty(), "No paired device");
+    assert!(
+        client.get_server_status().await.is_ok(),
+        "HTTPS authenticated status failed"
+    );
+    let mut req = endpoint::websocket(&origin)
+        .unwrap()
+        .into_client_request()
+        .unwrap();
+    let headers = req.headers_mut();
+    headers.insert(
+        "Authorization",
+        format!("Bearer {}", store.get_token()).parse().unwrap(),
+    );
+    headers.insert(
+        n_protocol::version::RELEASE_HEADER,
+        n_protocol::CURRENT_SERVER_VERSION.parse().unwrap(),
+    );
+    headers.insert(
+        n_protocol::version::API_HEADER,
+        n_protocol::API_VERSION.parse().unwrap(),
+    );
+    headers.insert("X-Ntrend-Trader-Scoped", "1".parse().unwrap());
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        tokio_tungstenite::connect_async(req),
+    )
+    .await
+    .unwrap();
+    let Ok((mut ws, response)) = result else {
+        panic!("WSS handshake failed")
+    };
+    assert_eq!(response.status().as_u16(), 101);
+    assert_eq!(
+        response.headers()[n_protocol::version::RELEASE_HEADER],
+        n_protocol::CURRENT_SERVER_VERSION
+    );
+    let _ = ws.close(None).await;
 }

@@ -32,6 +32,35 @@ mod version_tests {
     use super::*;
     use std::io::{Read, Write};
 
+    #[tokio::test]
+    async fn both_http_clients_block_insecure_saved_urls_and_redirects() {
+        let old = RemoteApiClient::new(Arc::new(CredentialStore::fixture("http://192.0.2.1:8081")));
+        assert!(old.request(Method::POST, "login").build().is_err());
+        assert!(old.download_request(Method::GET, "backup").build().is_err());
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let api = RemoteApiClient::new(Arc::new(CredentialStore::fixture(&origin)));
+        let server = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut request = [0; 2048];
+                stream.read(&mut request).unwrap();
+                stream.write_all(b"HTTP/1.1 307 Temporary Redirect\r\nLocation: http://127.0.0.1:1/other\r\nConnection: close\r\nContent-Length: 0\r\n\r\n").unwrap();
+            }
+        });
+        for request in [
+            api.request(Method::POST, "login"),
+            api.download_request(Method::GET, "backup"),
+        ] {
+            assert_eq!(
+                request.send().await.unwrap().status(),
+                StatusCode::TEMPORARY_REDIRECT
+            );
+        }
+        server.join().unwrap();
+    }
+
     async fn mock_response(headers: &str) -> reqwest::Response {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
@@ -99,6 +128,7 @@ impl RemoteApiClient {
             // WebSocket uses a direct socket too. Do not route REST through an
             // unrelated system proxy (which can leave HTTP offline while WS works).
             .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(5))
             .read_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(30))
@@ -106,17 +136,18 @@ impl RemoteApiClient {
             .tcp_keepalive(Duration::from_secs(10))
             .pool_max_idle_per_host(10)
             .build()
-            .unwrap_or_default();
+            .expect("初始化受保护的 HTTP 客户端失败");
 
         let download_client = Client::builder()
             .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(10))
             .read_timeout(Duration::from_secs(300))
             .timeout(Duration::from_secs(600))
             .pool_idle_timeout(Duration::from_secs(30))
             .tcp_keepalive(Duration::from_secs(30))
             .build()
-            .unwrap_or_default();
+            .expect("初始化受保护的 HTTP 客户端失败");
 
         Self {
             client,
@@ -129,15 +160,17 @@ impl RemoteApiClient {
         self.credentials.get_server_url()
     }
 
-    fn url(&self, path: &str) -> String {
-        let base = self.server_url();
-        let base = base.trim_end_matches('/');
-        let path = path.trim_start_matches('/');
-        format!("{base}/api/{}/{path}", n_protocol::API_VERSION)
-    }
-
     fn build_request(&self, client: &Client, method: Method, path: &str) -> RequestBuilder {
-        let full_url = self.url(path);
+        let Ok(base) = super::endpoint::validate(&self.server_url()) else {
+            // An invalid URL yields a builder error before headers or data can be sent,
+            // including when an older client_auth.json was loaded from disk.
+            return client.request(method, "");
+        };
+        let full_url = format!(
+            "{base}/api/{}/{}",
+            n_protocol::API_VERSION,
+            path.trim_start_matches('/')
+        );
         let mut builder = client
             .request(method, &full_url)
             .header(
@@ -1282,18 +1315,26 @@ impl RemoteApiClient {
 
     pub async fn download_database_backup(
         &self,
-        automatic: bool,
-    ) -> Result<(reqwest::Response, String), ApiErrorResponse> {
-        let resp = self
+        known: Option<&str>,
+    ) -> Result<Option<(reqwest::Response, String)>, ApiErrorResponse> {
+        let mut request = self
             .download_request(Method::GET, "admin/database-backup")
-            .query(&[("automatic", automatic)])
-            .send()
-            .await
-            .map_err(|e| {
-                ApiErrorResponse::new("BACKUP_DOWNLOAD_FAILED", format!("下载备份失败: {e}"), "")
-            })?;
+            .timeout(Duration::from_secs(1800))
+            .query(&[("automatic", known.is_some())]);
+        if let Some(stamps) = known {
+            if self.credentials.get_token().is_empty() {
+                return Ok(None);
+            }
+            request = request.query(&[("known", stamps)]);
+        }
+        let resp = request.send().await.map_err(|e| {
+            ApiErrorResponse::new("BACKUP_DOWNLOAD_FAILED", format!("下载备份失败: {e}"), "")
+        })?;
 
         require_current_server(&resp)?;
+        if known.is_some() && resp.status() == StatusCode::NO_CONTENT {
+            return Ok(None);
+        }
         if !resp.status().is_success() {
             let status = resp.status();
             let err_body = resp.json::<ApiErrorResponse>().await.ok();
@@ -1317,7 +1358,7 @@ impl RemoteApiClient {
                 )
             })?
             .to_string();
-        Ok((resp, sha256))
+        Ok(Some((resp, sha256)))
     }
 
     // ── Integrity ──

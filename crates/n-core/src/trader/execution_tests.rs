@@ -20,6 +20,8 @@ mod p3_tests;
 
 #[path = "execution_market_tests.rs"]
 mod market_tests;
+#[path = "shadow_r0.rs"]
+pub(super) mod shadow_r0;
 
 #[tokio::test]
 async fn historical_orders_are_paged_newest_first_without_changing_archive() {

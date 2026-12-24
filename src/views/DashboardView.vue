@@ -879,10 +879,10 @@ const continuationColumn: DataTableColumn<WatchRow> = {
 const energyColumn: DataTableColumn<WatchRow> = {
   title: '预警环境',
   key: 'energy',
-  width: 84,
+  width: 156,
   align: 'center',
   render: (r) => r.signal
-    ? h(EnergyRegimeBadge, { symbol: r.signal.symbol, snapshot: r.signal.energy_regime })
+    ? h(EnergyRegimeBadge, { symbol: r.signal.symbol, direction: r.signal.direction, snapshot: r.signal.energy_regime })
     : '—',
 }
 

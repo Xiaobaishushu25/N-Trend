@@ -1062,6 +1062,9 @@ impl ReviewEngine {
             .and_then(|v| serde_json::from_str(&v).ok());
         detail.summary.energy_regime = row.try_get::<Option<String>>("", "snapshot_json")?
             .and_then(|s| serde_json::from_str(&s).ok());
+        detail.energy_triggers = crate::storage::energy_regime::forward::triggers(
+            &self.db, &detail.summary,
+        ).await?;
         if detail.quality.is_none() {
             detail.quality = self.quality_evaluation(event_id).await?;
         }
@@ -1621,6 +1624,7 @@ pub fn build_batch_filtered(
             "exit_slippage_amount":output.exit_price.and(tick.zip(multiplier).map(|(t,m)|t*m)),
             "additional_fee_amount":(output.summary.state=="closed").then(||tick.zip(multiplier).map(|(t,m)|0.5*t*m)).flatten()});
         let detail = ReviewResultDetail {
+            energy_triggers: Vec::new(),
             summary: output.summary,
             profile: PROFILE.into(),
             cost_version: COST_VERSION.into(),

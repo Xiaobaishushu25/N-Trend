@@ -39,7 +39,6 @@ pub struct ServerContext {
     pub ctp_sidecars: Mutex<std::collections::HashMap<String, crate::ctp_sidecar::CtpSidecar>>,
     pub ctp_login_control: Mutex<()>,
     pub trader_snapshot: RwLock<n_protocol::trader_stream::SharedTraderSnapshot>,
-    pub automatic_backup: Mutex<Option<(chrono::NaiveDate, n_core::backup::SnapshotResult)>>,
     pub backup_download: Arc<tokio::sync::Semaphore>,
     pub(crate) history_cache: crate::instance_runtime::HistoryCache,
     /// 实例级行情健康：把"桥接登录成功"和"行情真的在推"分开观测。
@@ -134,7 +133,6 @@ impl ServerContext {
             ctp_sidecars: Mutex::new(std::collections::HashMap::new()),
             ctp_login_control: Mutex::new(()),
             trader_snapshot: RwLock::default(),
-            automatic_backup: Mutex::new(None),
             backup_download: Arc::new(tokio::sync::Semaphore::new(1)),
             history_cache: Default::default(),
             market_watch: crate::market_watch::MarketWatch::new(),

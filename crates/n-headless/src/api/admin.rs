@@ -126,6 +126,7 @@ pub async fn restart_runtime(
 pub struct BackupQuery {
     #[serde(default)]
     automatic: bool,
+    known: Option<String>,
 }
 
 pub async fn download_database_backup(
@@ -133,11 +134,16 @@ pub async fn download_database_backup(
     RequireAdmin(_): RequireAdmin,
     Query(query): Query<BackupQuery>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<ApiErrorResponse>)> {
-    let now = chrono::Utc::now();
+    serve_backup(ctx, query, chrono::Utc::now()).await
+}
+
+async fn serve_backup(
+    ctx: Arc<ServerContext>,
+    query: BackupQuery,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<axum::response::Response, (StatusCode, Json<ApiErrorResponse>)> {
     if query.automatic
-        && (!n_protocol::automatic_backup_window(now)
-            || n_core::session::SessionCalendar::get("AU0")
-                .is_in_trading_time_naive(&(now + chrono::Duration::hours(8)).naive_utc()))
+        && (!n_protocol::backup_transfer_window(now, true) || crate::daily_backup::trading(now))
     {
         return Err(backup_error(
             StatusCode::CONFLICT,
@@ -157,20 +163,23 @@ pub async fn download_database_backup(
             )
         })?;
 
-    let (snapshot, file, cleanup) =
-        open_backup(&ctx, query.automatic, now)
-            .await
-            .map_err(|error| {
-                let msg = error.to_string();
-                let (status, code) = if msg.contains("正在执行") {
-                    (StatusCode::CONFLICT, "BACKUP_BUSY")
-                } else {
-                    (StatusCode::INTERNAL_SERVER_ERROR, "INTERNAL_ERROR")
-                };
-                tracing::warn!(error = %error, automatic = query.automatic, "打开数据库备份失败");
-                backup_error(status, code, msg)
-            })?;
+    let opened = open_backup(&ctx, &query, now).await.map_err(|error| {
+        let msg = error.to_string();
+        let (status, code) = if msg.contains("正在执行") {
+            (StatusCode::CONFLICT, "BACKUP_BUSY")
+        } else {
+            (StatusCode::INTERNAL_SERVER_ERROR, "INTERNAL_ERROR")
+        };
+        tracing::warn!(error = %error, automatic = query.automatic, "打开数据库备份失败");
+        backup_error(status, code, msg)
+    })?;
+    let Some((stamp, snapshot, file, cleanup)) = opened else {
+        return Ok(StatusCode::NO_CONTENT.into_response());
+    };
     let mut headers = HeaderMap::new();
+    if let Some(stamp) = stamp {
+        headers.insert("X-Backup-Stamp", HeaderValue::from_str(&stamp).unwrap());
+    }
     headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/gzip"));
     headers.insert(
         CONTENT_DISPOSITION,
@@ -201,14 +210,14 @@ pub async fn download_database_backup(
                     size as f64 / (384.0 * 1024.0),
                 ))
                 .await;
-                if !n_protocol::automatic_backup_window(chrono::Utc::now()) {
+                if !n_protocol::backup_transfer_window(chrono::Utc::now(), false) {
                     return Err(std::io::Error::other("automatic backup window ended"));
                 }
             }
             Ok(Some((chunk, (file, cleanup, permit))))
         },
     );
-    Ok((headers, Body::from_stream(stream)))
+    Ok((headers, Body::from_stream(stream)).into_response())
 }
 
 fn backup_error(
@@ -229,34 +238,30 @@ impl Drop for TemporaryBackup {
 
 async fn open_backup(
     ctx: &ServerContext,
-    automatic: bool,
+    query: &BackupQuery,
     now: chrono::DateTime<chrono::Utc>,
-) -> anyhow::Result<(
-    n_core::backup::SnapshotResult,
-    tokio::fs::File,
-    Option<TemporaryBackup>,
-)> {
-    let dir = ctx.data_dir.join("backups_temp");
-    if automatic {
-        let date = (now + chrono::Duration::hours(8)).date_naive();
-        let mut cache = ctx.automatic_backup.lock().await;
-        if let Some((_, snapshot)) = cache.as_ref().filter(|(day, _)| *day == date) {
-            if let Ok(file) = tokio::fs::File::open(&snapshot.file_path).await {
-                if file.metadata().await?.len() == snapshot.size_bytes {
-                    return Ok((snapshot.clone(), file, None));
-                }
-            }
-        }
-        let snapshot =
-            n_core::backup::generate_database_snapshot(&ctx.db, &dir.join("automatic")).await?;
+) -> anyhow::Result<
+    Option<(
+        Option<String>,
+        n_core::backup::SnapshotResult,
+        tokio::fs::File,
+        Option<TemporaryBackup>,
+    )>,
+> {
+    if query.automatic {
+        let Some((stamp, snapshot)) =
+            crate::daily_backup::pending(&ctx.data_dir, now, query.known.as_deref())?
+        else {
+            return Ok(None);
+        };
         let file = tokio::fs::File::open(&snapshot.file_path).await?;
-        *cache = Some((date, snapshot.clone()));
-        return Ok((snapshot, file, None));
+        return Ok(Some((Some(stamp), snapshot, file, None)));
     }
-    let snapshot = n_core::backup::generate_database_snapshot(&ctx.db, &dir).await?;
+    let dir = ctx.data_dir.join("backups_temp");
+    let snapshot = n_core::backup::generate_database_snapshot(&ctx.db, &ctx.data_dir, &dir).await?;
     let cleanup = TemporaryBackup(snapshot.file_path.clone());
     let file = tokio::fs::File::open(&snapshot.file_path).await?;
-    Ok((snapshot, file, Some(cleanup)))
+    Ok(Some((None, snapshot, file, Some(cleanup))))
 }
 
 #[cfg(test)]
@@ -285,6 +290,15 @@ mod tests {
             .await
             .unwrap();
         let ctx = ServerContext::new(db, Arc::new(services), root.clone(), Default::default());
+        // Initialize the same registry that production startup persists.
+        let _instances = n_core::trader::instances::InstanceManager::open(
+            ctx.db.clone(),
+            root.clone(),
+            ctx.execution_engine.clone(),
+            ctx.execution_engine.registry.clone(),
+        )
+        .await
+        .unwrap();
         let admin = || {
             RequireAdmin(AuthDevice {
                 id: "test".into(),
@@ -296,7 +310,10 @@ mod tests {
         let response = download_database_backup(
             State(ctx.clone()),
             admin(),
-            Query(BackupQuery { automatic: false }),
+            Query(BackupQuery {
+                automatic: false,
+                known: None,
+            }),
         )
         .await
         .unwrap()
@@ -313,7 +330,10 @@ mod tests {
         let busy = download_database_backup(
             State(ctx.clone()),
             admin(),
-            Query(BackupQuery { automatic: false }),
+            Query(BackupQuery {
+                automatic: false,
+                known: None,
+            }),
         )
         .await
         .err()
@@ -340,16 +360,122 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(row.try_get::<i64>("", "n").unwrap(), 42);
+        let attachment = restored.query_one(Statement::from_string(DbBackend::Sqlite,
+            "SELECT count(*) AS n FROM ntrend_backup_v1 WHERE path='trader_instances/default/trader_execution.sqlite3'"
+        )).await.unwrap().unwrap();
+        assert!(attachment.try_get::<i64>("", "n").unwrap() > 0);
         restored.close().await.unwrap();
         assert_eq!(ctx.backup_download.available_permits(), 1);
 
-        let now = chrono::Utc::now();
-        let (first, file, _) = open_backup(&ctx, true, now).await.unwrap();
-        drop(file);
-        let (second, file, _) = open_backup(&ctx, true, now).await.unwrap();
-        drop(file);
+        use chrono::TimeZone;
+        let now = chrono::Utc
+            .with_ymd_and_hms(2026, 12, 21, 8, 30, 0)
+            .unwrap();
+        let automatic = |known: &str| BackupQuery {
+            automatic: true,
+            known: Some(known.to_owned()),
+        };
+        let status = serve_backup(ctx.clone(), automatic(""), now)
+            .await
+            .unwrap()
+            .status();
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let first = crate::daily_backup::ensure_daily(&ctx, now).await.unwrap();
+        let second = crate::daily_backup::ensure_daily(&ctx, now + chrono::Duration::minutes(5))
+            .await
+            .unwrap();
         assert_eq!(first.file_path, second.file_path);
         assert_eq!(first.sha256, second.sha256);
+        let next_noon = now + chrono::Duration::minutes(1170);
+        let auto = serve_backup(ctx.clone(), automatic(""), next_noon)
+            .await
+            .unwrap();
+        assert_eq!(auto.headers()["X-Backup-Stamp"], "2026-12-21-163000");
+        assert_eq!(auto.headers()["X-Backup-Sha256"], first.sha256);
+        drop(auto);
+        assert_eq!(
+            serve_backup(ctx.clone(), automatic("2026-12-21-163000"), next_noon)
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(
+            serve_backup(ctx.clone(), automatic(""), now + chrono::Duration::hours(5))
+                .await
+                .unwrap_err()
+                .0,
+            StatusCode::CONFLICT
+        );
+        // A failed generation must not evict either of the two successful backups.
+        let mut oldest = first.clone();
+        for day in 1..=2 {
+            let next = crate::daily_backup::ensure_daily(&ctx, now + chrono::Duration::days(day))
+                .await
+                .unwrap();
+            if day == 1 {
+                oldest = next;
+            }
+        }
+        let fourth = now + chrono::Duration::days(3);
+        let guard = n_core::backup::BACKUP_LOCK.lock().await;
+        assert!(crate::daily_backup::ensure_daily(&ctx, fourth)
+            .await
+            .is_err());
+        drop(guard);
+        assert!(!first.file_path.exists());
+        assert!(oldest.file_path.exists());
+        crate::daily_backup::ensure_daily(&ctx, fourth)
+            .await
+            .unwrap();
+        assert!(!oldest.file_path.exists());
+        assert_eq!(
+            crate::daily_backup::pending(&root, fourth, Some("2026-12-24-163000"))
+                .unwrap()
+                .unwrap()
+                .0,
+            "2026-12-23-163000"
+        );
+        assert!(crate::daily_backup::pending(
+            &root,
+            fourth,
+            Some("2026-12-25-123000,2026-12-26-123000,2026-12-27-123000")
+        )
+        .unwrap()
+        .is_none());
+        assert!(
+            crate::daily_backup::pending(&root, fourth + chrono::Duration::days(1), None)
+                .unwrap()
+                .is_none()
+        );
+        // A truncated archive found after restart must be replaced, while
+        // prior days remain available and the damaged copy is never selected.
+        let (_, damaged) = crate::daily_backup::pending(&root, fourth, Some(""))
+            .unwrap()
+            .unwrap();
+        tokio::fs::write(&damaged.file_path, b"truncated")
+            .await
+            .unwrap();
+        let repaired =
+            crate::daily_backup::ensure_daily(&ctx, fourth + chrono::Duration::minutes(7))
+                .await
+                .unwrap();
+        assert!(!damaged.file_path.exists());
+        assert_eq!(
+            format!(
+                "{:x}",
+                Sha256::digest(tokio::fs::read(repaired.file_path).await.unwrap())
+            ),
+            repaired.sha256
+        );
+        assert!(crate::daily_backup::pending(
+            &root,
+            fourth,
+            Some("2026-12-24-163700,2026-12-23-163000")
+        )
+        .unwrap()
+        .is_none());
+        drop(_instances);
         drop(ctx);
         let resolved = root.canonicalize().unwrap();
         assert!(resolved.starts_with(std::env::temp_dir().canonicalize().unwrap()));

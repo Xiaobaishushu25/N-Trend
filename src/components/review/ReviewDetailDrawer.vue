@@ -158,7 +158,16 @@ function onShow(value: boolean) {
       </template>
 
       <div v-if="summary" class="dd-body">
-        <EnergyRegimeBadge :symbol="summary.symbol" :snapshot="summary.energy_regime" detailed />
+        <EnergyRegimeBadge :symbol="summary.symbol" :direction="summary.direction" :snapshot="summary.energy_regime" detailed />
+        <div v-for="t in detail?.energy_triggers" :key="t.instance_id + t.trigger_ts" class="dd-sub">
+          触发前 · {{ t.strategy_id }} / {{ t.instance_id.slice(0, 8) }} · {{ t.trigger_ts.slice(5) }}
+          <template v-if="t.er23 != null && t.peer_pct != null">
+            <b>{{ t.regime }}</b> ER23 {{ t.er23.toFixed(4) }}
+            · 其余七品种 {{ t.peer_pct > 0 ? '涨' : t.peer_pct < 0 ? '跌' : '平' }} {{ Math.abs(t.peer_pct).toFixed(3) }}%
+            · 行情截至 {{ t.bar_end?.slice(5, 16) }}
+          </template>
+          <template v-else>暂无可用快照</template>
+        </div>
         <ContinuationBadge v-if="summary.continuation" :snapshot="detail?.summary?.continuation ?? summary.continuation" detailed />
         <n-tabs v-model:value="tab" type="line" size="small" class="dd-tabs">
           <n-tab-pane name="lifecycle" tab="生命周期">

@@ -7,6 +7,8 @@ use n_protocol::review::EnergyRegime;
 use sea_orm::{ConnectionTrait, DatabaseConnection, DbBackend, Statement};
 use std::collections::{BTreeMap, HashMap};
 
+pub mod forward;
+
 const VERSION: &str = "energy_open_er_v1";
 const BASKET: [&str; 8] = ["BU0", "EB0", "EG0", "MA0", "PP0", "L0", "V0", "SA0"];
 const WINDOW: usize = 23;
@@ -52,7 +54,7 @@ pub(super) async fn ensure(db: &DatabaseConnection) -> Result<()> {
                 AND p.symbol=w.symbol AND p.direction=w.direction AND p.warning_ts=w.warning_ts
             WHERE w.version='{VERSION}' {historical};
     ")).await?;
-    Ok(())
+    forward::ensure(db).await
 }
 
 // Newest first, including the prior close needed by the oldest return.
@@ -89,7 +91,7 @@ fn expected_closes(warning: &str) -> Option<Vec<String>> {
     None
 }
 
-#[derive(serde::Serialize)]
+#[derive(serde::Serialize, serde::Deserialize)]
 struct Point {
     ts: String,
     returns_pct: [f64; 8],
@@ -168,6 +170,7 @@ fn calculate(series: Series, warning: &str) -> (EnergyRegime, Vec<Point>) {
         status: "unavailable".into(),
         reason: None,
         efficiency: None,
+        peers_pct: None,
         reversed: None,
         openings: vec![],
     };
@@ -219,6 +222,7 @@ fn calculate(series: Series, warning: &str) -> (EnergyRegime, Vec<Point>) {
             let er = window.iter().map(|p| p.mean_pct).sum::<f64>().abs() / total;
             let reversed = snapshot.openings[0].1 * snapshot.openings[1].1 < 0.;
             snapshot.efficiency = Some(er);
+            snapshot.peers_pct = Some(forward::peers(window));
             snapshot.reversed = Some(reversed);
             snapshot.status = if reversed && er <= 0.15 {
                 "risk"
@@ -336,6 +340,7 @@ pub async fn record_due_bar(
         snapshot.status = "unavailable".into();
         snapshot.reason = Some("收盘后 120 秒仍缺少成分的 5 分钟或 15 分钟行情".into());
         snapshot.efficiency = None;
+        snapshot.peers_pct = None;
         snapshot.reversed = None;
         snapshot.openings.clear();
         snapshot.as_of = None;

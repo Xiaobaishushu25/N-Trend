@@ -1878,6 +1878,12 @@ impl ExecutionEngine {
         });
         (exchange, commission)
     }
+    /// Filter outside the execution lock. Includes triggered orders that never filled.
+    pub async fn triggers_since(&self, since: &str) -> Vec<ConditionOrder> {
+        let orders = self.state.lock().await.conditions.0.clone();
+        orders.values().filter(|o| o.trigger_ts.as_deref().is_some_and(|t| t >= since))
+            .cloned().collect()
+    }
     pub async fn list_conditions(&self) -> Vec<ConditionOrder> {
         self.state
             .lock()
@@ -5513,6 +5519,8 @@ impl ExecutionEngine {
             return Ok(());
         };
         let day = s.trading_day.clone();
+        #[cfg(test)]
+        tests::shadow_r0::decision();
         let funds_at_submit = if reason.is_none() {
             s.entry_funds.clone()
         } else {
@@ -5578,6 +5586,8 @@ impl ExecutionEngine {
         drop(state_lock_hold);
         drop(s);
         let broker_started = Instant::now();
+        #[cfg(test)]
+        tests::shadow_r0::request();
         let result = self.client.insert_order(&req).await;
         execution_timing::record(|timings| timings.broker_requests += broker_started.elapsed());
         let lock_started = Instant::now();

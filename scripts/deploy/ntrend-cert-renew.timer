@@ -1,0 +1,10 @@
+[Unit]
+Description=Check N-Trend IP certificate expiry every six hours
+
+[Timer]
+OnCalendar=*-*-* 00,06,12,18:15:00
+RandomizedDelaySec=15min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

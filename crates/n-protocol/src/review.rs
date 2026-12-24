@@ -210,6 +210,17 @@ pub struct ContinuationTrade {
     pub included: bool,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EnergyTrigger {
+    pub instance_id: String,
+    pub strategy_id: String,
+    pub trigger_ts: String,
+    pub bar_end: Option<String>,
+    pub er23: Option<f64>,
+    pub peer_pct: Option<f64>,
+    pub regime: Option<String>,
+}
+
 /// Observation only. Returns are percentage points, efficiency is a ratio.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EnergyRegime {
@@ -219,6 +230,9 @@ pub struct EnergyRegime {
     pub status: String,
     pub reason: Option<String>,
     pub efficiency: Option<f64>,
+    /// Cumulative mean log return in percentage points, excluding the keyed symbol.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peers_pct: Option<BTreeMap<String, f64>>,
     pub reversed: Option<bool>,
     /// Older opening first.
     pub openings: Vec<(String, f64)>,
@@ -381,6 +395,8 @@ pub struct ReviewHoldingPoint {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReviewResultDetail {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub energy_triggers: Vec<EnergyTrigger>,
     /// 存储时被剥离（与 summary_json 重复），读取时从 review_results.summary_json 回填。
     #[serde(default)]
     pub summary: ReviewSummary,

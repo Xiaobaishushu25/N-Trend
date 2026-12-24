@@ -359,25 +359,19 @@ impl RealtimeClient {
         loop {
             let reconnect = self.reconnect.notified();
             tokio::pin!(reconnect);
-            let server_url = self.credentials.get_server_url();
-            let server_url = server_url.trim().trim_end_matches('/');
-            let token = self.credentials.get_token();
-
-            let ws_url = if server_url.starts_with("https://") {
-                format!(
-                    "wss://{}/api/{}/ws",
-                    &server_url[8..],
-                    n_protocol::API_VERSION
-                )
-            } else if server_url.starts_with("http://") {
-                format!(
-                    "ws://{}/api/{}/ws",
-                    &server_url[7..],
-                    n_protocol::API_VERSION
-                )
-            } else {
-                format!("ws://{}/api/{}/ws", server_url, n_protocol::API_VERSION)
+            let ws_url = match super::endpoint::websocket(&self.credentials.get_server_url()) {
+                Ok(url) => url,
+                Err(error) => {
+                    tracing::warn!("{error}");
+                    self.set_status(ConnectionStatus::Disconnected).await;
+                    tokio::select! {
+                        _ = &mut reconnect => { backoff_idx = 0; }
+                        _ = tokio::time::sleep(Duration::from_secs(30)) => {}
+                    }
+                    continue;
+                }
             };
+            let token = self.credentials.get_token();
 
             tracing::info!("🔌 正在尝试连接实时服务: {ws_url}");
             self.set_status(ConnectionStatus::Reconnecting).await;

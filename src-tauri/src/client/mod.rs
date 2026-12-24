@@ -1,5 +1,6 @@
 pub mod backup_scheduler;
 pub mod credential_store;
+pub(crate) mod endpoint;
 pub mod kline_cache;
 pub mod realtime_client;
 pub mod remote_api;
