@@ -258,8 +258,8 @@ fn a_leg_bar_score_detail(bar: &Bar, atr: Option<f64>, dir: Dir) -> (f64, ALegBa
         return (0.0, ALegBarKind::Neutral);
     }
     let body = (bar.close - bar.open).abs();
-    let upper = bar.high - bar.open.max(bar.close);
-    let lower = bar.open.min(bar.close) - bar.low;
+    let upper = bar.upper_wick();
+    let lower = bar.lower_wick();
     let body_ratio = body / range;
     let pos = match dir {
         Dir::Up => (bar.close - bar.low) / range,
@@ -501,8 +501,8 @@ fn entry_block_flags(
             return false;
         }
         let body = (b.close - b.open).abs();
-        let upper = b.high - b.open.max(b.close);
-        let lower = b.open.min(b.close) - b.low;
+        let upper = b.upper_wick();
+        let lower = b.lower_wick();
         let wick = match dir {
             Dir::Up => upper,
             Dir::Down => lower,
@@ -568,8 +568,8 @@ pub(crate) fn is_wick_warning_bar(bar: &Bar, atr: f64, dir: Dir, prev: Option<&B
     if body <= 0.0 {
         return false;
     }
-    let upper = bar.high - bar.open.max(bar.close);
-    let lower = bar.open.min(bar.close) - bar.low;
+    let upper = bar.upper_wick();
+    let lower = bar.lower_wick();
     let wick = match dir {
         Dir::Up => lower,
         Dir::Down => upper,
@@ -704,8 +704,8 @@ pub(crate) fn single_reversal_pattern(
             }
         };
     let reverse_shadow = match dir {
-        Dir::Up => bar.high - bar.open.max(bar.close),
-        Dir::Down => bar.open.min(bar.close) - bar.low,
+        Dir::Up => bar.upper_wick(),
+        Dir::Down => bar.lower_wick(),
     };
     let body = (bar.close - bar.open).abs();
     let atr = atr_at(atr20, w);

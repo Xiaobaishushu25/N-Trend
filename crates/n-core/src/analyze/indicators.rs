@@ -2,25 +2,20 @@ use crate::analyze::model::{Bar, Swing, Trend60, ATR_PERIOD};
 
 pub fn atr(bars: &[Bar], period: usize) -> Vec<Option<f64>> {
     let n = bars.len();
-    let mut tr = vec![0.0; n];
-    for i in 0..n {
-        tr[i] = if i == 0 || bars[i].rollover {
-            // 换月 bar 的“前收盘”来自旧合约，跨合约 gap 不构成真实波动
-            bars[i].high - bars[i].low
-        } else {
-            let pc = bars[i - 1].close;
-            (bars[i].high - bars[i].low)
-                .max((bars[i].high - pc).abs())
-                .max((bars[i].low - pc).abs())
-        };
-    }
-
+    // Only the outgoing value is needed. Keep at most one period of TR
+    // instead of allocating a second full-history array on every scan.
+    let mut tr = Vec::with_capacity(period.min(n));
     let mut out = vec![None; n];
     let mut sum = 0.0;
     for i in 0..n {
-        sum += tr[i];
-        if i >= period {
-            sum -= tr[i - period];
+        let value = bars[i].true_range(i.checked_sub(1).map(|j| &bars[j]));
+        sum += value;
+        if i < period {
+            tr.push(value);
+        } else if period != 0 {
+            sum -= std::mem::replace(&mut tr[i % period], value);
+        } else {
+            sum -= value;
         }
         if i + 1 >= period {
             out[i] = Some(sum / period as f64);
@@ -62,8 +57,8 @@ pub fn trend_flags(bars: &[Bar], atr20: &[Option<f64>]) -> Vec<(bool, bool)> {
                     let body_ratio = body / range;
                     let up_pos = (bars[i].close - bars[i].low) / range;
                     let down_pos = (bars[i].high - bars[i].close) / range;
-                    let upper = bars[i].high - bars[i].open.max(bars[i].close);
-                    let lower = bars[i].open.min(bars[i].close) - bars[i].low;
+                    let upper = bars[i].upper_wick();
+                    let lower = bars[i].lower_wick();
 
                     if bars[i].close > bars[i].open
                         && body_ratio >= 0.75
@@ -108,8 +103,8 @@ pub fn trend_flags_relaxed(bars: &[Bar], atr20: &[Option<f64>]) -> Vec<(bool, bo
                     let body_ratio = body / range;
                     let up_pos = (bars[i].close - bars[i].low) / range;
                     let down_pos = (bars[i].high - bars[i].close) / range;
-                    let upper = bars[i].high - bars[i].open.max(bars[i].close);
-                    let lower = bars[i].open.min(bars[i].close) - bars[i].low;
+                    let upper = bars[i].upper_wick();
+                    let lower = bars[i].lower_wick();
 
                     if bars[i].close > bars[i].open
                         && body_ratio >= A_LEG_BODY_RATIO_MIN
@@ -444,15 +439,7 @@ fn calc_atr14(bars: &[crate::analyze::model::Bar]) -> Option<f64> {
     let start = bars.len() - 14;
     let mut sum = 0.0;
     for i in start..bars.len() {
-        let cur = &bars[i];
-        let hl = cur.high - cur.low;
-        let tr = if i == 0 || cur.rollover {
-            hl
-        } else {
-            let pc = bars[i - 1].close;
-            hl.max((cur.high - pc).abs()).max((cur.low - pc).abs())
-        };
-        sum += tr;
+        sum += bars[i].true_range(Some(&bars[i - 1]));
     }
     Some(sum / 14.0)
 }
@@ -496,8 +483,8 @@ pub fn detect_bare_prev(bars: &[crate::analyze::model::Bar]) -> Option<BareSigna
     if body <= 0.0 {
         return None;
     }
-    let upper = b.high - b.open.max(b.close);
-    let lower = b.open.min(b.close) - b.low;
+    let upper = b.upper_wick();
+    let lower = b.lower_wick();
     let atr = calc_atr14(bars).unwrap_or(0.0);
     let kind = is_bare_kind(range, body, upper, lower, atr, b.close > b.open)?;
     Some(BareSignal {

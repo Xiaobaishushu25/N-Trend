@@ -555,3 +555,44 @@ fn night_timer_and_idle_bars() {
     }
     assert_eq!(sources.len(), engines.len());
 }
+
+#[test]
+#[ignore = "global allocation counters require --test-threads=1"]
+fn analysis_history_allocation_budget() {
+    use n_core::analyze::{
+        common::ClosedHistory,
+        indicators::atr,
+        model::{Bar, DT},
+    };
+    let start = DT::from_bar_ts("2026-01-01 09:00").unwrap();
+    let bars: Vec<_> = (0..10_000)
+        .map(|i| Bar {
+            dt: start.add_minutes(i * 15),
+            open: 100.0,
+            high: 102.0,
+            low: 99.0,
+            close: 101.0,
+            volume: 0.0,
+            hold: 0.0,
+            rollover: i == 5000,
+        })
+        .collect();
+    let ts = bars.last().unwrap().dt.to_bar_ts();
+    TOTAL.store(0, Relaxed);
+    let old = bars.iter().position(|b| b.dt.to_bar_ts() == ts).unwrap();
+    let previous = TOTAL.load(Relaxed);
+    TOTAL.store(0, Relaxed);
+    let history = ClosedHistory::through_ts(&bars, &ts).unwrap();
+    let lookup = TOTAL.load(Relaxed);
+    assert_eq!(history.bars().len(), old + 1);
+    assert!(lookup <= 256, "cursor allocated {lookup} bytes");
+
+    TOTAL.store(0, Relaxed);
+    let values = atr(history.bars(), 20);
+    let allocated = TOTAL.load(Relaxed);
+    assert_eq!(values.len(), bars.len());
+    assert_eq!(values.last(), Some(&Some(3.0)));
+    let output = std::mem::size_of_val(values.as_slice());
+    println!("cursor bytes: {previous} -> {lookup}, ATR bytes: {allocated}, output: {output}");
+    assert!(allocated <= output + 20 * std::mem::size_of::<f64>());
+}

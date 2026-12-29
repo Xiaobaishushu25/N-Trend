@@ -13,6 +13,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, RwLock};
 
+use crate::analyze::common::ClosedHistory;
 use crate::analyze::event;
 use crate::analyze::model::{Bar, Dir, Grade, NPattern, Swing, ATR_PERIOD, DT};
 use crate::analyze::outcome;
@@ -915,16 +916,13 @@ fn r3_scan_start_index(
     let Some(old) = old else {
         return 0;
     };
-    let Some(index) = bars
-        .iter()
-        .position(|b| b.dt.to_bar_ts() == old.last_bar_end)
-    else {
+    let Some(history) = ClosedHistory::through_ts(bars, &old.last_bar_end) else {
         return 0;
     };
     if old.event_key_hash == events_hash
-        && r3_history_fingerprint(&bars[..=index], tick) == old.history_hash
+        && r3_history_fingerprint(history.bars(), tick) == old.history_hash
     {
-        index + 1
+        history.bars().len()
     } else {
         0
     }
@@ -5198,7 +5196,7 @@ impl Services {
         let history_started = Instant::now();
         let bars15 = self.shared_bars_for(symbol, "15m").await?;
         let history_ms = history_started.elapsed().as_millis();
-        let Some(index) = bars15.iter().position(|bar| bar.dt.to_bar_ts() == bar_end) else {
+        let Some(history) = ClosedHistory::through_ts(&bars15, bar_end) else {
             return Err(anyhow!(
                 "闭合事件入库后未生成目标15m K线: {symbol}/{bar_end}"
             ));
@@ -5212,7 +5210,7 @@ impl Services {
             return Err(anyhow!("闭合事件扫描品种未启用: {symbol}"));
         };
         let tick = crate::precision::effective_tick(sym.tick_size, &sym.code, &sym.variety);
-        let fingerprint = r3_history_fingerprint(&bars15[..=index], tick);
+        let fingerprint = r3_history_fingerprint(history.bars(), tick);
         tracing::info!(
             target: "scan_perf",
             symbol,
@@ -5234,12 +5232,10 @@ impl Services {
             .await?
             .and_then(|raw| serde_json::from_str::<R3ScanCursor>(&raw).ok());
         let scan_len = match committed.filter(|cursor| cursor.last_bar_end.as_str() > bar_end) {
-            Some(cursor) => bars15
-                .iter()
-                .position(|bar| bar.dt.to_bar_ts() == cursor.last_bar_end)
-                .map(|i| i + 1)
+            Some(cursor) => ClosedHistory::through_ts(&bars15, &cursor.last_bar_end)
+                .map(|committed| committed.bars().len())
                 .ok_or_else(|| anyhow!("{symbol} 已提交的扫描边界缺失: {}", cursor.last_bar_end))?,
-            None => index + 1,
+            None => history.bars().len(),
         };
         if !repo::claim_scan_watermark(
             &self.db,

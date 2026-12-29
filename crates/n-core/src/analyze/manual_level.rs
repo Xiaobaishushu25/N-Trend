@@ -122,8 +122,8 @@ fn rejection_candle(bar: &Bar, resistance: bool) -> bool {
         return false;
     }
     let body = (bar.close - bar.open).abs();
-    let upper_wick = bar.high - bar.open.max(bar.close);
-    let lower_wick = bar.open.min(bar.close) - bar.low;
+    let upper_wick = bar.upper_wick();
+    let lower_wick = bar.lower_wick();
     if resistance {
         bar.close < bar.open && (body / range >= 0.35 || upper_wick / range >= 0.4)
     } else {
