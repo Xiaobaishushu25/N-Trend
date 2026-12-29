@@ -421,6 +421,8 @@ async fn completed_same_source_trades_are_paired_across_accounts() {
     let manager = InstanceManager::open(db, root, default, registry())
         .await
         .unwrap();
+    // Both accounts must receive the same warning even across a 15m boundary.
+    let shared_signal = signal("same-source");
     let mut ids = vec![];
     for id in ["a", "b"] {
         let account = AccountDefinition {
@@ -451,7 +453,7 @@ async fn completed_same_source_trades_are_paired_across_accounts() {
         let BrokerClient::Paper(p) = &r.broker else {
             panic!("expected paper")
         };
-        send(&r.engine, signal("same-source")).await;
+        send(&r.engine, shared_signal.clone()).await;
         tick(&r.engine, p, 1000.).await;
         tick(&r.engine, p, 1001.).await;
         tick(&r.engine, p, 1101.).await;

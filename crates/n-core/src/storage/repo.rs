@@ -532,6 +532,20 @@ pub async fn claim_scan_watermark(
             return Ok(false);
         }
     }
+    begin_scan_watermark(db, symbol, timeframe, bar_end, logic_version, fingerprint).await?;
+    Ok(true)
+}
+
+/// Caller owns the symbol scan lock and has proved there is unfinished
+/// cursor work. A completed watermark alone cannot repair a missing cursor.
+pub(crate) async fn begin_scan_watermark(
+    db: &DatabaseConnection,
+    symbol: &str,
+    timeframe: &str,
+    bar_end: &str,
+    logic_version: &str,
+    fingerprint: &str,
+) -> Result<()> {
     let now = crate::analyze::time::now_display();
     db.execute(Statement::from_sql_and_values(
         DbBackend::Sqlite,
@@ -545,7 +559,7 @@ pub async fn claim_scan_watermark(
         ],
     ))
     .await?;
-    Ok(true)
+    Ok(())
 }
 
 pub async fn completed_scan_watermark(

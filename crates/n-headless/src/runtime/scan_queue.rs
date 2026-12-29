@@ -122,11 +122,12 @@ async fn process(
         return Ok(Next::RepairAt(repair_at));
     }
     let started = Instant::now();
-    let (result, skipped) = ctx
+    let round = ctx
         .services
-        .scan_queued_15m_symbol(&job.symbol, &job.bar_end, mode)
+        .dispatch_queued_15m(&job.symbol, &job.bar_end, mode)
         .await?;
-    if let Some(res) = result {
+    let skipped = round.skipped;
+    if let Some(res) = round.result {
         let _publication = ctx.scan_publication.lock().await;
         super::publish_scan_signals(ctx, &res).await;
         ctx.realtime_hub
@@ -148,6 +149,9 @@ async fn process(
         scan_ms = started.elapsed().as_millis(),
         "[SCAN_QUEUE] symbol scan finished"
     );
+    if let Some(error) = round.retry {
+        return Err(error);
+    }
     Ok(Next::Done)
 }
 

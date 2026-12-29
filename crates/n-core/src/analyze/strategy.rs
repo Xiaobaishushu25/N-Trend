@@ -106,3 +106,36 @@ impl StrategyAnalyzer for NPatternAnalyzer {
         event::selected_warnings(market.symbol, market.bars15, market.tick, false, start)
     }
 }
+
+/// Latest-only display signal. No historical notices are synthesized on catch-up.
+pub struct SingleBarAnalyzer;
+
+impl StrategyAnalyzer for SingleBarAnalyzer {
+    type Output = Option<super::model::SingleBarAlert>;
+
+    fn analyze(&self, market: MarketSnapshot<'_>, from: usize) -> Self::Output {
+        use super::indicators::{bare_expire_ts, detect_bare_prev, BareKind};
+        if market.state != BarState::Closed
+            || market.bars15.len() < super::model::ATR_PERIOD + 2
+            || from >= market.bars15.len()
+        {
+            return None;
+        }
+        let sig = detect_bare_prev(market.bars15)?;
+        let (kind, label) = match sig.kind {
+            BareKind::Hammer => ("hammer", "下影锤"),
+            BareKind::Needle => ("needle", "上影锤"),
+        };
+        Some(super::model::SingleBarAlert {
+            symbol: market.symbol.to_owned(),
+            timeframe: "15m".into(),
+            kind: kind.into(),
+            label: label.into(),
+            expire_bar_ts: bare_expire_ts(&sig.bar_ts),
+            trigger_bar_ts: sig.bar_ts,
+            price: sig.price,
+            high: sig.high,
+            low: sig.low,
+        })
+    }
+}

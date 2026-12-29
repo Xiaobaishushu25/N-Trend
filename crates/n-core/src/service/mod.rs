@@ -1,5 +1,7 @@
 //! 应用服务层：把抓取、存储、派生、分析串成完整业务流程。
 
+mod analysis_dispatch;
+pub use analysis_dispatch::n_cursor_key;
 mod market_cache;
 mod review;
 
@@ -13,6 +15,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, RwLock};
 
+#[cfg(test)]
 use crate::analyze::common::ClosedHistory;
 use crate::analyze::event;
 use crate::analyze::model::{Bar, Dir, Grade, NPattern, Swing, ATR_PERIOD, DT};
@@ -221,17 +224,11 @@ pub struct SignalUserData {
 /// 最近信号明细的筛选条件（均为可选，空值不过滤）。
 pub type OutcomeFilter = n_protocol::dto::RecentOutcomeFilters;
 
-async fn run_analysis<A>(
-    analyzer: A,
-    snapshot: &SharedSnapshot,
-    from: usize,
-) -> Result<A::Output>
-where
-    A: StrategyAnalyzer + Send + 'static,
-    A::Output: Send + 'static,
-{
-    let worker = snapshot.clone();
-    Ok(tokio::task::spawn_blocking(move || analyzer.analyze(worker.view(), from)).await?)
+/// A successful N delta must be published even if a sibling needs retry.
+pub struct QueuedAnalysis {
+    pub result: Option<ScanResult>,
+    pub skipped: bool,
+    pub retry: Option<anyhow::Error>,
 }
 
 const EVENT_LOGIC_VERSION: &str = crate::v2::version::EVENT_LOGIC_VERSION;
@@ -877,7 +874,7 @@ fn scan_bar_fingerprint(bar: &Bar) -> String {
 
 /// The cursor is committed only after every candidate and event lifecycle update
 /// has succeeded. A crash before this write replays the uncommitted suffix.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
 struct R3ScanCursor {
     last_bar_end: String,
     history_hash: String,
@@ -887,6 +884,7 @@ struct R3ScanCursor {
 /// A full-prefix fingerprint protects against historical backfills, corrected
 /// OHLCV, rollover changes and tick-size edits. Hashing is O(N), unlike the
 /// old O(N²) prefix-by-prefix warning replay.
+#[cfg(test)]
 fn r3_history_fingerprint(bars: &[Bar], tick: f64) -> String {
     let mut hash = blake3::Hasher::new();
     hash.update(b"N-Trend/R3/forward-cursor-v1");
@@ -921,6 +919,7 @@ fn r3_event_key_fingerprint(events: &[pattern_events::Model]) -> String {
 
 /// Reuse the cursor only if the entire previously scanned prefix still matches.
 /// The returned index is an inclusive warning-bar start, not a K-line LIMIT.
+#[cfg(test)]
 fn r3_scan_start_index(
     bars: &[Bar],
     old: Option<&R3ScanCursor>,
@@ -1621,6 +1620,7 @@ pub struct Services {
         market_cache::AnalysisHistory<Kline, crate::storage::cache_revisions::SeriesRevision>,
     chart_history: market_cache::AnalysisHistory<KlineDto, history_reads::BarHistoryStamp>,
     history_reads: tokio::sync::Semaphore,
+    analysis: analysis_dispatch::Scheduler,
     /// 已发过入场价提醒的形态（symbol+direction+level+entry），避免重复通知
     entry_notified: RwLock<HashSet<(String, String, String, u64)>>,
     /// 收盘前检测节流：复用3秒行情快照，但最多每10秒扫描一次候选事件。
@@ -1779,6 +1779,7 @@ impl Services {
             raw_history: market_cache::AnalysisHistory::default(),
             chart_history: market_cache::AnalysisHistory::default(),
             history_reads: tokio::sync::Semaphore::new(2),
+            analysis: analysis_dispatch::Scheduler::default(),
             entry_notified: RwLock::new(HashSet::new()),
             preclose_last_tick: Mutex::new(None),
             preclose_candidate_last_tick: Mutex::new(None),
@@ -2620,7 +2621,7 @@ impl Services {
             );
             let snapshot = SharedSnapshot::provisional(&symbol_row.code, tick, bars);
             let bars = snapshot.view().bars15;
-            let candidates = run_analysis(NPatternAnalyzer, &snapshot, last_index).await?;
+            let candidates = self.analysis.run(NPatternAnalyzer, &snapshot, last_index).await?;
             let close_ts = close.format("%Y-%m-%d %H:%M:%S").to_string();
             for candidate in candidates
                 .into_iter()
@@ -3656,6 +3657,19 @@ impl Services {
         bar_end: &str,
         mode: CloseScanMode,
     ) -> Result<(Option<ScanResult>, bool)> {
+        let round = self.dispatch_queued_15m(symbol, bar_end, mode).await?;
+        if let Some(error) = round.retry {
+            tracing::warn!(symbol, bar_end, "secondary analysis needs retry: {error:#}");
+        }
+        Ok((round.result, round.skipped))
+    }
+
+    pub async fn dispatch_queued_15m(
+        &self,
+        symbol: &str,
+        bar_end: &str,
+        mode: CloseScanMode,
+    ) -> Result<QueuedAnalysis> {
         let dt = NaiveDateTime::parse_from_str(bar_end, "%Y-%m-%d %H:%M:%S")?;
         if dt.minute() % 15 != 0 || dt.second() != 0 {
             return Err(anyhow!("非15分钟闭合边界: {symbol}/{bar_end}"));
@@ -5177,7 +5191,7 @@ impl Services {
         symbol: &str,
         bar_end: &str,
         mode: CloseScanMode,
-    ) -> Result<(Option<ScanResult>, bool)> {
+    ) -> Result<QueuedAnalysis> {
         let scan_lock_started = Instant::now();
         // Full scans/rebuilds take the exclusive gate. Automatic scans in
         // symbol mode share it, then serialize only their symbol's history.
@@ -5222,7 +5236,8 @@ impl Services {
                 "闭合事件入库后未生成目标15m K线: {symbol}/{bar_end}"
             ));
         };
-        let fingerprint = r3_history_fingerprint(target.view().bars15, tick);
+        let round = self.prepare_round(&source, target).await?;
+        let fingerprint = round.target_hash;
         tracing::info!(
             target: "scan_perf",
             symbol,
@@ -5236,30 +5251,12 @@ impl Services {
             history_fingerprint = %fingerprint,
             "[SCAN] closed event history ready"
         );
-        // Late corrections must not advance event state on a prefix older
-        // than the one already committed. Replay through that committed
-        // endpoint only; later available candles still belong to other tasks.
-        let cursor_key = format!("r3_scan_cursor_v1:{EVENT_LOGIC_VERSION}:{symbol}");
-        let committed = repo::get_setting(&self.db, &cursor_key)
-            .await?
-            .and_then(|raw| serde_json::from_str::<R3ScanCursor>(&raw).ok());
-        let snapshot = match committed.filter(|cursor| cursor.last_bar_end.as_str() > bar_end) {
-            Some(cursor) => source
-                .through_ts(&cursor.last_bar_end)
-                .ok_or_else(|| anyhow!("{symbol} 已提交的扫描边界缺失: {}", cursor.last_bar_end))?,
-            None => target,
-        };
-        if !repo::claim_scan_watermark(
-            &self.db,
-            symbol,
-            "15m",
-            bar_end,
-            EVENT_LOGIC_VERSION,
-            &fingerprint,
-        )
-        .await?
-        {
-            return Ok((None, true));
+        if !round.plan.claim_n(&self.db, bar_end, &fingerprint).await? {
+            return Ok(QueuedAnalysis {
+                result: None,
+                skipped: true,
+                retry: round.retry,
+            });
         }
 
         match self
@@ -5268,7 +5265,7 @@ impl Services {
                 false,
                 false,
                 ScanResultMode::SymbolDelta,
-                Some(snapshot),
+                Some(round.plan),
             )
             .await
         {
@@ -5282,7 +5279,11 @@ impl Services {
                     &fingerprint,
                 )
                 .await?;
-                Ok((Some(result), false))
+                Ok(QueuedAnalysis {
+                    result: Some(result),
+                    skipped: false,
+                    retry: round.retry,
+                })
             }
             other => {
                 // A successful call with insufficient bars is not a completed scan.
@@ -5314,7 +5315,7 @@ impl Services {
         delete_fast_events: bool,
         cleanup_duplicates: bool,
         mode: ScanResultMode,
-        preloaded: Option<SharedSnapshot>,
+        mut preloaded: Option<analysis_dispatch::Plan>,
     ) -> Result<ScanResult> {
         let started = now_ts();
         let cfg = self.config().await;
@@ -5326,25 +5327,27 @@ impl Services {
         let mut scanned = 0i64;
         let mut single_bars: Vec<crate::analyze::model::SingleBarAlert> = Vec::new();
 
-        if let Some(input) = &preloaded {
-            anyhow::ensure!(
-                input.view().state == BarState::Closed,
-                "provisional bars cannot enter the closed scan"
-            );
-        }
         for sym in symbols {
             let history_started = Instant::now();
-            let snapshot = match &preloaded {
-                Some(input) if input.view().symbol == sym.code => input.clone(),
-                _ => {
-                    let bars = self.shared_bars_for(&sym.code, "15m").await?;
-                    let tick = crate::precision::effective_tick(sym.tick_size, &sym.code, &sym.variety);
-                    SharedSnapshot::closed(&sym.code, tick, bars)
+            let mut plan = if let Some(input) = preloaded.take() {
+                anyhow::ensure!(input.snapshot.view().symbol == sym.code, "snapshot symbol mismatch");
+                input
+            } else {
+                let bars = self.shared_bars_for(&sym.code, "15m").await?;
+                if bars.len() < ATR_PERIOD + 2 {
+                    failed.push(SymbolFailure { symbol: sym.code, reason: "K线数据不足".into() });
+                    continue;
                 }
+                let tick = crate::precision::effective_tick(sym.tick_size, &sym.code, &sym.variety);
+                let source = SharedSnapshot::closed(&sym.code, tick, bars);
+                let round = self.prepare_round(&source, source.clone()).await?;
+                if let Some(error) = round.retry {
+                    tracing::warn!(symbol = %sym.code, "secondary analysis needs retry: {error:#}");
+                }
+                round.plan
             };
-            let market = snapshot.view();
-            let bars15 = market.bars15;
-            let tick = market.tick;
+            let snapshot = &plan.snapshot;
+            let bars15 = snapshot.view().bars15;
             let history_ms = history_started.elapsed().as_millis();
             if bars15.len() < ATR_PERIOD + 2 {
                 failed.push(SymbolFailure {
@@ -5353,41 +5356,15 @@ impl Services {
                 });
                 continue;
             }
-            if let Some(sig) = crate::analyze::indicators::detect_bare_prev(&bars15) {
-                let (kind_s, label) = match sig.kind {
-                    crate::analyze::indicators::BareKind::Hammer => ("hammer", "下影锤"), // 长下影，实体在上
-                    crate::analyze::indicators::BareKind::Needle => ("needle", "上影锤"), // 长上影，实体在下
-                };
-                let expire = crate::analyze::indicators::bare_expire_ts(&sig.bar_ts);
-                single_bars.push(crate::analyze::model::SingleBarAlert {
-                    symbol: sym.code.clone(),
-                    timeframe: "15m".to_string(),
-                    kind: kind_s.to_string(),
-                    label: label.to_string(),
-                    trigger_bar_ts: sig.bar_ts.clone(),
-                    expire_bar_ts: expire,
-                    price: sig.price,
-                    high: sig.high,
-                    low: sig.low,
-                });
-            }
-            let history_hash = r3_history_fingerprint(bars15, tick);
+            single_bars.extend(plan.single.take());
+            let history_hash = plan.hash.clone();
             let watermark = if delete_fast_events {
                 let latest = bars15.last().expect("bars15 length checked");
                 let bar_end = latest.dt.to_bar_ts();
                 // Include ALL historical 15m OHLCV and rollover flags in the
                 // watermark; an older corrected bar must invalidate the scan.
                 let fingerprint = history_hash.clone();
-                if !repo::claim_scan_watermark(
-                    &self.db,
-                    &sym.code,
-                    "15m",
-                    &bar_end,
-                    EVENT_LOGIC_VERSION,
-                    &fingerprint,
-                )
-                .await?
-                {
+                if !plan.claim_n(&self.db, &bar_end, &fingerprint).await? {
                     tracing::debug!(
                         "[SCAN_WATERMARK] {} {} duplicate_skipped=true",
                         sym.code,
@@ -5404,13 +5381,10 @@ impl Services {
             // The persisted cursor skips already-scanned warning positions while
             // retaining the ENTIRE historical prefix for ATR/swings/N geometry.
             // A missing, malformed or invalidated cursor triggers a full replay.
-            let cursor_key = format!("r3_scan_cursor_v1:{}:{}", EVENT_LOGIC_VERSION, sym.code);
+            let cursor_key = n_cursor_key(&sym.code);
             let mut events = repo::pattern_events_by_symbol(&self.db, &sym.code, None).await?;
             let existing_event_hash = r3_event_key_fingerprint(&events);
-            let saved = repo::get_setting(&self.db, &cursor_key)
-                .await?
-                .and_then(|raw| serde_json::from_str::<R3ScanCursor>(&raw).ok());
-            let from = r3_scan_start_index(&bars15, saved.as_ref(), tick, &existing_event_hash);
+            let from = plan.from(&existing_event_hash);
             tracing::info!(
                 target: "scan_perf", symbol = %sym.code,
                 bar_end = %bars15.last().expect("bars15 length checked").dt.to_bar_ts(),
@@ -5423,7 +5397,7 @@ impl Services {
             let candidates = if from == bars15.len() {
                 Vec::new()
             } else {
-                run_analysis(NPatternAnalyzer, &snapshot, from).await?
+                self.analysis.run(NPatternAnalyzer, snapshot, from).await?
             };
             tracing::info!(
                 target: "scan_perf", symbol = %sym.code,
@@ -5576,10 +5550,10 @@ impl Services {
                 history_hash,
                 event_key_hash,
             };
-            let mut settings = HashMap::new();
-            settings.insert(cursor_key, serde_json::to_string(&cursor)?);
             let persist_started = Instant::now();
-            repo::set_settings(&self.db, &settings).await?;
+            if plan.saved.as_ref() != Some(&cursor) {
+                self.analysis.save(&self.db, cursor_key, serde_json::to_string(&cursor)?).await?;
+            }
             if let Some((bar_end, fingerprint)) = watermark {
                 repo::complete_scan_watermark(
                     &self.db,
@@ -5692,31 +5666,13 @@ impl Services {
         let symbols = repo::list_symbols(&self.db, true).await?;
         let mut results = Vec::new();
         for sym in symbols {
-            if let Ok(bars15) = self.bars_for(&sym.code, "15m").await {
-                if bars15.len() >= ATR_PERIOD + 2 {
-                    if let Some(sig) = crate::analyze::indicators::detect_bare_prev(&bars15) {
-                        let expire = crate::analyze::indicators::bare_expire_ts(&sig.bar_ts);
-                        if expire > now_str {
-                            let (kind_s, label) = match sig.kind {
-                                crate::analyze::indicators::BareKind::Hammer => {
-                                    ("hammer", "下影锤")
-                                }
-                                crate::analyze::indicators::BareKind::Needle => {
-                                    ("needle", "上影锤")
-                                }
-                            };
-                            results.push(crate::analyze::model::SingleBarAlert {
-                                symbol: sym.code,
-                                timeframe: "15m".to_string(),
-                                kind: kind_s.to_string(),
-                                label: label.to_string(),
-                                trigger_bar_ts: sig.bar_ts,
-                                expire_bar_ts: expire,
-                                price: sig.price,
-                                high: sig.high,
-                                low: sig.low,
-                            });
-                        }
+            if let Ok(bars15) = self.shared_bars_for(&sym.code, "15m").await {
+                use crate::analyze::strategy::{MarketSnapshot, SingleBarAnalyzer};
+                let tick = crate::precision::effective_tick(sym.tick_size, &sym.code, &sym.variety);
+                let input = MarketSnapshot::closed(&sym.code, tick, &bars15);
+                if let Some(alert) = SingleBarAnalyzer.analyze(input, 0) {
+                    if alert.expire_bar_ts > now_str {
+                        results.push(alert);
                     }
                 }
             }
@@ -5775,7 +5731,7 @@ impl Services {
             let tick = crate::precision::effective_tick(sym.tick_size, &sym.code, &sym.variety);
             let snapshot = SharedSnapshot::closed(&sym.code, tick, history);
             let bars = snapshot.view().bars15;
-            for c in run_analysis(NPatternAnalyzer, &snapshot, 0).await? {
+            for c in self.analysis.run(NPatternAnalyzer, &snapshot, 0).await? {
                 let dir = if c.direction == Dir::Up { "up" } else { "down" };
                 let warning = bar_ts(&bars[c.warning_index]);
                 if repo::pattern_event_by_warning(&self.db, &sym.code, dir, &warning)
@@ -6640,14 +6596,15 @@ mod tests {
         let first = legacy.first().expect("fixture must emit warnings");
         let end = bars[first.warning_index].dt.to_bar_ts();
         let target = source.through_ts(&end).unwrap();
-        let scan = |snapshot| {
+        let scan = |snapshot: SharedSnapshot| async {
+            let plan = services.prepare_round(&source, snapshot).await?.plan;
             services.run_scan_models(
                 symbols.clone(),
                 false,
                 false,
                 ScanResultMode::SymbolDelta,
-                Some(snapshot),
-            )
+                Some(plan),
+            ).await
         };
         let preview = SharedSnapshot::provisional("BU0", 1.0, target.view().bars15.to_vec());
         assert!(scan(preview).await.is_err());
@@ -6670,7 +6627,7 @@ mod tests {
         let count = repo::all_pattern_events(&db).await.unwrap().len();
         assert!(scan(target).await.unwrap().new_warnings.is_empty());
         assert_eq!(repo::all_pattern_events(&db).await.unwrap().len(), count);
-        scan(source).await.unwrap();
+        scan(source.clone()).await.unwrap();
         let cursor: R3ScanCursor =
             serde_json::from_str(&repo::get_setting(&db, &key).await.unwrap().unwrap()).unwrap();
         assert_eq!(cursor.last_bar_end, bars.last().unwrap().dt.to_bar_ts());
@@ -6744,15 +6701,28 @@ mod tests {
             .closed_scan_inputs_ready("RB0", early)
             .await
             .unwrap());
-        assert!(services
-            .scan_tq_closed_15m_symbol("RB0", early)
-            .await
-            .unwrap()
-            .0
-            .is_some());
+        // A failed sibling must not suppress N delivery or repeat that delta on retry.
+        db.execute_unprepared("CREATE TRIGGER fail_single BEFORE INSERT ON settings
+            WHEN NEW.key LIKE 'analysis:15m:single_bar:%'
+            BEGIN SELECT RAISE(ABORT,'single write failed'); END").await.unwrap();
+        let partial = services.dispatch_queued_15m("RB0", early, CloseScanMode::Parallel)
+            .await.unwrap();
+        assert!(partial.result.is_some() && partial.retry.is_some());
+        db.execute_unprepared("DROP TRIGGER fail_single").await.unwrap();
+        let retry = services.dispatch_queued_15m("RB0", early, CloseScanMode::Parallel)
+            .await.unwrap();
+        assert!(retry.skipped && retry.result.is_none() && retry.retry.is_none());
         let cursor: R3ScanCursor =
             serde_json::from_str(&repo::get_setting(&db, &key).await.unwrap().unwrap()).unwrap();
         assert_eq!(cursor.last_bar_end, early);
+        db.execute_unprepared("CREATE TRIGGER fail_n BEFORE INSERT ON settings
+            WHEN NEW.key LIKE 'r3_scan_cursor_v1:%'
+            BEGIN SELECT RAISE(ABORT,'N write failed'); END").await.unwrap();
+        assert!(services.scan_tq_closed_15m_symbol("RB0", late).await.is_err());
+        let single = repo::get_setting(&db, "analysis:15m:single_bar:v1:RB0").await.unwrap().unwrap();
+        assert!(single.contains(late));
+        assert!(repo::get_setting(&db, &key).await.unwrap().unwrap().contains(early));
+        db.execute_unprepared("DROP TRIGGER fail_n").await.unwrap();
         assert!(services
             .scan_tq_closed_15m_symbol("RB0", late)
             .await
@@ -6780,6 +6750,11 @@ mod tests {
                 .unwrap()
                 .1
         );
+
+        // Neither an old completed watermark nor a valid sibling masks lost N state.
+        repo::delete_settings(&db, &[key.clone()]).await.unwrap();
+        assert!(services.scan_tq_closed_15m_symbol("RB0", late).await.unwrap().0.is_some());
+        assert!(repo::get_setting(&db, &key).await.unwrap().unwrap().contains(late));
     }
 
     #[tokio::test]

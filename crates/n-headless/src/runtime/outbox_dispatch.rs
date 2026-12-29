@@ -191,11 +191,7 @@ async fn deliver(ctx: &Arc<ServerContext>, task: &outbox::Delivery) -> Result<De
         task.action.as_str(),
         outbox::NOTICE_WARNING | outbox::EMAIL_WARNING | outbox::REGISTER_WARNING
     ) {
-        let key = format!(
-            "r3_scan_cursor_v1:{}:{}",
-            n_core::v2::version::EVENT_LOGIC_VERSION,
-            e.symbol
-        );
+        let key = n_core::service::n_cursor_key(&e.symbol);
         let finished = repo::get_setting(&ctx.db, &key)
             .await?
             .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
