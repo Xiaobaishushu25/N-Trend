@@ -18,6 +18,17 @@ pub async fn review_metadata(state: State<'_, Arc<AppState>>) -> Result<ReviewMe
     state.api.review_metadata().await.map_err(|e| e.message)
 }
 #[tauri::command]
+pub async fn review_strategy(
+    state: State<'_, Arc<AppState>>,
+    request: StrategyReviewQuery,
+) -> Result<StrategyReviewPage, String> {
+    state
+        .api
+        .review_strategy(&request)
+        .await
+        .map_err(|e| e.message)
+}
+#[tauri::command]
 pub async fn review_query(
     state: State<'_, Arc<AppState>>,
     request: ReviewQuery,

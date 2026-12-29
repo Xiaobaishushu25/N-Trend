@@ -336,6 +336,7 @@ impl ReviewEngine {
     /// Resume queued/running jobs after restart; seed historical backfill once.
     pub async fn initialize(&self) -> Result<()> {
         let _guard = self.worker.lock().await;
+        self.seed_paths().await?;
         let calendar = format!(
             "{}:{}",
             CalendarInput::current().version(),
@@ -373,6 +374,20 @@ impl ReviewEngine {
     }
 
     pub async fn rebuild(&self, request: ReviewRebuildRequest) -> Result<ReviewJob> {
+        self.enqueue_rebuild(request, None).await
+    }
+
+    pub(super) async fn schedule_daily(&self, day: &str) -> Result<()> {
+        self.enqueue_rebuild(ReviewRebuildRequest::default(), Some(day))
+            .await?;
+        Ok(())
+    }
+
+    async fn enqueue_rebuild(
+        &self,
+        request: ReviewRebuildRequest,
+        day: Option<&str>,
+    ) -> Result<ReviewJob> {
         let mut selected: Vec<String> = request
             .symbols
             .iter()
@@ -395,10 +410,15 @@ impl ReviewEngine {
         }
         selected.sort();
         selected.dedup();
-        self.create_job(selected, "historical_rebuild").await
+        self.create_job(selected, "historical_rebuild", day).await
     }
 
-    async fn create_job(&self, selected: Vec<String>, origin: &str) -> Result<ReviewJob> {
+    async fn create_job(
+        &self,
+        selected: Vec<String>,
+        origin: &str,
+        day: Option<&str>,
+    ) -> Result<ReviewJob> {
         let job = ReviewJob {
             id: uuid::Uuid::new_v4().to_string(),
             status: "queued".into(),
@@ -445,6 +465,15 @@ impl ReviewEngine {
             ],
         ))
         .await?;
+        if let Some(day) = day {
+            let claim = tx
+                .execute(sql(
+                    "UPDATE review_schedule SET rebuild_day=?1,daily_job=?2 WHERE rebuild_day<>?1",
+                    vec![day.into(),job.id.clone().into()],
+                ))
+                .await?;
+            anyhow::ensure!(claim.rows_affected() == 1, "daily review already queued");
+        }
         for symbol in selected {
             tx.execute(sql("INSERT INTO review_job_symbols(job_id,symbol,dirty_revision) VALUES (?,?,COALESCE((SELECT revision FROM review_dirty WHERE symbol=?),0))",vec![job.id.clone().into(),symbol.clone().into(),symbol.into()])).await?;
         }
@@ -461,9 +490,42 @@ impl ReviewEngine {
     /// One symbol per step. Durable checkpoints and staging keep partial jobs invisible.
     pub async fn worker_step(&self) -> Result<Option<ReviewJob>> {
         let _guard = self.worker.lock().await;
-        let selected=self.db.query_one(sql("SELECT id FROM review_jobs WHERE status IN ('queued','running') ORDER BY CASE status WHEN 'running' THEN 0 ELSE 1 END,rowid LIMIT 1",vec![])).await?;
+        // A daily job interrupted overnight cannot publish stale staging over live increments.
+        // Manual rebuilds retain their existing scheduling semantics.
+        let selected = self
+            .db
+            .query_one(sql(
+                "SELECT j.id,CASE WHEN j.id=s.daily_job THEN s.rebuild_day END AS scheduled
+             FROM review_jobs j CROSS JOIN review_schedule s WHERE j.status IN ('queued','running')
+             ORDER BY CASE j.status WHEN 'running' THEN 0 ELSE 1 END,j.rowid LIMIT 1",
+                vec![],
+            ))
+            .await?;
         let mut job = if let Some(row) = selected {
-            self.get_job(&row.try_get::<String>("", "id")?).await?
+            let mut job = self.get_job(&row.try_get::<String>("", "id")?).await?;
+            if row
+                .try_get::<Option<String>>("", "scheduled")?
+                .is_some_and(|day| day != super::zone::rebuild_window())
+            {
+                job.status = "cancelled".into();
+                job.updated_at = now();
+                job.errors
+                    .push("休市重建窗口结束，保留原发布版本并恢复增量".into());
+                let tx = self.db.begin().await?;
+                tx.execute(sql(
+                    "UPDATE review_jobs SET status='cancelled',data=? WHERE id=?",
+                    vec![serde_json::to_string(&job)?.into(), job.id.clone().into()],
+                ))
+                .await?;
+                tx.execute(sql(
+                    "DELETE FROM review_staging WHERE job_id=?",
+                    vec![job.id.clone().into()],
+                ))
+                .await?;
+                tx.commit().await?;
+                return Ok(Some(job));
+            }
+            job
         } else {
             // Old workers marked SQLite lock errors as failed. Allow those exact dirty
             // revisions to run again while retaining the guard for other failures.
@@ -492,7 +554,7 @@ impl ReviewEngine {
             if selected.is_empty() {
                 return Ok(None);
             }
-            self.create_job(selected, "incremental").await?
+            self.create_job(selected, "incremental", None).await?
         };
         job.status = "running".into();
         job.updated_at = now();
@@ -582,6 +644,7 @@ impl ReviewEngine {
     }
 
     async fn publish_job(&self, job: &ReviewJob) -> Result<ReviewJob> {
+        let conflicts = self.conflicts(Some(&job.id)).await?;
         let tx = self.db.begin().await?;
         // Take the write lock before validating staged results. A failed publication
         // rolls the revision increment back along with all other changes.
@@ -600,6 +663,8 @@ impl ReviewEngine {
         );
         tx.execute(sql("DELETE FROM review_current WHERE event_id IN (SELECT c.event_id FROM review_current c JOIN review_results r ON r.result_version=c.result_version WHERE r.symbol IN (SELECT symbol FROM review_job_symbols WHERE job_id=?))",vec![job.id.clone().into()])).await?;
         tx.execute(sql("INSERT INTO review_current(event_id,result_version) SELECT event_id,result_version FROM review_staging WHERE job_id=?",vec![job.id.clone().into()])).await?;
+        tx.execute(super::unified::insert_conflicts(conflicts))
+            .await?;
         tx.execute(sql("DELETE FROM review_dirty WHERE EXISTS(SELECT 1 FROM review_job_symbols j WHERE j.job_id=? AND j.symbol=review_dirty.symbol AND j.dirty_revision=review_dirty.revision)",vec![job.id.clone().into()])).await?;
         let rev = tx
             .query_one(sql("SELECT revision FROM review_state WHERE id=1", vec![]))

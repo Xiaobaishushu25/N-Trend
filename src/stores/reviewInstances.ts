@@ -11,6 +11,7 @@ import type {
 
 /** 服务端轨迹索引 45 秒过期；前端保持同样节奏，避免反复穿透。 */
 const BRIEFS_TTL_MS = 45_000
+const BRIEFS_LIMIT = 1000
 const DETAIL_TTL_MS = 45_000
 const DETAIL_LRU = 50
 
@@ -33,6 +34,7 @@ function batchError(e: unknown): string {
 
 let briefsInFlight: Promise<void> | null = null
 let briefsInFlightKey = ''
+let briefsRequest = 0
 let summaryInFlight: Promise<void> | null = null
 let summaryInFlightKey = ''
 const detailInFlight = new Map<number, Promise<void>>()
@@ -61,7 +63,7 @@ function loadSavedPerspective(): string {
 export const useReviewInstancesStore = defineStore('review-instances', {
   state: () => ({
     briefs: {} as Record<number, ReviewInstanceBrief[]>,
-    briefsAt: 0,
+    briefStamps: {} as Record<number, { time: number; key: string }>,
     briefsAvailable: true,
     briefsLoading: false,
     briefsError: '',
@@ -147,29 +149,43 @@ export const useReviewInstancesStore = defineStore('review-instances', {
     async loadBriefs(rows: ReviewSummary[], force = false) {
       if (!rows.length) return
       const now = Date.now()
-      const fresh = !force && now - this.briefsAt < BRIEFS_TTL_MS
-      const missing = rows.filter((row) => !fresh || !this.briefs[row.event_id])
-      if (!missing.length && fresh) return
-      const signals = (missing.length ? missing : rows).map(signalRef)
-      const key = signals.map((s) => s.event_id).sort((a, b) => a - b).join(',')
+      const signals = rows.map(signalRef).filter(signal => {
+        const stamp = this.briefStamps[signal.event_id]
+        return force || !stamp || now - stamp.time >= BRIEFS_TTL_MS || stamp.key !== JSON.stringify(signal)
+      })
+      if (!signals.length) return
+      const key = JSON.stringify(signals)
       if (briefsInFlight && briefsInFlightKey === key) return briefsInFlight
       this.briefsLoading = true
       this.briefsError = ''
+      const request = ++briefsRequest
       briefsInFlightKey = key
       briefsInFlight = (async () => {
         try {
           const response = await api.reviewInstancesBatch({ signals, refresh: force })
+          if (request !== briefsRequest) return
           this.briefsAvailable = response.available
-          for (const [eventId, briefs] of Object.entries(response.items)) {
-            this.briefs[Number(eventId)] = briefs
+          const time = Date.now()
+          for (const signal of signals) {
+            this.briefs[signal.event_id] = response.items[signal.event_id] ?? []
+            this.briefStamps[signal.event_id] = { time, key: JSON.stringify(signal) }
           }
-          this.briefsAt = Date.now()
+          const ids = Object.keys(this.briefStamps).map(Number)
+          if (ids.length > BRIEFS_LIMIT) {
+            ids.sort((a, b) => this.briefStamps[b].time - this.briefStamps[a].time)
+            for (const id of ids.slice(BRIEFS_LIMIT)) {
+              delete this.briefStamps[id]
+              delete this.briefs[id]
+            }
+          }
         } catch (e) {
-          this.briefsError = batchError(e)
+          if (request === briefsRequest) this.briefsError = batchError(e)
         } finally {
-          this.briefsLoading = false
-          briefsInFlight = null
-          briefsInFlightKey = ''
+          if (request === briefsRequest) {
+            this.briefsLoading = false
+            briefsInFlight = null
+            briefsInFlightKey = ''
+          }
         }
       })()
       return briefsInFlight
@@ -260,7 +276,11 @@ export const useReviewInstancesStore = defineStore('review-instances', {
     /** 复盘结果版本变化或手动刷新时整体失效。 */
     invalidate() {
       this.briefs = {}
-      this.briefsAt = 0
+      briefsRequest++
+      this.briefStamps = {}
+      this.briefsLoading = false
+      briefsInFlightKey = ''
+      briefsInFlight = null
       this.details = {}
       this.detailAt = {}
       this.detailOrder = []

@@ -257,6 +257,8 @@ pub struct ReviewSummary {
     pub exit_ts: Option<String>,
     pub state: String,
     pub exit_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal_ts: Option<String>,
     pub terminal_reason: Option<String>,
     pub scores: BTreeMap<String, Option<f64>>,
     pub score_status: String,
@@ -649,4 +651,47 @@ pub struct ReviewInstanceOverviewResponse {
     pub overview: ReviewStatistics,
     pub equity: Vec<ReviewEquityPoint>,
     pub groups: BTreeMap<String, Vec<ReviewGroup>>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewStrategy {
+    NPattern,
+    KeyZone,
+}
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewMode {
+    Independent,
+    Continuous,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StrategyReviewQuery {
+    pub strategy: ReviewStrategy,
+    pub mode: ReviewMode,
+    pub symbol: Option<String>,
+    pub direction: Option<String>,
+    pub from: Option<String>,
+    pub through: Option<String>,
+    pub state: Option<String>,
+    pub revision: Option<i64>,
+    #[serde(default)]
+    pub offset: u32,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StrategyReviewItem {
+    pub key: String,
+    pub blocked_by: Option<String>,
+    pub summary: ReviewSummary,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StrategyReviewPage {
+    pub revision: i64,
+    pub total: i64,
+    pub closed: i64,
+    pub skipped: i64,
+    pub net_r: Option<f64>,
+    pub items: Vec<StrategyReviewItem>,
 }

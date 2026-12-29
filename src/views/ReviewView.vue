@@ -6,6 +6,7 @@ import { listen } from '@tauri-apps/api/event'
 import { NButton, NIcon, NSelect } from 'naive-ui'
 import { AlertTriangle, Binary, ChartLine, List, Refresh } from '@vicons/tabler'
 import TitleBar from '../components/TitleBar.vue'
+import StrategyReview from '../components/review/StrategyReview.vue'
 import ReviewOverview from '../components/review/ReviewOverview.vue'
 import ReviewModelsPanel from '../components/review/ReviewModelsPanel.vue'
 import ReviewFilterBar from '../components/review/ReviewFilterBar.vue'
@@ -18,12 +19,13 @@ import { notify } from '../utils/notify'
 import type { RecentOutcomeFilters } from '../types'
 import { fmtNumber } from '../utils/format'
 
-type TabKey = 'overview' | 'signals' | 'models'
-const TABS: TabKey[] = ['overview', 'signals', 'models']
+type TabKey = 'strategy' | 'overview' | 'signals' | 'models'
+const TABS: TabKey[] = ['strategy', 'overview', 'signals', 'models']
 const TAB_ITEMS: { key: TabKey; label: string; icon: typeof ChartLine }[] = [
-  { key: 'overview', label: '绩效总览', icon: ChartLine },
-  { key: 'signals', label: '信号与票据', icon: List },
-  { key: 'models', label: '模型诊断', icon: Binary },
+  { key: 'strategy', label: '策略复盘', icon: ChartLine },
+  { key: 'overview', label: 'N 字形总览', icon: ChartLine },
+  { key: 'signals', label: 'N 字形票据', icon: List },
+  { key: 'models', label: 'N 字形诊断', icon: Binary },
 ]
 const LOT_OPTIONS = [1, 2, 5, 10].map((v) => ({ label: `${v} 手`, value: v }))
 
@@ -31,12 +33,12 @@ const route = useRoute()
 const router = useRouter()
 const published = usePublishedReviewStore()
 const instances = useReviewInstancesStore()
-const tab = ref<TabKey>('overview')
+const tab = ref<TabKey>(readTab())
 
 function readTab(): TabKey {
   const value = typeof route.query.tab === 'string' ? route.query.tab : ''
   if (value === 'tickets' || value === 'instances') return 'signals'
-  return TABS.includes(value as TabKey) ? (value as TabKey) : 'overview'
+  return TABS.includes(value as TabKey) ? (value as TabKey) : 'strategy'
 }
 
 function syncTab(value: TabKey | string) {
@@ -48,12 +50,13 @@ function syncTab(value: TabKey | string) {
         : 'overview'
   tab.value = next
   const query = { ...route.query }
-  if (next === 'overview') delete query.tab
+  if (next === 'strategy') delete query.tab
   else query.tab = next
   void router.replace({ query })
 }
 
 function reload(force = false) {
+  if (tab.value === 'strategy') return
   void published.loadReviewPage(!force && !!published.currentSnapshotId)
 }
 
@@ -71,7 +74,7 @@ function onDrill(patch: Partial<RecentOutcomeFilters>) {
   void published.loadReviewPage()
 }
 
-const showFilterBar = computed(() => tab.value !== 'models')
+const showFilterBar = computed(() => tab.value === 'signals' || tab.value === 'overview')
 const coverage = computed(() => published.metadata?.coverage ?? {})
 const activeJob = computed(() => published.metadata?.jobs?.find((j) => j.status === 'running' || j.status === 'queued') ?? null)
 
@@ -104,8 +107,10 @@ onMounted(async () => {
   try {
     unlistenReview = await onReviewChanged((change) => {
       if (change.status === 'completed') {
-        instances.invalidate()
-        reload(true)
+        if (tab.value !== 'strategy') {
+          instances.invalidate()
+          reload(true)
+        }
       }
     })
   } catch {
@@ -115,6 +120,9 @@ onMounted(async () => {
 onBeforeUnmount(() => {
   unlistenTab?.()
   unlistenReview?.()
+})
+watch(tab, (next, prev) => {
+  if (prev === 'strategy' && next !== 'strategy') reload(true)
 })
 watch(() => route.query.tab, () => { tab.value = readTab() })
 </script>
@@ -129,7 +137,7 @@ watch(() => route.query.tab, () => { tab.value = readTab() })
           <span class="rv-brand">复盘统计终端</span>
           <span class="rv-mode-tag">基准回放 · 1手 · 1R止盈 · 5m</span>
           <span
-            class="rv-snap-pill font-num"
+            v-if="tab !== 'strategy'" class="rv-snap-pill font-num"
             :class="{ 'is-ready': !!published.result }"
             :title="published.result ? `快照修订号 r${published.result.revision}；当前筛选命中 ${fmtNumber(published.browserTotal, 0)} 条，已发布 ${fmtNumber(coverage.published_signals ?? 0, 0)} 条 / 源信号 ${fmtNumber(coverage.source_signals ?? 0, 0)} 条` : '尚未加载复盘快照'"
           >
@@ -146,7 +154,7 @@ watch(() => route.query.tab, () => { tab.value = readTab() })
       </template>
 
       <template #right>
-        <div class="rv-topbar-actions" data-titlebar-ignore>
+        <div v-if="tab !== 'strategy'" class="rv-topbar-actions" data-titlebar-ignore>
           <div class="rv-lot-wrap" title="复盘基准为固定1手，此处仅按手数线性估算金额">
             <span class="rv-lot-label">手数</span>
             <n-select
@@ -183,7 +191,7 @@ watch(() => route.query.tab, () => { tab.value = readTab() })
           <span>{{ item.label }}</span>
         </button>
       </div>
-      <div class="rv-nav-meta font-num">
+      <div v-if="tab !== 'strategy'" class="rv-nav-meta font-num">
         <span>成本 {{ published.metadata?.cost_version || '—' }}</span>
         <span class="rv-nav-sep">·</span>
         <span>{{ published.metadata?.timezone || 'Asia/Shanghai' }}</span>
@@ -197,7 +205,8 @@ watch(() => route.query.tab, () => { tab.value = readTab() })
 
     <!-- 4. 主工作区 -->
     <main class="rv-workspace">
-      <div v-if="tab === 'overview'" class="rv-pane">
+      <StrategyReview v-if="tab === 'strategy'" class="rv-pane" />
+      <div v-else-if="tab === 'overview'" class="rv-pane">
         <ReviewOverview @drill="onDrill" />
       </div>
       <div v-else-if="tab === 'signals'" class="rv-pane rv-pane-flush">

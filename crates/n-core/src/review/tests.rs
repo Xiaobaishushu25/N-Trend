@@ -1395,6 +1395,25 @@ async fn benchmark_10000_precomputed_signals() {
         .unwrap();
     assert_eq!(records, 180_000);
     let engine = ReviewEngine::new(db.clone());
+    let start = Instant::now();
+    engine.seed_paths().await.unwrap();
+    let build = start.elapsed();
+    let mut samples = vec![];
+    for i in 0..30 {
+        let mut q = strategy_query();
+        q.offset = i * 50;
+        let start = Instant::now();
+        let page = engine.strategy_review(q).await.unwrap();
+        samples.push(start.elapsed().as_micros());
+        assert_eq!(page.total, 10000);
+        assert_eq!(page.items.len(), 50);
+        assert!(page.skipped > 0);
+    }
+    samples.sort_unstable();
+    eprintln!(
+        "unified 10000 build={build:?} queries=30 p95_us={} max_us={}",
+        samples[28], samples[29]
+    );
     let mut times = vec![];
     let mut payload = vec![];
     for i in 0..10 {
@@ -1909,4 +1928,149 @@ async fn energy_regime_is_shared_and_published_without_recomputation() {
     }
     db.execute_unprepared("UPDATE pattern_events SET created_at='2099-01-01 00:00:00' WHERE id=1").await.unwrap();
     assert!(!energy_regime::display(&db, &events).await.contains_key(&1));
+}
+
+fn strategy_query() -> StrategyReviewQuery {
+    serde_json::from_value(serde_json::json!({"strategy":"n_pattern","mode":"continuous"})).unwrap()
+}
+
+#[tokio::test]
+async fn unified_filters_preserve_the_path_and_revision() {
+    let db = db().await;
+    seed_summaries(&db, 64).await;
+    let engine = ReviewEngine::new(db);
+    engine.seed_paths().await.unwrap();
+    let mut q = strategy_query();
+    let all = engine.strategy_review(q.clone()).await.unwrap();
+    assert_eq!(all.items.len(), 50);
+    assert!(all.skipped > 0);
+    q.offset = 50;
+    q.revision = Some(all.revision);
+    assert_eq!(
+        engine.strategy_review(q.clone()).await.unwrap().items.len(),
+        14
+    );
+    q.offset = 0;
+    q.symbol = Some("P00".into());
+    q.direction = Some("up".into());
+    q.from = Some("2026-01-05".into());
+    q.through = q.from.clone();
+    q.state = Some("skipped".into());
+    let filtered = engine.strategy_review(q.clone()).await.unwrap();
+    assert_eq!(
+        (
+            filtered.total,
+            filtered.closed,
+            filtered.skipped,
+            filtered.net_r
+        ),
+        (1, 0, 1, None)
+    );
+    let skipped = &filtered.items[0];
+    assert_eq!(skipped.key, "3");
+    assert_eq!(skipped.blocked_by.as_deref(), Some("2"));
+    assert_eq!(skipped.summary.entry_ts, None);
+    assert_eq!(skipped.summary.net_r, None);
+    q.mode = ReviewMode::Independent;
+    q.state = None;
+    let original = engine.strategy_review(q.clone()).await.unwrap();
+    assert_eq!(original.closed, 1);
+    assert_eq!(original.skipped, 0);
+    assert!(original.items[0].summary.net_r.is_some());
+    q.revision = Some(all.revision + 1);
+    assert!(engine.strategy_review(q).await.is_err());
+}
+
+#[tokio::test]
+async fn unified_zone_restart_retractions_and_daily_rebuild() -> anyhow::Result<()> {
+    use sea_orm::ConnectionTrait;
+    let db = db().await;
+    let mut config = crate::config::Config::default();
+    config.data_source.primary_source = "offline".into();
+    let svc = crate::service::Services::new(
+        db.clone(),
+        config,
+        std::env::temp_dir().join("review-zone-test.json"),
+    )
+    .await?;
+    svc.seed_symbols("RB0").await?;
+    seed(&db, "RB0", 42).await;
+    db.execute_unprepared("INSERT INTO klines(symbol,timeframe,ts,open,high,low,close,volume,hold,source) VALUES('RB0','15m','2026-01-05 09:45:00',95,99,94,98,1,1,'derived')").await?;
+    db.execute(store::sql("INSERT INTO zone_state SELECT 'RB0',?,0.5,1,1,coalesce(sum(revision),0),'2026-01-05 09:45:00','2026-01-05 09:45:00',1,'x',1,x'','{}' FROM market_series_revisions WHERE symbol='RB0' AND timeframe IN ('15m','rollovers')",vec![crate::analyze::zone::VERSION.into()])).await?;
+    let payload = serde_json::json!({"verdict":{"accepted":true,"direction":"多","tags":["D"],"entry":200,"stop":180},"rc5":{"z":[-1,10,20],"entry":200,"stop":180}});
+    db.execute(store::sql(
+        "INSERT INTO zone_observations VALUES('RB0','2026-01-05 09:45:00',?)",
+        vec![payload.to_string().into()],
+    ))
+    .await?;
+    let engine = ReviewEngine::new(db.clone());
+    let mut cursor = String::new();
+    assert!(
+        engine
+            .strategy_step_for(&svc, &mut cursor, String::new())
+            .await?
+    );
+    let mut q = strategy_query();
+    assert_eq!(engine.strategy_review(q.clone()).await?.total, 0);
+    q.strategy = ReviewStrategy::KeyZone;
+    q.mode = ReviewMode::Independent;
+    let page = engine.strategy_review(q.clone()).await?;
+    assert_eq!(page.total, 2);
+    assert_eq!(page.items[0].summary.plan.entry, Some(100.));
+    assert_eq!(page.items[0].summary.plan.stop, Some(90.));
+    assert_eq!(page.items[0].summary.event_id, 0);
+    let engine = ReviewEngine::new(db.clone());
+    assert!(
+        !engine
+            .strategy_step_for(&svc, &mut cursor, String::new())
+            .await?
+    );
+    db.execute_unprepared("UPDATE zone_observations SET payload=json_set(payload,'$.verdict.accepted',json('false'));UPDATE zone_state SET generation=2").await?;
+    assert!(
+        engine
+            .strategy_step_for(&svc, &mut cursor, String::new())
+            .await?
+    );
+    let revised = engine.strategy_review(q.clone()).await?;
+    assert_eq!(revised.total, 1);
+    assert_eq!(revised.items[0].summary.level, "RC5");
+    assert!(revised.revision > page.revision);
+    // The next contract replaces the live observation log. Do not leave
+    // a dangling open position or fabricate a settlement across the gap.
+    db.execute_unprepared("UPDATE review_zone SET summary_json=json_set(summary_json,'$.state','pending','$.exit_price',NULL,'$.exit_ts',NULL,'$.net_r',NULL);
+        DELETE FROM zone_observations;
+        UPDATE zone_state SET generation=3,origin='2026-01-05 10:00:00',bar_end='2026-01-05 10:00:00'").await?;
+    assert!(
+        engine
+            .strategy_step_for(&svc, &mut cursor, String::new())
+            .await?
+    );
+    let retired = engine.strategy_review(q.clone()).await?;
+    assert_eq!(retired.items[0].summary.state, "rollover");
+    assert!(retired.items[0].summary.exit_price.is_none());
+    db.execute_unprepared("UPDATE zone_state SET generation=4,origin='2026-01-05 09:45:00',bar_end='2026-01-05 09:45:00'").await?;
+    assert!(
+        engine
+            .strategy_step_for(&svc, &mut cursor, "2026-01-05".into())
+            .await?
+    );
+    assert_eq!(engine.strategy_review(q).await?.total, 0);
+    db.execute_unprepared("UPDATE review_schedule SET rebuild_day='1999-01-01'")
+        .await?;
+    assert_eq!(engine.worker_step().await?.unwrap().status, "cancelled");
+    db.execute_unprepared("UPDATE review_schedule SET rebuild_day='2026-01-05'")
+        .await?;
+    assert!(
+        !engine
+            .strategy_step_for(&svc, &mut cursor, "2026-01-05".into())
+            .await?
+    );
+    assert_eq!(
+        db.query_one(store::sql("SELECT count(*) n FROM pattern_events", vec![]))
+            .await?
+            .unwrap()
+            .try_get::<i64>("", "n")?,
+        1
+    );
+    Ok(())
 }

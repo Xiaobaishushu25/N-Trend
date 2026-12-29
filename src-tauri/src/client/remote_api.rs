@@ -884,6 +884,13 @@ impl RemoteApiClient {
         self.execute(self.request(Method::GET, "review/metadata"))
             .await
     }
+    pub async fn review_strategy(
+        &self,
+        request: &StrategyReviewQuery,
+    ) -> Result<StrategyReviewPage, ApiErrorResponse> {
+        self.execute(self.request(Method::POST, "review/strategy").json(request))
+            .await
+    }
     pub async fn review_query(
         &self,
         request: &ReviewQuery,

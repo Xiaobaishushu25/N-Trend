@@ -155,3 +155,28 @@ export interface ReviewInstanceOverviewResponse {
   generated_at: string; available: boolean; instance_id: string; instance_name: string; strategy_id: string
   total_signals: number; overview: ReviewStatistics; equity: ReviewEquityPoint[]; groups: Record<string, ReviewGroup[]>
 }
+
+export interface StrategyReviewQuery {
+  strategy: 'n_pattern' | 'key_zone'
+  mode: 'independent' | 'continuous'
+  symbol?: string
+  from?: string
+  through?: string
+  direction?: string
+  state?: string
+  revision?: number
+  offset: number
+}
+export interface StrategyReviewItem {
+  key: string
+  blocked_by: string | null
+  summary: ReviewSummary
+}
+export interface StrategyReviewPage {
+  revision: number
+  total: number
+  closed: number
+  skipped: number
+  net_r: number | null
+  items: StrategyReviewItem[]
+}

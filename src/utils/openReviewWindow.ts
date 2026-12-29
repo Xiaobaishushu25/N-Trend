@@ -4,7 +4,7 @@ import { emitTo } from "@tauri-apps/api/event"
 import { isNativeMobile, usePlatform } from './platform'
 import router from '../router'
 
-export type ReviewWindowTab = 'overview' | 'signals' | 'tickets' | 'instances' | 'models'
+export type ReviewWindowTab = 'strategy' | 'overview' | 'signals' | 'tickets' | 'instances' | 'models'
 
 async function showAndFocusWindow(label: string): Promise<boolean> {
   try {
@@ -20,7 +20,7 @@ async function showAndFocusWindow(label: string): Promise<boolean> {
 }
 
 function reviewUrl(tab?: ReviewWindowTab) {
-  return tab && tab !== 'overview' ? `/#/review?tab=${tab}` : "/#/review"
+  return tab && tab !== 'strategy' ? `/#/review?tab=${tab}` : "/#/review"
 }
 
 /**
@@ -30,7 +30,7 @@ function reviewUrl(tab?: ReviewWindowTab) {
 export async function openReviewWindow(tab?: ReviewWindowTab) {
   const { isMobile } = usePlatform()
   if (isNativeMobile || isMobile.value || !isTauri()) {
-    void router.push({ name: 'review', query: tab && tab !== 'overview' ? { tab } : {} })
+    void router.push({ name: 'review', query: tab && tab !== 'strategy' ? { tab } : {} })
     return
   }
   try {
@@ -58,6 +58,6 @@ export async function openReviewWindow(tab?: ReviewWindowTab) {
     })
   } catch (e) {
     console.warn("打开复盘独立窗口失败，回退至内嵌路由跳转:", e)
-    void router.push({ name: 'review', query: tab && tab !== 'overview' ? { tab } : {} })
+    void router.push({ name: 'review', query: tab && tab !== 'strategy' ? { tab } : {} })
   }
 }

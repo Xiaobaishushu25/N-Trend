@@ -255,6 +255,7 @@ pub fn run() {
             commands::get_review_page,
             commands::get_review_signal,
             commands::review_metadata,
+            commands::review_strategy,
             commands::review_query,
             commands::review_items,
             commands::review_aggregate,

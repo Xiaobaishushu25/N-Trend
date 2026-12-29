@@ -46,6 +46,17 @@ pub async fn metadata(
 ) -> Result<Json<ReviewMetadata>, Failure> {
     ctx.review.metadata().await.map(Json).map_err(failure)
 }
+pub async fn strategy_review(
+    State(ctx): State<Arc<ServerContext>>,
+    _device: AuthDevice,
+    Json(q): Json<StrategyReviewQuery>,
+) -> Result<Json<StrategyReviewPage>, Failure> {
+    ctx.review
+        .strategy_review(q)
+        .await
+        .map(Json)
+        .map_err(failure)
+}
 pub async fn query(
     State(ctx): State<Arc<ServerContext>>,
     device: AuthDevice,
@@ -302,6 +313,7 @@ pub fn routes() -> axum::Router<Arc<ServerContext>> {
     use axum::routing::{get, post};
     axum::Router::new()
         .route("/review/metadata", get(metadata))
+        .route("/review/strategy", post(strategy_review))
         .route("/review/query", post(query))
         .route("/review/queries/:id/items", get(items))
         .route("/review/aggregate", post(aggregate))
@@ -423,6 +435,18 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(headers.get("content-encoding").unwrap(), "gzip");
         assert_eq!(decoded(&headers, &body)["profile"], PROFILE);
+        for strategy in ["key_zone", "n_pattern"] {
+            let (status, headers, body) = call(
+                &router,
+                "POST",
+                "/api/v2/review/strategy",
+                Some("review-read-test"),
+                json!({"strategy":strategy,"mode":"continuous"}),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(decoded(&headers, &body)["items"], json!([]));
+        }
         assert_eq!(
             call(
                 &router,

@@ -100,6 +100,51 @@ fn ticks(m: MarketSnapshot<'_>) -> Result<Vec<Row>> {
         .collect()
 }
 
+impl State {
+    fn advance(
+        &mut self,
+        prefix: &[Row],
+        tick: f64,
+    ) -> Option<(serde_json::Value, Option<serde_json::Value>)> {
+        let proposals = self.scanner.step(prefix);
+        (prefix.len() >= 460).then(|| self.engine.step(prefix, tick, proposals, None))
+    }
+}
+
+/// Walk finalized history with the live Q1 clock, restarting at contract boundaries.
+pub(crate) fn review_history(
+    m: MarketSnapshot<'_>,
+    mut emit: impl FnMut(String, serde_json::Value) -> Result<()>,
+) -> Result<()> {
+    ensure!(
+        m.state == BarState::Closed && m.tick.is_finite() && m.tick > 0.0,
+        "invalid review input"
+    );
+    let mut rest = m.bars15;
+    while !rest.is_empty() {
+        let len = rest
+            .iter()
+            .enumerate()
+            .skip(1)
+            .find(|(_, b)| b.rollover)
+            .map_or(rest.len(), |(i, _)| i);
+        ensure!(len <= 16384, "oversized review contract");
+        let (bars, tail) = rest.split_at(len);
+        rest = tail;
+        if len < 460 {
+            continue;
+        }
+        let rows = ticks(MarketSnapshot::closed(m.symbol, m.tick, bars))?;
+        let mut state = State::default();
+        for n in 115..=len {
+            if let Some((_, Some(event))) = state.advance(&rows[..n], m.tick) {
+                emit(bars[n - 1].dt.to_bar_ts(), event)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 impl StrategyAnalyzer for ZoneAnalyzer {
     type Output = Result<Option<Update>>;
     fn analyze(&self, market: MarketSnapshot<'_>, from: usize) -> Self::Output {
@@ -151,11 +196,9 @@ impl StrategyAnalyzer for ZoneAnalyzer {
         let mut bytes = 0;
         for n in (start + 1).max(115)..=end {
             let prefix = &rows[..n];
-            let proposals = state.scanner.step(prefix);
-            if n < 460 {
+            let Some((view, event)) = state.advance(prefix, input.tick) else {
                 continue;
-            }
-            let (view, event) = state.engine.step(prefix, input.tick, proposals, None);
+            };
             latest = view;
             if let Some(e) = event {
                 let payload = serde_json::to_string(&e)?;
@@ -287,6 +330,13 @@ mod tests {
             };
         }
         assert_eq!(events, whole_events);
+        let mut rebuilt = Vec::new();
+        review_history(snapshot(&b), |ts, e| {
+            rebuilt.push((ts, serde_json::to_string(&e)?));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(rebuilt, whole_events);
         let start = Instant::now();
         for _ in 0..50 {
             assert!(alt.analyze(snapshot(&b), from).unwrap().is_none());

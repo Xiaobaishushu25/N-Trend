@@ -86,6 +86,7 @@ impl CalendarInput {
     }
 }
 
+#[derive(Default)]
 pub struct ReplayOutput {
     pub summary: ReviewSummary,
     pub entry_price: Option<f64>,
@@ -337,6 +338,55 @@ pub fn run_with_policy(
         "等待突破，最多12根15分钟交易K线".into(),
         json!({"pending_bars":outcome::PENDING_BARS}),
     );
+    let input = ReferenceSignal {
+        symbol: event.symbol.clone(),
+        direction: event.direction.clone(),
+        warning_ts: event.warning_ts.clone(),
+        entry: event.entry,
+        stop: event.stop,
+        risk: event.risk,
+        entry_score: event.entry_score,
+    };
+    simulate(
+        input,
+        raw,
+        rollovers,
+        calendar,
+        tick,
+        multiplier,
+        origin,
+        recorded_at,
+        policy,
+        scores,
+        out,
+    )
+}
+
+pub(super) struct ReferenceSignal {
+    pub symbol: String,
+    pub direction: String,
+    pub warning_ts: String,
+    pub entry: f64,
+    pub stop: f64,
+    pub risk: f64,
+    pub entry_score: f64,
+}
+
+// Strategy-neutral fill, ambiguity, expiry and cost rules. No storage or execution.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn simulate(
+    event: ReferenceSignal,
+    raw: &[Kline],
+    rollovers: &HashSet<String>,
+    calendar: &CalendarInput,
+    tick: Option<f64>,
+    multiplier: Option<f64>,
+    origin: &str,
+    recorded_at: &str,
+    policy: &EligibilityPolicy,
+    scores: &BTreeMap<String, Option<f64>>,
+    mut out: ReplayOutput,
+) -> ReplayOutput {
     let mut terminal: Option<(&str, String)> = None;
     let sign = if event.direction == "down" { -1. } else { 1. };
     let valid = [event.entry, event.stop, event.risk, event.entry_score]
@@ -671,6 +721,7 @@ pub fn run_with_policy(
         }
     }
     if let Some((reason, at)) = terminal {
+        out.summary.terminal_ts=Some(at.clone());
         out.summary.state = match reason {
             "untriggered" | "invalidated" => "expired",
             x => x,

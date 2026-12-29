@@ -111,3 +111,21 @@ END;
 CREATE TRIGGER IF NOT EXISTS review_symbol_parameters AFTER UPDATE OF tick_size,variety ON symbols BEGIN
  INSERT INTO review_dirty(symbol,revision) VALUES(NEW.code,1) ON CONFLICT(symbol) DO UPDATE SET revision=review_dirty.revision+1;
 END;
+
+-- Only store conflicts for N. Its immutable summaries stay in review_current.
+CREATE TABLE IF NOT EXISTS review_conflicts(event_id INTEGER PRIMARY KEY REFERENCES review_current(event_id) ON DELETE CASCADE, blocker TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS review_schedule(id INTEGER PRIMARY KEY CHECK(id=1), seeded INTEGER DEFAULT 0, rebuild_day TEXT DEFAULT '', daily_job TEXT DEFAULT '', zone_revision INTEGER DEFAULT 0);
+INSERT OR IGNORE INTO review_schedule(id) VALUES (1);
+CREATE TRIGGER IF NOT EXISTS review_conflict_delete AFTER DELETE ON review_current BEGIN
+ DELETE FROM review_conflicts WHERE event_id=OLD.event_id;
+END;
+CREATE TABLE IF NOT EXISTS review_zone_heads(symbol TEXT PRIMARY KEY, generation INTEGER, raw_revision INTEGER, rebuild_day TEXT, origin TEXT, tick REAL, version TEXT);
+CREATE TABLE IF NOT EXISTS review_zone(
+ signal_key TEXT PRIMARY KEY, symbol TEXT NOT NULL, summary_json TEXT NOT NULL, blocker TEXT,
+ warning_ts TEXT GENERATED ALWAYS AS (json_extract(summary_json,'$.warning_ts')) STORED,
+ direction TEXT GENERATED ALWAYS AS (json_extract(summary_json,'$.direction')) STORED,
+ state TEXT GENERATED ALWAYS AS (json_extract(summary_json,'$.state')) STORED,
+ net_r REAL GENERATED ALWAYS AS (json_extract(summary_json,'$.net_r')) STORED
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_review_zone_time ON review_zone(warning_ts,signal_key);
+CREATE INDEX IF NOT EXISTS idx_review_zone_symbol ON review_zone(symbol,warning_ts);

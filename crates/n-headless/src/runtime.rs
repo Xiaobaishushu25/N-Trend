@@ -553,6 +553,7 @@ fn spawn_execution_contract_history(ctx: Arc<ServerContext>) {
 
 fn spawn_review_worker(ctx: Arc<ServerContext>) {
     tokio::spawn(async move {
+        let mut zone_cursor = String::new();
         let mut calendar_check = Instant::now() - Duration::from_secs(60);
         let mut previous = String::new();
         loop {
@@ -594,6 +595,14 @@ fn spawn_review_worker(ctx: Arc<ServerContext>) {
                 }
                 Ok(None) => {}
                 Err(e) => tracing::error!("review worker: {e:#}"),
+            }
+            match ctx
+                .review
+                .strategy_step(&ctx.services, &mut zone_cursor)
+                .await
+            {
+                Ok(processed) => busy |= processed,
+                Err(e) => tracing::warn!(symbol=%zone_cursor,"strategy review: {e:#}"),
             }
             tokio::time::sleep(Duration::from_millis(if busy { 100 } else { 5000 })).await;
         }

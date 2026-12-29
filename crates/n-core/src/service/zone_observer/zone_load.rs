@@ -73,6 +73,8 @@ async fn zone_all_symbols_concurrent() -> Result<()> {
     let svc = Services::new(db.clone(), config, path.with_extension("json"))
         .await?
         .with_chart_reader(reader);
+    let review =
+        crate::review::ReviewEngine::new(crate::storage::connect_review_pool(&path).await?);
     let list = include_str!("../../../../../symbols.txt");
     let symbols = crate::fetch::kline::parse_symbol_list(list);
     let total = symbols.len();
@@ -95,6 +97,21 @@ async fn zone_all_symbols_concurrent() -> Result<()> {
                     rounds += 1;
                     assert!(rounds <= 3)
                 }
+                let mut cursor = String::new();
+                let mut steps = 0;
+                let begin = Instant::now();
+                while review
+                    .strategy_step_for(&svc, &mut cursor, "2026-11-20".into())
+                    .await?
+                {
+                    steps += 1;
+                    assert!(steps <= total);
+                }
+                assert_eq!(steps, total);
+                eprintln!(
+                    "strategy_review {ts} symbols={steps} elapsed_ms={}",
+                    begin.elapsed().as_millis()
+                );
                 Ok::<_, anyhow::Error>(rounds)
             }
             .await;
@@ -102,6 +119,7 @@ async fn zone_all_symbols_concurrent() -> Result<()> {
             result
         };
         let query = |lane: usize| {
+            let review = &review;
             let svc = &svc;
             let symbols = &symbols;
             let done = &done;
@@ -109,6 +127,12 @@ async fn zone_all_symbols_concurrent() -> Result<()> {
                 let mut timings = vec![];
                 loop {
                     let t = Instant::now();
+                    let page = review
+                        .strategy_review(serde_json::from_value(
+                            serde_json::json!({"strategy":"key_zone","mode":"continuous"}),
+                        )?)
+                        .await?;
+                    assert!(page.items.len() <= 50);
                     let status = svc.zone_status().await?;
                     assert_eq!(status["rows"].as_array().unwrap().len(), total);
                     let sym = &symbols[(timings.len() + lane) % total];
