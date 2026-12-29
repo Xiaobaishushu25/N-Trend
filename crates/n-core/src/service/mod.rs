@@ -17,6 +17,7 @@ use crate::analyze::common::ClosedHistory;
 use crate::analyze::event;
 use crate::analyze::model::{Bar, Dir, Grade, NPattern, Swing, ATR_PERIOD, DT};
 use crate::analyze::outcome;
+use crate::analyze::strategy::{BarState, NPatternAnalyzer, SharedSnapshot, StrategyAnalyzer};
 use crate::config::Config;
 use crate::derive::{aggregate, rollover, Timeframe};
 use crate::fetch::kline::Kline;
@@ -219,6 +220,19 @@ pub struct SignalUserData {
 
 /// 最近信号明细的筛选条件（均为可选，空值不过滤）。
 pub type OutcomeFilter = n_protocol::dto::RecentOutcomeFilters;
+
+async fn run_analysis<A>(
+    analyzer: A,
+    snapshot: &SharedSnapshot,
+    from: usize,
+) -> Result<A::Output>
+where
+    A: StrategyAnalyzer + Send + 'static,
+    A::Output: Send + 'static,
+{
+    let worker = snapshot.clone();
+    Ok(tokio::task::spawn_blocking(move || analyzer.analyze(worker.view(), from)).await?)
+}
 
 const EVENT_LOGIC_VERSION: &str = crate::v2::version::EVENT_LOGIC_VERSION;
 
@@ -2604,12 +2618,9 @@ impl Services {
                 &symbol_row.code,
                 &symbol_row.variety,
             );
-            let replay_symbol = symbol_row.code.clone();
-            let replay_bars = bars.clone();
-            let candidates = tokio::task::spawn_blocking(move || {
-                event::selected_warnings(&replay_symbol, &replay_bars, tick, false, last_index)
-            })
-            .await?;
+            let snapshot = SharedSnapshot::provisional(&symbol_row.code, tick, bars);
+            let bars = snapshot.view().bars15;
+            let candidates = run_analysis(NPatternAnalyzer, &snapshot, last_index).await?;
             let close_ts = close.format("%Y-%m-%d %H:%M:%S").to_string();
             for candidate in candidates
                 .into_iter()
@@ -2637,7 +2648,7 @@ impl Services {
                 let now_ts_value = now_ts();
                 let model = preclose_candidate_model(
                     &symbol_row.code,
-                    &bars,
+                    bars,
                     &candidate,
                     &close_ts,
                     latest,
@@ -5196,11 +5207,6 @@ impl Services {
         let history_started = Instant::now();
         let bars15 = self.shared_bars_for(symbol, "15m").await?;
         let history_ms = history_started.elapsed().as_millis();
-        let Some(history) = ClosedHistory::through_ts(&bars15, bar_end) else {
-            return Err(anyhow!(
-                "闭合事件入库后未生成目标15m K线: {symbol}/{bar_end}"
-            ));
-        };
         let symbols: Vec<_> = repo::list_symbols(&self.db, true)
             .await?
             .into_iter()
@@ -5210,7 +5216,13 @@ impl Services {
             return Err(anyhow!("闭合事件扫描品种未启用: {symbol}"));
         };
         let tick = crate::precision::effective_tick(sym.tick_size, &sym.code, &sym.variety);
-        let fingerprint = r3_history_fingerprint(history.bars(), tick);
+        let source = SharedSnapshot::closed(symbol, tick, bars15);
+        let Some(target) = source.through_ts(bar_end) else {
+            return Err(anyhow!(
+                "闭合事件入库后未生成目标15m K线: {symbol}/{bar_end}"
+            ));
+        };
+        let fingerprint = r3_history_fingerprint(target.view().bars15, tick);
         tracing::info!(
             target: "scan_perf",
             symbol,
@@ -5220,7 +5232,7 @@ impl Services {
             data_lock_wait_ms,
             symbol_lock_wait_ms,
             history_ms,
-            rows = bars15.len(),
+            rows = source.view().bars15.len(),
             history_fingerprint = %fingerprint,
             "[SCAN] closed event history ready"
         );
@@ -5231,11 +5243,11 @@ impl Services {
         let committed = repo::get_setting(&self.db, &cursor_key)
             .await?
             .and_then(|raw| serde_json::from_str::<R3ScanCursor>(&raw).ok());
-        let scan_len = match committed.filter(|cursor| cursor.last_bar_end.as_str() > bar_end) {
-            Some(cursor) => ClosedHistory::through_ts(&bars15, &cursor.last_bar_end)
-                .map(|committed| committed.bars().len())
+        let snapshot = match committed.filter(|cursor| cursor.last_bar_end.as_str() > bar_end) {
+            Some(cursor) => source
+                .through_ts(&cursor.last_bar_end)
                 .ok_or_else(|| anyhow!("{symbol} 已提交的扫描边界缺失: {}", cursor.last_bar_end))?,
-            None => history.bars().len(),
+            None => target,
         };
         if !repo::claim_scan_watermark(
             &self.db,
@@ -5256,7 +5268,7 @@ impl Services {
                 false,
                 false,
                 ScanResultMode::SymbolDelta,
-                Some((symbol, bars15, scan_len)),
+                Some(snapshot),
             )
             .await
         {
@@ -5302,7 +5314,7 @@ impl Services {
         delete_fast_events: bool,
         cleanup_duplicates: bool,
         mode: ScanResultMode,
-        preloaded_bars: Option<(&str, Arc<Vec<Bar>>, usize)>,
+        preloaded: Option<SharedSnapshot>,
     ) -> Result<ScanResult> {
         let started = now_ts();
         let cfg = self.config().await;
@@ -5314,17 +5326,25 @@ impl Services {
         let mut scanned = 0i64;
         let mut single_bars: Vec<crate::analyze::model::SingleBarAlert> = Vec::new();
 
+        if let Some(input) = &preloaded {
+            anyhow::ensure!(
+                input.view().state == BarState::Closed,
+                "provisional bars cannot enter the closed scan"
+            );
+        }
         for sym in symbols {
             let history_started = Instant::now();
-            let (history, scan_len) = match &preloaded_bars {
-                Some((symbol, bars, len)) if *symbol == sym.code => (Arc::clone(bars), *len),
+            let snapshot = match &preloaded {
+                Some(input) if input.view().symbol == sym.code => input.clone(),
                 _ => {
                     let bars = self.shared_bars_for(&sym.code, "15m").await?;
-                    let len = bars.len();
-                    (bars, len)
+                    let tick = crate::precision::effective_tick(sym.tick_size, &sym.code, &sym.variety);
+                    SharedSnapshot::closed(&sym.code, tick, bars)
                 }
             };
-            let bars15 = &history[..scan_len];
+            let market = snapshot.view();
+            let bars15 = market.bars15;
+            let tick = market.tick;
             let history_ms = history_started.elapsed().as_millis();
             if bars15.len() < ATR_PERIOD + 2 {
                 failed.push(SymbolFailure {
@@ -5351,8 +5371,7 @@ impl Services {
                     low: sig.low,
                 });
             }
-            let tick = crate::precision::effective_tick(sym.tick_size, &sym.code, &sym.variety);
-            let history_hash = r3_history_fingerprint(&bars15, tick);
+            let history_hash = r3_history_fingerprint(bars15, tick);
             let watermark = if delete_fast_events {
                 let latest = bars15.last().expect("bars15 length checked");
                 let bar_end = latest.dt.to_bar_ts();
@@ -5400,19 +5419,12 @@ impl Services {
                 mode = if from == 0 { "full" } else { "incremental" },
                 "[R3_SCAN] forward-only candidate range"
             );
-            let replay_symbol = sym.code.clone();
-            let replay_bars = Arc::clone(&history);
             let replay_started = Instant::now();
-            let candidates = tokio::task::spawn_blocking(move || {
-                event::selected_warnings(
-                    &replay_symbol,
-                    &replay_bars[..scan_len],
-                    tick,
-                    false,
-                    from,
-                )
-            })
-            .await?;
+            let candidates = if from == bars15.len() {
+                Vec::new()
+            } else {
+                run_analysis(NPatternAnalyzer, &snapshot, from).await?
+            };
             tracing::info!(
                 target: "scan_perf", symbol = %sym.code,
                 candidate_ms = replay_started.elapsed().as_millis(),
@@ -5759,21 +5771,23 @@ impl Services {
         let mut inserted = 0;
         for sym in repo::list_symbols(&self.db, true).await? {
             self.pipeline.rebuild_derived(&sym.code).await?;
-            let bars = self.bars_for(&sym.code, "15m").await?;
+            let history = self.shared_bars_for(&sym.code, "15m").await?;
             let tick = crate::precision::effective_tick(sym.tick_size, &sym.code, &sym.variety);
-            for c in event::replay_warnings(&sym.code, &bars, tick) {
+            let snapshot = SharedSnapshot::closed(&sym.code, tick, history);
+            let bars = snapshot.view().bars15;
+            for c in run_analysis(NPatternAnalyzer, &snapshot, 0).await? {
                 let dir = if c.direction == Dir::Up { "up" } else { "down" };
                 let warning = bar_ts(&bars[c.warning_index]);
                 if repo::pattern_event_by_warning(&self.db, &sym.code, dir, &warning)
                     .await?
                     .is_none()
                 {
-                    insert_warning_event(&self.db, &sym.code, &bars, &c).await?;
+                    insert_warning_event(&self.db, &sym.code, bars, &c).await?;
                     inserted += 1;
                 }
             }
             for old in repo::pattern_events_by_symbol(&self.db, &sym.code, None).await? {
-                persist_event_replay(&self.db, old, |event| advance_event_model(event, &bars))
+                persist_event_replay(&self.db, old, |event| advance_event_model(event, bars))
                     .await?;
             }
         }
@@ -6602,6 +6616,65 @@ mod tests {
                 .unwrap()
                 .1
         );
+    }
+
+    #[tokio::test]
+    async fn n_snapshot_persists_legacy_warning_once_and_rejects_provisional_input() {
+        let db = crate::storage::connect(std::path::Path::new(":memory:"))
+            .await
+            .unwrap();
+        let mut config = Config::default();
+        config.data_source.primary_source = "offline".into();
+        let services = Services::new(
+            db.clone(),
+            config,
+            std::env::temp_dir().join("n-snapshot-scan-test.json"),
+        )
+        .await
+        .unwrap();
+        services.seed_symbols("BU0").await.unwrap();
+        let symbols = repo::list_symbols(&db, true).await.unwrap();
+        let bars = Arc::new(event::bu0_series());
+        let source = SharedSnapshot::closed("BU0", 1.0, Arc::clone(&bars));
+        let legacy = event::replay_warnings("BU0", &bars, 1.0);
+        let first = legacy.first().expect("fixture must emit warnings");
+        let end = bars[first.warning_index].dt.to_bar_ts();
+        let target = source.through_ts(&end).unwrap();
+        let scan = |snapshot| {
+            services.run_scan_models(
+                symbols.clone(),
+                false,
+                false,
+                ScanResultMode::SymbolDelta,
+                Some(snapshot),
+            )
+        };
+        let preview = SharedSnapshot::provisional("BU0", 1.0, target.view().bars15.to_vec());
+        assert!(scan(preview).await.is_err());
+        let key = format!("r3_scan_cursor_v1:{EVENT_LOGIC_VERSION}:BU0");
+        assert!(repo::get_setting(&db, &key).await.unwrap().is_none());
+        assert!(repo::all_pattern_events(&db).await.unwrap().is_empty());
+
+        let result = scan(target.clone()).await.unwrap();
+        assert_eq!(result.scanned, 1);
+        let row = &result.new_warnings[0];
+        assert_eq!(row.warning_ts, end);
+        assert_eq!(row.s0_ts, bar_ts(&bars[first.s0_index]));
+        assert_eq!(row.s1_ts, bar_ts(&bars[first.s1_index]));
+        assert_eq!(row.s2_ts, bar_ts(&bars[first.s2_index]));
+        assert_eq!(row.entry_score, first.entry_score);
+        assert_eq!(
+            (row.entry, row.stop, row.target),
+            (first.entry, first.stop, first.target)
+        );
+        let count = repo::all_pattern_events(&db).await.unwrap().len();
+        assert!(scan(target).await.unwrap().new_warnings.is_empty());
+        assert_eq!(repo::all_pattern_events(&db).await.unwrap().len(), count);
+        scan(source).await.unwrap();
+        let cursor: R3ScanCursor =
+            serde_json::from_str(&repo::get_setting(&db, &key).await.unwrap().unwrap()).unwrap();
+        assert_eq!(cursor.last_bar_end, bars.last().unwrap().dt.to_bar_ts());
+        assert_eq!(cursor.history_hash, r3_history_fingerprint(&bars, 1.0));
     }
 
     #[tokio::test]

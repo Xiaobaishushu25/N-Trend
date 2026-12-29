@@ -595,4 +595,16 @@ fn analysis_history_allocation_budget() {
     let output = std::mem::size_of_val(values.as_slice());
     println!("cursor bytes: {previous} -> {lookup}, ATR bytes: {allocated}, output: {output}");
     assert!(allocated <= output + 20 * std::mem::size_of::<f64>());
+
+    use n_core::analyze::strategy::{NPatternAnalyzer, SharedSnapshot, StrategyAnalyzer};
+    let source = SharedSnapshot::provisional("TST", 1.0, bars);
+    TOTAL.store(0, Relaxed);
+    let worker = source.clone();
+    let view = worker.view();
+    let unchanged = NPatternAnalyzer.analyze(view, view.bars15.len());
+    let snapshot_bytes = TOTAL.load(Relaxed);
+    assert!(unchanged.is_empty());
+    assert!(std::ptr::eq(view.bars15, source.view().bars15));
+    assert_eq!(snapshot_bytes, 0, "snapshot clone and empty scan");
+    println!("snapshot clone and empty scan bytes: {snapshot_bytes}");
 }

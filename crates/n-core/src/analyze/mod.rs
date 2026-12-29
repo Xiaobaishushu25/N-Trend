@@ -10,6 +10,7 @@ pub mod outcome;
 pub mod pattern;
 pub mod report;
 pub mod scoring;
+pub mod strategy;
 pub mod time;
 
 use anyhow::{Context, Result};

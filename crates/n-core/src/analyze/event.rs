@@ -2,6 +2,7 @@ use crate::analyze::indicators;
 use crate::analyze::model::{Bar, Dir, Grade, NPattern, Swing, ATR_PERIOD};
 use crate::analyze::{pattern, scoring};
 
+#[cfg_attr(test, derive(PartialEq))]
 #[derive(Clone, Debug)]
 pub struct WarningCandidate {
     pub direction: Dir,
@@ -328,6 +329,9 @@ fn scan_warnings(
 }
 
 #[cfg(test)]
+pub(crate) use tests::bu0_series;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::analyze::model::DT;
@@ -399,7 +403,7 @@ mod tests {
     // BU0-style 15m replay series. The 2026-08-14 11:30 bar is a clean long
     // lower shadow under the six-gate criteria and must be recognized the
     // moment it closes, without waiting for later bars.
-    fn bu0_series() -> Vec<Bar> {
+    pub(crate) fn bu0_series() -> Vec<Bar> {
         vec![
             bar(dt(2026, 8, 12, 9, 15), 4128.0, 4151.0, 4111.0, 4148.0),
             bar(dt(2026, 8, 12, 9, 30), 4148.0, 4160.0, 4147.0, 4147.0),
@@ -471,6 +475,65 @@ mod tests {
             bar(dt(2026, 8, 14, 22, 45), 4186.0, 4189.0, 4184.0, 4186.0),
             bar(dt(2026, 8, 14, 23, 0), 4186.0, 4187.0, 4180.0, 4180.0),
         ]
+    }
+
+    #[test]
+    fn shared_n_scan_matches_legacy_at_every_cutoff() {
+        use crate::analyze::strategy::{
+            MarketSnapshot, NPatternAnalyzer, SharedSnapshot, StrategyAnalyzer,
+        };
+        use std::sync::Arc;
+
+        let bars = Arc::new(bu0_series());
+        let source = SharedSnapshot::closed("BU0", 1.0, Arc::clone(&bars));
+        let mut seen = 0;
+        for end in 1..=bars.len() {
+            let prefix = &bars[..end];
+            let snapshot = source.through_ts(&bars[end - 1].dt.to_bar_ts()).unwrap();
+            let market = snapshot.view();
+            assert!(std::ptr::eq(market.bars15, prefix));
+            if end < bars.len() {
+                assert!(snapshot.through_ts(&bars[end].dt.to_bar_ts()).is_none());
+            }
+            let full = replay_warnings("BU0", prefix, 1.0);
+            assert_eq!(NPatternAnalyzer.analyze(market, 0), full);
+            assert_eq!(
+                NPatternAnalyzer.analyze(MarketSnapshot::closed("BU0", 1.0, prefix), 0),
+                full
+            );
+            for from in [end / 2, end - 1, end] {
+                let expected = selected_warnings("BU0", prefix, 1.0, false, from);
+                assert_eq!(NPatternAnalyzer.analyze(market, from), expected);
+            }
+            let preview = SharedSnapshot::provisional("BU0", 1.0, prefix.to_vec());
+            assert!(preview.through_ts(&bars[end - 1].dt.to_bar_ts()).is_none());
+            let last = selected_warnings("BU0", prefix, 1.0, false, end - 1);
+            seen += last.len();
+            assert_eq!(NPatternAnalyzer.analyze(preview.view(), 0), last);
+        }
+        assert!(seen > 0);
+    }
+
+    #[test]
+    fn shared_n_scan_keeps_old_revision_across_correction_and_rollover() {
+        use crate::analyze::strategy::{NPatternAnalyzer, SharedSnapshot, StrategyAnalyzer};
+        use std::sync::Arc;
+
+        let mut bars = Arc::new(bu0_series());
+        let expected = replay_warnings("BU0", &bars, 0.5);
+        let old = SharedSnapshot::closed("BU0", 0.5, Arc::clone(&bars));
+        let worker = old.clone();
+        let corrected = Arc::make_mut(&mut bars);
+        corrected[10].high += 20.0;
+        corrected[15].rollover = true;
+        let current = SharedSnapshot::closed("BU0", 0.5, Arc::clone(&bars));
+        assert!(std::ptr::eq(old.view().bars15, worker.view().bars15));
+        assert_ne!(old.view().bars15[10].high, current.view().bars15[10].high);
+        assert_eq!(NPatternAnalyzer.analyze(worker.view(), 0), expected);
+        assert_eq!(
+            NPatternAnalyzer.analyze(current.view(), 0),
+            replay_warnings("BU0", &bars, 0.5)
+        );
     }
 
     #[test]

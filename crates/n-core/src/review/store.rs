@@ -4,6 +4,7 @@ use super::{
 };
 use crate::{
     analyze::model::{Bar, DT},
+    analyze::strategy::{MarketSnapshot, NPatternAnalyzer, StrategyAnalyzer},
     fetch::kline::Kline,
     storage::entities::{klines, pattern_events, rollovers, symbols},
 };
@@ -1146,7 +1147,7 @@ pub fn resolve_events_for_replay(
     if bars.len() < 30 {
         return existing_events;
     }
-    let candidates = crate::analyze::event::replay_warnings(symbol, bars, tick);
+    let candidates = NPatternAnalyzer.analyze(MarketSnapshot::closed(symbol, tick, bars), 0);
     if candidates.is_empty() {
         return existing_events;
     }
