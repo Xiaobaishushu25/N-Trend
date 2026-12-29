@@ -22,6 +22,7 @@ pub(super) fn spawn(ctx: Arc<ServerContext>, wake: Arc<Notify>, mode: CloseScanM
     );
     tokio::spawn(schedule(ctx.clone(), wake.clone()));
     tokio::spawn(record_energy_closes(ctx.clone()));
+    tokio::spawn(observe_zones(ctx.clone()));
     tokio::spawn(record_energy_context(ctx.clone()));
     tokio::spawn(async move {
         while let Err(error) = scan_jobs::recover(&ctx.db).await {
@@ -39,6 +40,47 @@ pub(super) fn spawn(ctx: Arc<ServerContext>, wake: Arc<Notify>, mode: CloseScanM
         }
         consume(ctx, wake, Work::Scan, mode).await;
     });
+}
+
+// Independent progress: don't hold up the N job, outbox or any account.
+async fn observe_zones(ctx: Arc<ServerContext>) {
+    let mut seen = std::collections::HashMap::new();
+    let mut retry = std::collections::HashMap::new();
+    while !ctx.is_shutting_down.load(Ordering::Relaxed) {
+        let mut delay = Duration::from_secs(10);
+        match ctx.services.zone_work().await {
+            Ok(work) => {
+                let enabled: std::collections::HashSet<_> = work.iter().map(|(s, _, _)| s.as_str()).collect();
+                seen.retain(|symbol: &String, _| enabled.contains(symbol.as_str()));
+                retry.retain(|symbol: &String, _| enabled.contains(symbol.as_str()));
+                for (symbol, tick, revision) in work {
+                    if ctx.is_shutting_down.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    let stamp = (revision, tick.to_bits());
+                    if seen.get(&symbol) == Some(&stamp)
+                        || retry.get(&symbol).is_some_and(|until| Instant::now() < *until)
+                    {
+                        continue;
+                    }
+                    retry.remove(&symbol);
+                    match ctx.services.observe_zone(&symbol, tick, revision).await {
+                        Ok(true) => {
+                            seen.insert(symbol, stamp);
+                        }
+                        Ok(false) => delay = Duration::from_millis(250),
+                        Err(error) => {
+                            tracing::warn!(%symbol, "zone observation deferred: {error:#}");
+                            retry.insert(symbol, Instant::now() + Duration::from_secs(30));
+                        }
+                    }
+                    tokio::task::yield_now().await;
+                }
+            }
+            Err(error) => tracing::warn!("zone work unavailable: {error:#}"),
+        }
+        tokio::time::sleep(delay).await;
+    }
 }
 
 async fn consume(ctx: Arc<ServerContext>, wake: Arc<Notify>, work: Work, mode: CloseScanMode) {

@@ -1,6 +1,7 @@
 //! 应用服务层：把抓取、存储、派生、分析串成完整业务流程。
 
 mod analysis_dispatch;
+mod zone_observer;
 pub use analysis_dispatch::n_cursor_key;
 mod market_cache;
 mod review;

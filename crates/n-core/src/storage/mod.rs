@@ -18,6 +18,7 @@ pub mod outbox;
 pub mod repo;
 pub mod retracement_shadow;
 pub mod scan_jobs;
+pub mod zone;
 
 pub async fn connect(path: &Path) -> Result<DatabaseConnection> {
     let is_memory = path.to_string_lossy() == ":memory:";
@@ -415,6 +416,7 @@ pub async fn migrate_with_path(db: &DatabaseConnection, path: Option<&Path>) -> 
     create_finality_tables(db).await?;
     outbox::ensure(db).await?;
     scan_jobs::ensure(db).await?;
+    zone::ensure(db).await?;
     // Triggers capture writes from any connection; hot-path reads use in-process epochs.
     cache_revisions::ensure(db).await?;
     create_v2_tables(db).await?;

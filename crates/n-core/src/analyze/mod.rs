@@ -12,6 +12,7 @@ pub mod report;
 pub mod scoring;
 pub mod strategy;
 pub mod time;
+pub mod zone;
 
 use anyhow::{Context, Result};
 

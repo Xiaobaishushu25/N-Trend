@@ -61,6 +61,39 @@ impl<'a> ClosedHistory<'a> {
     }
 }
 
+use super::strategy::MarketSnapshot;
+use std::collections::HashMap;
+
+/// Compute all requested hashes in one pass. No per-bar strings are kept.
+pub(crate) fn fingerprints(
+    market: MarketSnapshot<'_>,
+    mut ends: Vec<usize>,
+) -> HashMap<usize, String> {
+    ends.sort_unstable();
+    ends.dedup();
+    let mut hashes = HashMap::with_capacity(ends.len());
+    let mut hash = blake3::Hasher::new();
+    hash.update(b"N-Trend/R3/forward-cursor-v1");
+    hash.update(&market.tick.to_bits().to_le_bytes());
+    use std::fmt::Write;
+    let mut timestamp = String::with_capacity(19);
+    let mut start = 0;
+    for end in ends {
+        for bar in &market.bars15[start..end] {
+            timestamp.clear();
+            write!(timestamp, "{}:00", bar.dt).expect("writing to a String cannot fail");
+            hash.update(timestamp.as_bytes());
+            for value in [bar.open, bar.high, bar.low, bar.close, bar.volume, bar.hold] {
+                hash.update(&value.to_bits().to_le_bytes());
+            }
+            hash.update(&[u8::from(bar.rollover)]);
+        }
+        hashes.insert(end, hash.finalize().to_hex().to_string());
+        start = end;
+    }
+    hashes
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

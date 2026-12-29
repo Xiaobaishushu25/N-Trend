@@ -1,0 +1,153 @@
+//! Observation tables are disjoint from pattern_events, the outbox and accounts.
+//! Retain only the latest contract segment and its change log.
+use crate::analyze::zone::{Update, ZoneAnalyzer, VERSION};
+use anyhow::{ensure, Result};
+use sea_orm::{ConnectionTrait, DatabaseConnection, DbBackend, Statement, TransactionTrait, Value};
+use serde_json::json;
+
+pub(super) async fn ensure(db: &DatabaseConnection) -> Result<()> {
+    db.execute_unprepared(
+        "CREATE TABLE IF NOT EXISTS zone_state(
+       symbol TEXT PRIMARY KEY, version TEXT NOT NULL, tick REAL NOT NULL,
+       generation INTEGER NOT NULL, revision INTEGER NOT NULL, series INTEGER NOT NULL,
+       origin TEXT NOT NULL, bar_end TEXT NOT NULL, n INTEGER NOT NULL,
+       fingerprint TEXT NOT NULL, caught_up INTEGER NOT NULL,
+       checkpoint BLOB NOT NULL, latest TEXT NOT NULL
+    ) WITHOUT ROWID;
+    CREATE TABLE IF NOT EXISTS zone_observations(
+       symbol TEXT NOT NULL, bar_end TEXT NOT NULL, payload TEXT NOT NULL,
+       PRIMARY KEY(symbol,bar_end)
+    ) WITHOUT ROWID;",
+    )
+    .await?;
+    Ok(())
+}
+fn sql(query: &str, args: Vec<Value>) -> Statement {
+    Statement::from_sql_and_values(DbBackend::Sqlite, query, args)
+}
+
+pub(crate) async fn load(
+    db: &DatabaseConnection,
+    symbol: &str,
+) -> Result<(ZoneAnalyzer, usize, i64, bool)> {
+    let row = db
+        .query_one(sql(
+            "SELECT version,generation,n,fingerprint,checkpoint,
+                caught_up AND series=(SELECT COALESCE(SUM(revision),0) FROM market_series_revisions WHERE symbol=?1 AND timeframe IN ('15m','rollovers')) AS current_series
+                FROM zone_state WHERE symbol=?1",
+            vec![symbol.into()],
+        ))
+        .await?;
+    let mut analyzer = ZoneAnalyzer {
+        prior: vec![],
+        history_hash: String::new(),
+    };
+    let (mut count, mut generation) = (0, 0);
+    let mut current = false;
+    if let Some(row) = row {
+        current = row.try_get("", "current_series")?;
+        generation = row.try_get("", "generation")?;
+        if row.try_get::<String>("", "version")? == VERSION {
+            count = row.try_get::<i64>("", "n")?.try_into()?;
+            analyzer.prior = row.try_get("", "checkpoint")?;
+            analyzer.history_hash = row.try_get("", "fingerprint")?;
+        }
+    }
+    Ok((analyzer, count, generation, current))
+}
+
+// Some revisions (e.g. a correction before rollover) leave this segment identical.
+pub(crate) async fn confirm(
+    db: &DatabaseConnection,
+    symbol: &str,
+    generation: i64,
+    revision: i64,
+) -> Result<()> {
+    let updated=db.execute(sql("UPDATE zone_state SET caught_up=1,revision=?3,
+        series=(SELECT COALESCE(SUM(revision),0) FROM market_series_revisions WHERE symbol=?1 AND timeframe IN ('15m','rollovers'))
+        WHERE symbol=?1 AND generation=?2 AND COALESCE((SELECT revision FROM market_history_revisions WHERE symbol=?1),0)=?3",
+        vec![symbol.into(),generation.into(),revision.into()])).await?;
+    ensure!(
+        updated.rows_affected() == 1,
+        "stale zone confirmation for {symbol}"
+    );
+    Ok(())
+}
+
+// First statement is a conditional write. Do not upgrade a stale WAL read
+// transaction, or keep the write lock while computing/encoding observations.
+pub(crate) async fn commit(
+    db: &DatabaseConnection,
+    symbol: &str,
+    tick: f64,
+    revision: i64,
+    generation: i64,
+    u: Update,
+) -> Result<()> {
+    let mut args = Vec::with_capacity(3 * u.events.len());
+    let insert = if u.events.is_empty() {
+        None
+    } else {
+        let query=format!("INSERT INTO zone_observations(symbol,bar_end,payload) VALUES {} ON CONFLICT(symbol,bar_end) DO UPDATE SET payload=excluded.payload",
+            vec!["(?,?,?)";u.events.len()].join(","));
+        for (ts, event) in u.events {
+            args.extend([Value::from(symbol), ts.into(), event.into()])
+        }
+        Some(sql(&query, args))
+    };
+    let statement=sql("INSERT INTO zone_state(symbol,version,tick,generation,revision,origin,bar_end,n,fingerprint,caught_up,checkpoint,latest,series)
+        SELECT ?1,?2,?3,?4+1,?5,?6,?7,?8,?9,?10,?11,?12,
+            (SELECT COALESCE(SUM(revision),0) FROM market_series_revisions WHERE symbol=?1 AND timeframe IN ('15m','rollovers'))
+        WHERE COALESCE((SELECT revision FROM market_history_revisions WHERE symbol=?1),0)=?5
+          AND COALESCE((SELECT generation FROM zone_state WHERE symbol=?1),0)=?4
+          AND EXISTS(SELECT 1 FROM symbols WHERE code=?1 AND enabled=1 AND (tick_size<=0 OR tick_size=?3))
+        ON CONFLICT(symbol) DO UPDATE SET version=excluded.version,tick=excluded.tick,
+        generation=excluded.generation,revision=excluded.revision,series=excluded.series,origin=excluded.origin,
+        bar_end=excluded.bar_end,n=excluded.n,fingerprint=excluded.fingerprint,
+        caught_up=excluded.caught_up,checkpoint=excluded.checkpoint,latest=excluded.latest",
+        vec![symbol.into(),VERSION.into(),tick.into(),generation.into(),revision.into(),u.origin.into(),
+        u.end.into(),(u.count as i64).into(),u.hash.into(),u.caught_up.into(),u.checkpoint.into(),u.latest.into()]);
+    let tx = db.begin().await?;
+    let changed = tx.execute(statement).await?.rows_affected();
+    ensure!(changed == 1, "stale zone snapshot for {symbol}");
+    if u.reset {
+        tx.execute(sql(
+            "DELETE FROM zone_observations WHERE symbol=?",
+            vec![symbol.into()],
+        ))
+        .await?;
+    }
+    if let Some(insert) = insert {
+        tx.execute(insert).await?;
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Latest status plus a bounded event tail, never the internal checkpoint.
+pub async fn read(db: &DatabaseConnection, symbol: &str) -> Result<Option<serde_json::Value>> {
+    let tx = db.begin().await?;
+    let Some(r)=tx.query_one(sql("SELECT z.version,z.tick,z.origin,z.bar_end,z.n,z.caught_up,z.latest,
+        z.series=(SELECT COALESCE(SUM(revision),0) FROM market_series_revisions WHERE symbol=z.symbol AND timeframe IN ('15m','rollovers')) AS current_series,
+        (s.tick_size>0 AND s.tick_size<>z.tick) AS tick_changed,
+        (SELECT MAX(ts) FROM klines WHERE symbol=z.symbol AND timeframe='15m' AND ts<=
+            (SELECT MAX(ts) FROM klines WHERE symbol=z.symbol AND timeframe='5m' AND source='raw')) AS visible
+        FROM zone_state z JOIN symbols s ON s.code=z.symbol AND s.enabled=1 WHERE z.symbol=? AND z.version=?",
+        vec![symbol.into(),VERSION.into()])).await? else {tx.commit().await?;return Ok(None)};
+    let rows=tx.query_all(sql("SELECT bar_end,payload FROM zone_observations WHERE symbol=? ORDER BY bar_end DESC LIMIT 50",vec![symbol.into()])).await?;
+    tx.commit().await?;
+    let mut events = Vec::new();
+    for row in rows {
+        events.push(json!({"bar_end":row.try_get::<String>("","bar_end")?,
+            "observation":serde_json::from_str::<serde_json::Value>(&row.try_get::<String>("","payload")?)?}));
+    }
+    let end: String = r.try_get("", "bar_end")?;
+    let visible: Option<String> = r.try_get("", "visible")?;
+    Ok(Some(
+        json!({"version":VERSION,"symbol":symbol,"timeframe":"15m","price_unit":"ticks",
+        "tick":r.try_get::<f64>("","tick")?,"origin":r.try_get::<String>("","origin")?,
+        "bar_end":end,"latest_closed":visible,"observation_only":true,
+        "caught_up":r.try_get::<bool>("","caught_up")? && r.try_get::<bool>("","current_series")? && !r.try_get::<bool>("","tick_changed")? && visible.as_ref()==Some(&end),
+        "latest":serde_json::from_str::<serde_json::Value>(&r.try_get::<String>("","latest")?)?,"events":events}),
+    ))
+}

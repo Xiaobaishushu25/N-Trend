@@ -31,6 +31,17 @@ pub struct V2PredictionsQuery {
     pub model_id: Option<String>,
 }
 
+pub async fn get_zone_snapshot(
+    State(ctx): State<Arc<ServerContext>>,
+    _device: AuthDevice,
+    Path(symbol): Path<String>,
+) -> Result<Json<Option<serde_json::Value>>, (StatusCode, Json<ApiErrorResponse>)> {
+    n_core::storage::zone::read(ctx.services.chart_reader(), &symbol).await.map(Json).map_err(|e| {
+        tracing::warn!(%symbol, "zone query failed: {e:#}");
+        (StatusCode::INTERNAL_SERVER_ERROR, Json(ApiErrorResponse::new("INTERNAL_ERROR", "读取关键区域失败", "")))
+    })
+}
+
 pub async fn get_latest_energy(
     State(ctx): State<Arc<ServerContext>>,
     _device: AuthDevice,
