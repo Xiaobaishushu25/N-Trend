@@ -781,6 +781,16 @@ pub async fn get_manual_level_events(
 }
 
 #[tauri::command]
+pub async fn get_zone_monitor(state: State<'_, Arc<AppState>>) -> Result<Value, String> {
+    state.api.get_zone_monitor().await.map_err(|e| e.message)
+}
+
+#[tauri::command]
+pub async fn get_zone_snapshot(state: State<'_, Arc<AppState>>, symbol: String) -> Result<Value, String> {
+    state.api.get_zone_snapshot(&symbol).await.map_err(|e| e.message)
+}
+
+#[tauri::command]
 pub async fn get_latest_energy(state: State<'_, Arc<AppState>>) -> Result<Value, String> {
     state.api.get_latest_energy().await.map_err(|e| e.message)
 }

@@ -822,6 +822,18 @@ impl RemoteApiClient {
             .await
     }
 
+    pub async fn get_zone_monitor(&self) -> Result<Value, ApiErrorResponse> {
+        self.execute(self.request(Method::GET, "signals/zone-monitor")).await
+    }
+
+    pub async fn get_zone_snapshot(&self, symbol: &str) -> Result<Value, ApiErrorResponse> {
+        if symbol.is_empty() || !symbol.bytes().any(|b| b.is_ascii_alphanumeric())
+            || !symbol.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)) {
+            return Err(ApiErrorResponse::new("INVALID_SYMBOL", "品种代码无效", ""));
+        }
+        self.execute(self.request(Method::GET, &format!("signals/zones/{symbol}?chart=true"))).await
+    }
+
     pub async fn get_latest_energy(&self) -> Result<Value, ApiErrorResponse> {
         self.execute(self.request(Method::GET, "signals/energy-latest"))
             .await

@@ -1,29 +1,168 @@
 use super::*;
 use crate::storage::zone;
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
+#[derive(Default)]
+pub(super) struct Monitor {
+    beat: Option<Instant>,
+    failed: bool,
+    rows: HashMap<String, Run>,
+}
+#[derive(Default)]
+struct Run {
+    done: Option<(i64, u64)>,
+    empty: bool,
+    started: Option<Instant>,
+    duration_ms: Option<u128>,
+    retry: Option<Instant>,
+    error: Option<&'static str>,
+    failures: u64,
+}
+
 impl Services {
-    // No per-account consumers. The server keeps only revision/tick pairs,
-    // and recovers on startup by checking each enabled symbol's durable cursor.
+    // The server owns one consumer. Never retain the status lock across IO or analysis.
+    pub async fn zone_cycle(&self, stop: &AtomicBool) -> Result<bool> {
+        let work = match self.zone_work().await {
+            Ok(w) => w,
+            Err(e) => {
+                self.zone_monitor.write().await.failed = true;
+                return Err(e);
+            }
+        };
+        {
+            let enabled: HashSet<_> = work.iter().map(|(s, _, _)| s.as_str()).collect();
+            let mut monitor = self.zone_monitor.write().await;
+            monitor.beat = Some(Instant::now());
+            monitor.failed = false;
+            monitor.rows.retain(|s, _| enabled.contains(s.as_str()));
+        }
+        let mut pending = false;
+        for (symbol, tick, revision) in work {
+            if stop.load(Ordering::Relaxed) {
+                break;
+            }
+            let stamp = (revision, tick.to_bits());
+            let start = Instant::now();
+            {
+                let mut m = self.zone_monitor.write().await;
+                let r = m.rows.entry(symbol.clone()).or_default();
+                if r.done == Some(stamp) || r.retry.is_some_and(|until| start < until) {
+                    continue;
+                }
+                r.started = Some(start);
+                r.retry = None;
+                r.error = None;
+                r.done = None;
+            }
+            let result = self.zone_batch(&symbol, tick, revision).await;
+            {
+                let mut m = self.zone_monitor.write().await;
+                m.beat = Some(Instant::now());
+                let r = m.rows.entry(symbol.clone()).or_default();
+                r.started = None;
+                r.duration_ms = Some(start.elapsed().as_millis());
+                match result {
+                    Ok(Some(false)) => pending = true,
+                    Ok(v) => {
+                        r.empty = v.is_none();
+                        r.done = Some(stamp);
+                    }
+                    Err(e) => {
+                        tracing::warn!(%symbol,"zone observation deferred: {e:#}");
+                        let msg = format!("{e:#}");
+                        r.error = Some(if msg.contains("incomplete 15m") {
+                            "收线不完整"
+                        } else if msg.contains("node on PATH") {
+                            "缺少 Node"
+                        } else if msg.contains("stale zone") {
+                            "行情或游标已变更"
+                        } else if msg.contains("database") {
+                            "数据库异常"
+                        } else {
+                            "计算异常，请查服务日志"
+                        });
+                        r.failures += 1;
+                        r.retry = Some(Instant::now() + Duration::from_secs(30));
+                    }
+                }
+            }
+            tokio::task::yield_now().await;
+        }
+        Ok(pending)
+    }
+
+    pub async fn zone_status(&self) -> Result<serde_json::Value> {
+        use serde_json::json;
+        let progress = zone::progress(&self.chart_db).await?;
+        let m = self.zone_monitor.read().await;
+        let age = m.beat.map(|t| t.elapsed().as_secs());
+        let health = match age {
+            _ if m.failed => "error",
+            None => "waiting",
+            Some(t) if t >= 45 => "stalled",
+            _ => "online",
+        };
+        let rows: Vec<_> = progress
+            .into_iter()
+            .map(|p| {
+                let run = m.rows.get(&p.symbol);
+                let state = match run {
+                    Some(r) if r.started.is_some() => "running",
+                    Some(r) if r.error.is_some() => "retry",
+                    Some(r) if r.done == Some((p.revision, p.tick.to_bits())) => {
+                        if r.empty || p.end.is_none() {
+                            "empty"
+                        } else if p.n < 460 {
+                            "warmup"
+                        } else {
+                            "ready"
+                        }
+                    }
+                    _ => "queued",
+                };
+                let elapsed =
+                    run.and_then(|r| r.started.map(|s| s.elapsed().as_millis()).or(r.duration_ms));
+                let retry = run.and_then(|r| {
+                    r.retry
+                        .map(|t| t.saturating_duration_since(Instant::now()).as_secs())
+                });
+                json!({
+                    "symbol": p.symbol, "state": state, "n": p.n, "bar_end": p.end,
+                    "generation": p.generation, "elapsed_ms": elapsed,
+                    "failures": run.map_or(0, |r|r.failures), "error": run.and_then(|r|r.error),
+                    "retry_s": retry
+                })
+            })
+            .collect();
+        drop(m);
+        Ok(
+            json!({"health":health,"age_s":age,"rows":rows,"version":crate::analyze::zone::VERSION,"observation_only":true}),
+        )
+    }
+
+    // Each enabled symbol resumes from its own durable cursor, independent of accounts.
     pub async fn zone_work(&self) -> Result<Vec<(String, f64, i64)>> {
-        let revisions =
-            crate::storage::cache_revisions::market_history_revisions(&self.chart_db).await?;
-        Ok(repo::list_symbols(&self.chart_db, true)
+        Ok(zone::progress(&self.chart_db)
             .await?
             .into_iter()
-            .map(|row| {
-                let tick = crate::precision::effective_tick(row.tick_size, &row.code, &row.variety);
-                let revision = revisions.get(&row.code).copied().unwrap_or(0);
-                (row.code, tick, revision)
-            })
+            .map(|p| (p.symbol, p.tick, p.revision))
             .collect())
     }
 
     /// At most one bounded batch per turn so a cold contract yields to peers.
     /// No symbol lock or transaction is retained while the worker runs.
     pub async fn observe_zone(&self, symbol: &str, tick: f64, revision: i64) -> Result<bool> {
+        Ok(self
+            .zone_batch(symbol, tick, revision)
+            .await?
+            .unwrap_or(true))
+    }
+
+    async fn zone_batch(&self, symbol: &str, tick: f64, revision: i64) -> Result<Option<bool>> {
         let bars = self.shared_bars_for(symbol, "15m").await?;
         let Some(last) = bars.last() else {
-            return Ok(true);
+            return Ok(None);
         };
         let end = last.dt.to_bar_ts();
         if !self.closed_scan_inputs_ready(symbol, &end).await? {
@@ -34,12 +173,12 @@ impl Services {
         if let Some(update) = self.analysis.run(analyzer, &snapshot, from).await?? {
             let caught_up = update.caught_up;
             zone::commit(&self.db, symbol, tick, revision, generation, update).await?;
-            return Ok(caught_up);
+            return Ok(Some(caught_up));
         }
         if !current {
             zone::confirm(&self.db, symbol, generation, revision).await?;
         }
-        Ok(true)
+        Ok(Some(true))
     }
 }
 
@@ -125,3 +264,6 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod zone_load;

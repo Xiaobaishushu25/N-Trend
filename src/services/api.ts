@@ -75,7 +75,11 @@ import type {
   LiveTradeStatistics,
 } from '../types'
 
+import type { ZoneMonitor, ZoneSnapshot } from '../utils/zoneMonitor'
+
 export const api = {
+  getZoneMonitor: () => invoke<ZoneMonitor>('get_zone_monitor'),
+  getZoneSnapshot: (symbol: string) => invoke<ZoneSnapshot | null>('get_zone_snapshot', { symbol }),
   reviewMetadata: () => invoke<ReviewMetadata>('review_metadata'),
   reviewQuery: (request: ReviewQuery = {}) => invoke<ReviewQueryResponse>('review_query', { request }),
   reviewItems: (snapshotId: string, request: ReviewPageRequest = {}) => invoke<ReviewItemsPage>('review_items', { snapshotId, request }),

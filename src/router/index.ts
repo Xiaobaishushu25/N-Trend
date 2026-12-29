@@ -34,6 +34,12 @@ export default createRouter({
       redirect: { name: 'review', query: { tab: 'tickets' } },
     },
     {
+      path: '/zones/:symbol?',
+      name: 'zone-monitor',
+      component: () => import('../views/ZoneMonitorView.vue'),
+      meta: { bare: true },
+    },
+    {
       path: '/zone-replay',
       name: 'zone-replay',
       component: () => import('../views/ZoneReplayView.vue'),

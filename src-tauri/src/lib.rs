@@ -240,6 +240,8 @@ pub fn run() {
             commands::archive_manual_level,
             commands::delete_manual_level,
             commands::get_manual_level_events,
+            commands::get_zone_monitor,
+            commands::get_zone_snapshot,
             commands::get_latest_energy,
             commands::get_active_events,
             commands::get_active_single_bars,

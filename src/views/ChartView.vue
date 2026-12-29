@@ -2493,6 +2493,7 @@ onBeforeUnmount(() => {
         />
 
         <div class="topbar-timeframes">
+          <button v-if="!reviewMode" type="button" class="tf-btn" @click="router.push({ name: 'zone-monitor', params: { symbol } })">关键区域监控</button>
           <button type="button" class="tf-btn" @click="router.push({ name: 'zone-replay', query: recentZoneProduct ? { product: recentZoneProduct } : {} })">区域研究复盘</button>
           <button type="button" class="tf-btn" @click="router.push({ name: 'breakout-replay' })">箱体突破复盘</button>
           <div class="tf-group">

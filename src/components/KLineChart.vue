@@ -35,6 +35,7 @@ import { useSettingsStore } from '../stores/settings'
 import { reportPerformance } from '../utils/performanceLog'
 import { detectResearchBoxes, researchBoxTimeframes, researchChartTime, type ResearchBoxPeriod } from '../utils/researchBoxes'
 import { researchBoxOverlay } from '../utils/researchBoxOverlay'
+import { liveZoneOverlay, type ZoneLayer } from '../utils/zoneMonitor'
 import { zoneReplayOverlay, type ZoneReplayOverlay } from '../utils/zoneReplay'
 
 const props = defineProps<{
@@ -58,6 +59,7 @@ const props = defineProps<{
   /** Closed bars only: keep the live, unfinished candle out of research recognition. */
   researchRows?: KlineRow[]
   zoneReplay?: ZoneReplayOverlay | null
+  zoneLayer?: ZoneLayer
   researchCanSwitchTimeframe?: boolean
   isMobile?: boolean
   isFullscreen?: boolean
@@ -2370,7 +2372,9 @@ function syncResearchBoxes() {
   if (!chart || !candleSeries) return
   if (researchPrimitive) candleSeries.detachPrimitive(researchPrimitive)
   researchPrimitive = null
-  if (props.zoneReplay) {
+  if (props.zoneLayer) {
+    researchPrimitive = liveZoneOverlay(chart, candleSeries, props.zoneLayer)
+  } else if (props.zoneReplay) {
     researchPrimitive = zoneReplayOverlay(chart, candleSeries, props.zoneReplay)
   } else {
     if (!researchBoxes.value.length) return
@@ -3189,7 +3193,7 @@ watch(trendVisible, () => {
   syncTrendSeries()
   renderFocusLegend()
 })
-watch([researchPeriod, researchBoxes, () => props.zoneReplay], () => syncResearchBoxes())
+watch([researchPeriod, researchBoxes, () => props.zoneReplay, () => props.zoneLayer], () => syncResearchBoxes())
 watch(
   () => props.reviewExit,
   () => {
@@ -3385,7 +3389,7 @@ defineExpose({ stepCandles, toggleManualLevelDraw, trendVisible, toggleTrendVisi
     ></div>
     <!-- 临时调试面板（已注释，见文件顶部说明；取消注释可复测“巨大K线”问题） -->
     <n-spin v-if="loading" class="spin-mask" />
-    <div v-if="!zoneReplay" class="research-box-panel" @pointerdown.stop @wheel.stop>
+    <div v-if="!zoneReplay && !zoneLayer" class="research-box-panel" @pointerdown.stop @wheel.stop>
       <div class="research-box-controls">
         <span>研究箱体 · 临时</span>
         <button v-for="n in ([24, 48, 96] as const)" :key="n" type="button"
@@ -3399,6 +3403,7 @@ defineExpose({ stepCandles, toggleManualLevelDraw, trendVisible, toggleTrendVisi
       <div v-if="researchPeriod && researchTimeframe" class="research-box-hint">当前周期收盘K线识别预览 · 原回测使用5分钟</div>
     </div>
     <button
+      v-if="!zoneLayer"
       class="trend-toggle"
       :class="{ active: trendVisible }"
       type="button"
@@ -3406,7 +3411,7 @@ defineExpose({ stepCandles, toggleManualLevelDraw, trendVisible, toggleTrendVisi
     >
       MA20
     </button>
-    <div class="help-hint">
+    <div v-if="!zoneLayer" class="help-hint">
       <n-tooltip trigger="hover" placement="bottom-end">
         <template #trigger>
           <span class="help-icon">?</span>
@@ -3416,7 +3421,7 @@ defineExpose({ stepCandles, toggleManualLevelDraw, trendVisible, toggleTrendVisi
     </div>
     <!-- 移动端成交量右上角全屏快捷按钮（仅保留图标，位于成交量区域右上角） -->
     <button
-      v-if="isMobileChart() && !isFullscreen && volPaneTop > 0"
+      v-if="!zoneLayer && isMobileChart() && !isFullscreen && volPaneTop > 0"
       type="button"
       class="kline-vol-fullscreen-btn"
       :style="{ top: `${volPaneTop + 4}px` }"

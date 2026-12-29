@@ -1622,6 +1622,7 @@ pub struct Services {
     chart_history: market_cache::AnalysisHistory<KlineDto, history_reads::BarHistoryStamp>,
     history_reads: tokio::sync::Semaphore,
     analysis: analysis_dispatch::Scheduler,
+    zone_monitor: RwLock<zone_observer::Monitor>,
     /// 已发过入场价提醒的形态（symbol+direction+level+entry），避免重复通知
     entry_notified: RwLock<HashSet<(String, String, String, u64)>>,
     /// 收盘前检测节流：复用3秒行情快照，但最多每10秒扫描一次候选事件。
@@ -1781,6 +1782,7 @@ impl Services {
             chart_history: market_cache::AnalysisHistory::default(),
             history_reads: tokio::sync::Semaphore::new(2),
             analysis: analysis_dispatch::Scheduler::default(),
+            zone_monitor: RwLock::default(),
             entry_notified: RwLock::new(HashSet::new()),
             preclose_last_tick: Mutex::new(None),
             preclose_candidate_last_tick: Mutex::new(None),

@@ -31,12 +31,29 @@ pub struct V2PredictionsQuery {
     pub model_id: Option<String>,
 }
 
+pub async fn get_zone_monitor(
+    State(ctx): State<Arc<ServerContext>>,
+    _device: AuthDevice,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<ApiErrorResponse>)> {
+    ctx.services.zone_status().await.map(Json).map_err(|error| {
+        tracing::warn!("zone monitor unavailable: {error:#}");
+        (StatusCode::INTERNAL_SERVER_ERROR, Json(ApiErrorResponse::new("INTERNAL_ERROR", "读取分析状态失败", "")))
+    })
+}
+
+#[derive(Deserialize)]
+pub struct ZoneQuery {
+    #[serde(default)]
+    chart: bool,
+}
+
 pub async fn get_zone_snapshot(
+    Query(query): Query<ZoneQuery>,
     State(ctx): State<Arc<ServerContext>>,
     _device: AuthDevice,
     Path(symbol): Path<String>,
 ) -> Result<Json<Option<serde_json::Value>>, (StatusCode, Json<ApiErrorResponse>)> {
-    n_core::storage::zone::read(ctx.services.chart_reader(), &symbol).await.map(Json).map_err(|e| {
+    n_core::storage::zone::snapshot(ctx.services.chart_reader(), &symbol, query.chart).await.map(Json).map_err(|e| {
         tracing::warn!(%symbol, "zone query failed: {e:#}");
         (StatusCode::INTERNAL_SERVER_ERROR, Json(ApiErrorResponse::new("INTERNAL_ERROR", "读取关键区域失败", "")))
     })

@@ -126,8 +126,16 @@ pub(crate) async fn commit(
 
 /// Latest status plus a bounded event tail, never the internal checkpoint.
 pub async fn read(db: &DatabaseConnection, symbol: &str) -> Result<Option<serde_json::Value>> {
+    snapshot(db, symbol, false).await
+}
+
+pub async fn snapshot(
+    db: &DatabaseConnection,
+    symbol: &str,
+    chart: bool,
+) -> Result<Option<serde_json::Value>> {
     let tx = db.begin().await?;
-    let Some(r)=tx.query_one(sql("SELECT z.version,z.tick,z.origin,z.bar_end,z.n,z.caught_up,z.latest,
+    let Some(r)=tx.query_one(sql("SELECT z.version,z.generation,z.tick,z.origin,z.bar_end,z.n,z.caught_up,z.latest,
         z.series=(SELECT COALESCE(SUM(revision),0) FROM market_series_revisions WHERE symbol=z.symbol AND timeframe IN ('15m','rollovers')) AS current_series,
         (s.tick_size>0 AND s.tick_size<>z.tick) AS tick_changed,
         (SELECT MAX(ts) FROM klines WHERE symbol=z.symbol AND timeframe='15m' AND ts<=
@@ -135,19 +143,73 @@ pub async fn read(db: &DatabaseConnection, symbol: &str) -> Result<Option<serde_
         FROM zone_state z JOIN symbols s ON s.code=z.symbol AND s.enabled=1 WHERE z.symbol=? AND z.version=?",
         vec![symbol.into(),VERSION.into()])).await? else {tx.commit().await?;return Ok(None)};
     let rows=tx.query_all(sql("SELECT bar_end,payload FROM zone_observations WHERE symbol=? ORDER BY bar_end DESC LIMIT 50",vec![symbol.into()])).await?;
+    let end: String = r.try_get("", "bar_end")?;
+    let origin: String = r.try_get("", "origin")?;
+    let visible: Option<String> = r.try_get("", "visible")?;
+    let current =
+        r.try_get::<bool>("", "current_series")? && !r.try_get::<bool>("", "tick_changed")?;
+    let bars = if chart && current && visible.as_ref().is_some_and(|ts| ts >= &end) {
+        super::repo::klines(&tx, symbol, "15m", Some(600), Some(&end)).await?
+    } else {
+        Vec::new()
+    };
     tx.commit().await?;
     let mut events = Vec::new();
     for row in rows {
         events.push(json!({"bar_end":row.try_get::<String>("","bar_end")?,
             "observation":serde_json::from_str::<serde_json::Value>(&row.try_get::<String>("","payload")?)?}));
     }
-    let end: String = r.try_get("", "bar_end")?;
-    let visible: Option<String> = r.try_get("", "visible")?;
-    Ok(Some(
-        json!({"version":VERSION,"symbol":symbol,"timeframe":"15m","price_unit":"ticks",
-        "tick":r.try_get::<f64>("","tick")?,"origin":r.try_get::<String>("","origin")?,
+    let mut result = json!({"version":VERSION,"symbol":symbol,"timeframe":"15m","price_unit":"ticks",
+        "tick":r.try_get::<f64>("","tick")?,"origin":origin,"generation":r.try_get::<i64>("","generation")?,
         "bar_end":end,"latest_closed":visible,"observation_only":true,
-        "caught_up":r.try_get::<bool>("","caught_up")? && r.try_get::<bool>("","current_series")? && !r.try_get::<bool>("","tick_changed")? && visible.as_ref()==Some(&end),
-        "latest":serde_json::from_str::<serde_json::Value>(&r.try_get::<String>("","latest")?)?,"events":events}),
+        "caught_up":r.try_get::<bool>("","caught_up")? && current && visible.as_ref()==Some(&end),
+        "latest":serde_json::from_str::<serde_json::Value>(&r.try_get::<String>("","latest")?)?,"events":events});
+    if chart {
+        result["rows"] = serde_json::to_value(
+            bars.into_iter()
+                .filter(|b| b.ts >= origin)
+                .collect::<Vec<_>>(),
+        )?;
+    }
+    Ok(Some(result))
+}
+
+pub(crate) struct Progress {
+    pub symbol: String,
+    pub tick: f64,
+    pub revision: i64,
+    pub end: Option<String>,
+    pub n: i64,
+    pub generation: i64,
+}
+
+/// Indexed summary only. No event tails, state blobs or per-symbol requests.
+pub(crate) async fn progress(db: &DatabaseConnection) -> Result<Vec<Progress>> {
+    db.query_all(sql(
+        "SELECT s.code,s.tick_size,s.variety,z.bar_end,
+        COALESCE(z.n,0) n, COALESCE(z.generation,0) generation,COALESCE(h.revision,0) revision
+        FROM symbols s LEFT JOIN zone_state z ON z.symbol=s.code AND z.version=?
+        LEFT JOIN market_history_revisions h ON h.symbol=s.code
+        WHERE s.enabled=1 ORDER BY s.code",
+        vec![VERSION.into()],
     ))
+    .await?
+    .into_iter()
+    .map(|row| {
+        let symbol: String = row.try_get("", "code")?;
+        let tick = crate::precision::effective_tick(
+            row.try_get("", "tick_size")?,
+            &symbol,
+            &row.try_get::<String>("", "variety")?,
+        );
+        Ok(Progress {
+            symbol,
+            tick,
+            revision: row.try_get("", "revision")?,
+            end: row.try_get("", "bar_end")?,
+            n: row.try_get("", "n")?,
+            generation: row.try_get("", "generation")?,
+        })
+    })
+    .collect()
 }
