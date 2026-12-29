@@ -7,12 +7,12 @@ pub type Row = [i64; 5];
 type Edge = [i64; 4];
 #[derive(Clone, Default, Serialize, Deserialize, Debug)]
 pub struct Proposal {
-    s: i64,
-    e: Edge,
-    hits: Vec<usize>,
-    before: Vec<usize>,
-    level: i32,
-    reason: String,
+    pub(super) s: i64,
+    pub(super) e: Edge,
+    pub(super) hits: Vec<usize>,
+    pub(super) before: Vec<usize>,
+    pub(super) level: i32,
+    pub(super) reason: String,
     #[serde(skip)]
     peak: i64,
     #[serde(skip)]
@@ -46,7 +46,7 @@ pub struct Scanner {
     shown: Vec<Shown>,
     book: Vec<Memory>,
 }
-fn median2(mut x: Vec<i64>) -> i64 {
+pub(super) fn median2(mut x: Vec<i64>) -> i64 {
     x.sort_unstable();
     x[x.len() / 2] + x[(x.len() - 1) / 2]
 }
@@ -56,14 +56,18 @@ fn floor(x: i64) -> i64 {
 fn ceil(x: i64) -> i64 {
     -floor(-x)
 }
-fn scale(b: &[Row], n: usize) -> i64 {
-    floor(median2(
-        b[b.len().saturating_sub(n)..]
-            .iter()
-            .map(|r| r[2] - r[3])
-            .collect(),
-    ))
-    .max(1)
+// Both research windows have odd lengths. Never apply the scanner's
+// one-tick floor to the raw median used by the reaction engine.
+fn amplitude<const N: usize>(b: &[Row]) -> i64 {
+    debug_assert!(N % 2 == 1 && b.len() >= N);
+    let mut values = [0; N];
+    for (value, r) in values.iter_mut().zip(&b[b.len() - N..]) {
+        *value = r[2] - r[3]
+    }
+    *values.select_nth_unstable(N / 2).1
+}
+pub(super) fn vol(b: &[Row], end: usize) -> i64 {
+    amplitude::<23>(&b[..end])
 }
 fn high(r: &Row, s: i64) -> i64 {
     if s == 1 {
@@ -572,7 +576,7 @@ impl Scanner {
             return;
         }
         let p = high(&b[j], s);
-        let v = scale(b, 115);
+        let v = amplitude::<115>(b).max(1);
         let near: Vec<_> = (n.saturating_sub(160).max(2)..=j)
             .filter(|&k| pivot(b, k, s) && (high(&b[k], s) - p).abs() <= v)
             .map(|k| (k + 1, high(&b[k], s)))
@@ -629,7 +633,7 @@ impl Scanner {
         if n < 115 {
             return vec![];
         }
-        let v = scale(b, 23);
+        let v = vol(b, b.len()).max(1);
         let close = b[n - 1][4];
         let raw: Vec<_> = [1, -1].into_iter().flat_map(|s| scan(b, s, v)).collect();
         let (mut shown, folded): (Vec<_>, Vec<_>) = raw.iter().cloned().partition(|z| {

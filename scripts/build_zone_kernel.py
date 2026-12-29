@@ -48,5 +48,5 @@ parts = [
     section(rc, 'const version =', 'module.exports'),
     section(extra, 'function candidate(', '// A valid primary')
 ]
-out = repo/'crates/n-core/src/analyze/zone/kernel.cjs'
+out = repo/'scripts/zone_reference/kernel.cjs'
 out.write_bytes(('\n'.join(parts).rstrip()+'\n').encode())

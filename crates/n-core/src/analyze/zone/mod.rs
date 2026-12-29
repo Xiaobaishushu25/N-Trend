@@ -1,29 +1,29 @@
-//! T1.8.2-eng.1 observation only. Each contract has its own one-based Q1
+//! T1.8.2-eng.3 observation only. Each contract has its own one-based Q1
 //! clock. The only inputs are finalized 15m bars and the minimum price tick.
+mod native;
 mod scanner;
+mod selection;
 use super::{
     common::ClosedHistory,
     strategy::{BarState, MarketSnapshot, StrategyAnalyzer},
 };
-use anyhow::{anyhow, ensure, Context, Result};
+use anyhow::{ensure, Context, Result};
 use flate2::{read::ZlibDecoder, write::ZlibEncoder, Compression};
 use scanner::{Row, Scanner};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
-use std::{
-    io::{Read, Write},
-    process::{Command, Stdio},
-    time::{Duration, Instant},
-};
+use serde_json::json;
+use std::io::{Read, Write};
+#[cfg(test)]
+use std::time::Instant;
 
-pub const VERSION: &str = "T1.8.2-eng.1";
+pub const VERSION: &str = "T1.8.2-eng.3";
 const CHUNK: usize = 128;
 const MAX_JSON: usize = 8 * 1024 * 1024;
 
 #[derive(Default, Serialize, Deserialize)]
 struct State {
     scanner: Scanner,
-    js: Value,
+    engine: native::Engine,
 }
 
 pub(crate) struct ZoneAnalyzer {
@@ -64,82 +64,6 @@ fn encode(state: &State) -> Result<Vec<u8>> {
     let hash = blake3::hash(&bytes[32..]);
     bytes[..32].copy_from_slice(hash.as_bytes());
     Ok(bytes)
-}
-
-// Fixed, bundled source. No paths or profile variables are supplied by the
-// research checkout. JSON is a quoted string literal, never executable input.
-fn kernel(input: &[u8]) -> Result<Value> {
-    ensure!(input.len() <= MAX_JSON, "zone kernel input too large");
-    let mut cmd = Command::new("node");
-    cmd.args(["--max-old-space-size=96", "-"])
-        .env_remove("NODE_OPTIONS")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x08000000);
-    }
-    let mut child = cmd
-        .spawn()
-        .context("Q1 observation requires node on PATH")?;
-    let mut stdin = std::io::BufWriter::new(child.stdin.take().unwrap());
-    let stdout = child.stdout.take().unwrap();
-    let stderr = child.stderr.take().unwrap();
-    let started = Instant::now();
-    std::thread::scope(|scope| -> Result<Value> {
-        let send = scope.spawn(move || -> Result<()> {
-            stdin.write_all(
-                concat!(
-                    include_str!("kernel.cjs"),
-                    "\n",
-                    include_str!("observe.cjs"),
-                    "\nprocess.stdout.write(JSON.stringify(observe(JSON.parse("
-                )
-                .as_bytes(),
-            )?;
-            serde_json::to_writer(&mut stdin, std::str::from_utf8(input)?)?;
-            stdin.write_all(b"))))\n")?;
-            stdin.flush()?;
-            Ok(())
-        });
-        let recv = scope.spawn(move || {
-            let mut bytes = vec![];
-            stdout
-                .take(MAX_JSON as u64 + 1)
-                .read_to_end(&mut bytes)
-                .map(|_| bytes)
-        });
-        let error = scope.spawn(move || {
-            let mut text = String::new();
-            let _ = stderr.take(2048).read_to_string(&mut text);
-            text
-        });
-        let status = loop {
-            match child.try_wait() {
-                Ok(Some(status)) => break status,
-                Ok(None) if started.elapsed() < Duration::from_secs(20) => {
-                    std::thread::sleep(Duration::from_millis(5))
-                }
-                _ => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(anyhow!("zone worker timeout or lost process"));
-                }
-            }
-        };
-        ensure!(
-            status.success(),
-            "zone kernel failed: {}",
-            error.join().unwrap_or_default()
-        );
-        send.join()
-            .map_err(|_| anyhow!("zone input worker failed"))??;
-        let output = recv.join().map_err(|_| anyhow!("zone reader failed"))??;
-        ensure!(output.len() <= MAX_JSON, "zone kernel output too large");
-        Ok(serde_json::from_slice(&output)?)
-    })
 }
 
 fn ticks(m: MarketSnapshot<'_>) -> Result<Vec<Row>> {
@@ -207,7 +131,7 @@ impl StrategyAnalyzer for ZoneAnalyzer {
         let mut state = if prior > 0 && hashes[&prior] == self.history_hash {
             decode(&self.prior)
                 .ok()
-                .filter(|s| prior < 460 || s.js["through"].as_u64() == Some(prior as u64))
+                .filter(|s| s.engine.through == if prior < 460 { 0 } else { prior })
         } else {
             None
         };
@@ -222,50 +146,33 @@ impl StrategyAnalyzer for ZoneAnalyzer {
             input.tick,
             &bars[..end],
         ))?;
-        let mut pools = Vec::with_capacity(CHUNK);
+        let mut latest = json!({"n":end,"warmup":460usize.saturating_sub(end),"bands":[]});
+        let mut events = Vec::new();
+        let mut bytes = 0;
         for n in (start + 1).max(115)..=end {
-            let proposals = state.scanner.step(&rows[..n]);
-            if n >= 460 {
-                pools.push(proposals)
+            let prefix = &rows[..n];
+            let proposals = state.scanner.step(prefix);
+            if n < 460 {
+                continue;
+            }
+            let (view, event) = state.engine.step(prefix, input.tick, proposals, None);
+            latest = view;
+            if let Some(e) = event {
+                let payload = serde_json::to_string(&e)?;
+                bytes += payload.len();
+                ensure!(bytes <= MAX_JSON, "oversize zone events");
+                events.push((bars[n - 1].dt.to_bar_ts(), payload));
             }
         }
-        let mut events = Vec::new();
-        let latest = if end < 460 {
-            json!({"n":end,"warmup":460-end,"bands":[]})
-        } else {
-            #[derive(Serialize)]
-            struct Request<'a> {
-                tick: f64,
-                b: &'a [Row],
-                pools: &'a [Vec<scanner::Proposal>],
-                state: &'a Value,
-            }
-            let payload = serde_json::to_vec(&Request {
-                tick: input.tick,
-                b: &rows,
-                pools: &pools,
-                state: &state.js,
-            })?;
-            let mut result = kernel(&payload)?;
-            state.js = result["state"].take();
-            ensure!(
-                state.js["through"].as_u64() == Some(end as u64),
-                "incomplete Q1 state"
-            );
-            for e in result["events"].as_array().context("missing zone events")? {
-                let n = e["n"].as_u64().context("missing zone index")? as usize;
-                ensure!(n > start && n <= end, "event outside zone prefix");
-                events.push((bars[n - 1].dt.to_bar_ts(), serde_json::to_string(e)?));
-            }
-            result["latest"].take()
-        };
+        let latest = serde_json::to_string(&latest)?;
+        ensure!(bytes + latest.len() <= MAX_JSON, "oversize zone output");
         Ok(Some(Update {
             origin: bars[0].dt.to_bar_ts(),
             end: bars[end - 1].dt.to_bar_ts(),
             count: end,
             hash: hashes[&end].clone(),
             checkpoint: encode(&state)?,
-            latest: serde_json::to_string(&latest)?,
+            latest,
             events,
             reset: start == 0,
             caught_up: end == bars.len(),
@@ -343,8 +250,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires Node on PATH"]
-    fn zone_worker_resume() {
+    fn zone_native_resume() {
         let begin = Instant::now();
         let b = history();
         let first = fresh().analyze(snapshot(&b), 0).unwrap().unwrap();

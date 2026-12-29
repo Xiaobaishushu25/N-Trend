@@ -63,7 +63,7 @@ async fn zone_monitor_distinguishes_empty_retry_and_disabled() -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "synthetic all-symbol WAL load; requires Node on PATH"]
+#[ignore = "synthetic all-symbol WAL load"]
 async fn zone_all_symbols_concurrent() -> Result<()> {
     let path = std::env::temp_dir().join(format!("zone-load-{}.db", uuid::Uuid::new_v4()));
     let db = crate::storage::connect(&path).await?;

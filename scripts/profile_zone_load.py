@@ -1,4 +1,4 @@
-"""Sample the isolated Rust load test and its Node children (requires psutil)."""
+"""Sample the isolated Rust load test and verify it spawns no processes (requires psutil)."""
 from pathlib import Path
 import subprocess
 import tempfile
@@ -29,5 +29,5 @@ with tempfile.TemporaryFile() as out, psutil.Popen(args, stdout=out, stderr=subp
     if process.returncode or "1 passed" not in log:
         raise SystemExit("Load test failed or not present")
     print(f"RSS sampled bytes: total={peak}, test={parent}, children={children}, concurrent={concurrent}")
-    if concurrent > 1:
-        raise SystemExit("Unexpected concurrent workers")
+    if concurrent:
+        raise SystemExit("Unexpected child process in native analysis")

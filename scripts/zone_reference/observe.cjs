@@ -66,7 +66,7 @@ function observe(input, audit) {
         if (key !== signature || signal || primary?.ds1 || primary?.advanceVeto || rc5 || frame.conflict)
             events.push({n, bands:bands.map(x=>[x.id,x.slot,x.role,x.e,x.broken??null]),verdict,rc5,conflict:!!frame.conflict})
         signature = key
-        if (audit) audit(n,raw,snap,view,frame,rc5)
+        if (audit) audit(n,raw,snap,view,frame,rc5,latest,events.at(-1)?.n===n ? events.at(-1) : null)
         delete db.frames[j]
         delete data.obstacles[j-1]
     }

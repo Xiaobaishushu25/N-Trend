@@ -73,8 +73,6 @@ impl Services {
                         let msg = format!("{e:#}");
                         r.error = Some(if msg.contains("incomplete 15m") {
                             "收线不完整"
-                        } else if msg.contains("node on PATH") {
-                            "缺少 Node"
                         } else if msg.contains("stale zone") {
                             "行情或游标已变更"
                         } else if msg.contains("database") {
@@ -188,7 +186,6 @@ mod tests {
     use sea_orm::{ConnectionTrait, TransactionTrait};
 
     #[tokio::test]
-    #[ignore = "requires Node on PATH"]
     async fn zone_service_atomic_recovery() -> Result<()> {
         let path = std::env::temp_dir().join(format!("zones-{}.db", uuid::Uuid::new_v4()));
         let db = crate::storage::connect(&path).await?;
@@ -251,6 +248,19 @@ mod tests {
         assert!(svc.observe_zone(&s, t, r2).await?);
         assert_eq!(zone::load(&db, &s).await?.2, 2);
         assert_eq!(zone::read(&db, &s).await?.unwrap()["caught_up"], true);
+        // A PORT-02 checkpoint must never be deserialized as native state.
+        // Leave the old generation in place until the first successful commit.
+        let previous = zone::read(&db, &s).await?.unwrap();
+        db.execute_unprepared("UPDATE zone_state SET version='T1.8.2-eng.1',checkpoint=x'00'")
+            .await?;
+        assert!(zone::read(&db, &s).await?.is_none());
+        let (_, count, generation, _) = zone::load(&db, &s).await?;
+        assert_eq!((count, generation), (0, 2));
+        assert!(svc.observe_zone(&s, t, r2).await?);
+        let rebuilt = zone::read(&db, &s).await?.unwrap();
+        assert_eq!(rebuilt["generation"], 3);
+        assert_eq!(rebuilt["latest"], previous["latest"]);
+        assert_eq!(rebuilt["events"], previous["events"]);
         assert!(db
             .query_one(sea_orm::Statement::from_string(
                 sea_orm::DbBackend::Sqlite,
