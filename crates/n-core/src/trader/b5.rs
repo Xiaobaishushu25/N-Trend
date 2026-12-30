@@ -707,7 +707,11 @@ pub fn definition() -> StrategyDefinition {
             .iter()
             .any(|v| crate::session::SessionCalendar::contract_prefix(v) == *s)
     });
-    // No national holiday after October in the 2026 schedule; stop before the unconfigured 2027 boundary.
+    // No national holiday after October in the 2026 schedule; keep B5 pinned to the frozen 2026 calendar.
+    p.calendar = serde_json::from_str(include_str!(
+        "candidates/reference-holidays-2026-jul-dec-v2.json"
+    ))
+    .unwrap();
     p.calendar.id = "b5-live-calendar-2026-through-dec30-v1".into();
     p.calendar.coverage_end = "2026-12-30 15:00:00".into();
     StrategyDefinition {

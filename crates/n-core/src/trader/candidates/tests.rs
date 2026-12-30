@@ -230,9 +230,25 @@ fn calendar_warns_three_days_before_expiry_and_preserves_frozen_versions() {
     assert_eq!(parameters().block("JD0", now), Some("calendar_uncovered"));
     let fresh = Parameters::reference_snapshot();
     assert_eq!(fresh.block("JD0", now), None);
-    assert_eq!(fresh.calendar.id, "holiday-windows-2026-jul-dec-v2");
+    assert_eq!(fresh.calendar.id, "holiday-windows-2026-2027-v1");
     assert_eq!(
-        fresh.block("JD0", parse_time("2026-12-31 09:00:00").unwrap()),
+        fresh.block("JD0", parse_time("2026-12-30 14:55:00").unwrap()),
+        None
+    );
+    assert_eq!(
+        fresh.block("JD0", parse_time("2026-12-31 14:30:00").unwrap()),
+        Some("filtered_holiday_window")
+    );
+    assert_eq!(
+        fresh.block("JD0", parse_time("2027-01-04 09:00:00").unwrap()),
+        None
+    );
+    assert_eq!(
+        fresh.block("JD0", parse_time("2027-02-04 14:30:00").unwrap()),
+        Some("filtered_holiday_window")
+    );
+    assert_eq!(
+        fresh.block("JD0", parse_time("2027-12-31 15:00:01").unwrap()),
         Some("calendar_uncovered")
     );
     let mut invalid = definition;
