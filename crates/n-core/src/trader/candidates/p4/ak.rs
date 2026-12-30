@@ -181,6 +181,24 @@ fn decision(
 pub(super) struct FixedS1AkExit;
 
 impl ExitPolicy for FixedS1AkExit {
+    fn needs_contract_history(&self, position: &ManagedPosition, state: &Value) -> bool {
+        needs_history(position, state)
+    }
+    fn s1_filter(&self) -> S1Filter {
+        S1Filter::AboveRisk
+    }
+    fn manages_initial_stop(&self) -> bool {
+        true
+    }
+    fn crossed_reason(
+        &self,
+        p: &ManagedPosition,
+        _: &ExecutionQuote,
+        _: &Value,
+        state: &Value,
+    ) -> Option<&'static str> {
+        Some(stop_reason(p, state))
+    }
     fn target_on_fill(&self, _p: &ManagedPosition, plan: &EntryPlan) -> Option<f64> {
         plan.target_price
     }

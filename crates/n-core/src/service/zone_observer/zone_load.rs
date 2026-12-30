@@ -134,7 +134,7 @@ async fn zone_all_symbols_concurrent() -> Result<()> {
                         .await?;
                     assert!(page.items.len() <= 50);
                     if lane == 0 {
-                        let tail = zone::execution_tail(svc.chart_reader()).await?;
+                        let tail = zone::execution_tail(svc.chart_reader(), 2).await?;
                         assert!(tail.iter().all(|r| r.4 < 2));
                         assert!(
                             zone::current_generations(svc.chart_reader()).await?.len() <= total

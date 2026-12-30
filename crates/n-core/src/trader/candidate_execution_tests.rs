@@ -196,16 +196,19 @@ async fn s1_wick_filter_blocks_at_half_only_on_enabled_instance() {
             let f = Arc::make_mut(original.frozen.as_mut().unwrap());
             f.definition = StrategyDefinition::default();
             original.tier = PositionTier::Large;
-            assert_eq!(original.blocked_s1_wick_ratio(1003., 2), Some(wick));
-            assert_eq!(original.blocked_s1_wick_ratio(1003., 1), None);
-            assert_eq!(original.blocked_s1_wick_ratio(1040., 2), None);
+            assert_eq!(
+                original.blocked_s1_wick_ratio(&e.registry, 1003., 2),
+                Some(wick)
+            );
+            assert_eq!(original.blocked_s1_wick_ratio(&e.registry, 1003., 1), None);
+            assert_eq!(original.blocked_s1_wick_ratio(&e.registry, 1040., 2), None);
 
             let mut p3 = cond.clone();
             let f = Arc::make_mut(p3.frozen.as_mut().unwrap());
             f.definition.strategy_id = super::super::candidates::p3::ID.into();
             f.definition.exit_policy = super::super::candidates::p3::EXIT.into();
-            assert_eq!(p3.blocked_s1_wick_ratio(1039., 1), Some(wick));
-            assert_eq!(p3.blocked_s1_wick_ratio(1040., 1), None);
+            assert_eq!(p3.blocked_s1_wick_ratio(&e.registry, 1039., 1), Some(wick));
+            assert_eq!(p3.blocked_s1_wick_ratio(&e.registry, 1040., 1), None);
         }
     }
 }
@@ -705,4 +708,60 @@ fn p2_timer_live_context_preserves_holiday_exit_cancellation_and_clocks() {
     assert!(live.iter().any(|c| c.id == "late"));
     assert!(!live.iter().any(|c| c.id == "done"));
     assert_eq!(run(&full, &[pos.clone(), closed]), run(&live, &[pos]));
+}
+
+#[tokio::test]
+async fn pattern_source_matches_legacy_n_and_p2_plans() {
+    use crate::trader::signals::{SignalBatch, SignalSource};
+    for original in [false, true] {
+        let root = directory();
+        let a = engine(&root, "a", broker(&root, "a")).await;
+        let b = engine(&root, "b", broker(&root, "b")).await;
+        if original {
+            for e in [&a, &b] {
+                e.set_definition(StrategyDefinition::default())
+                    .await
+                    .unwrap();
+            }
+        }
+        let mut payload = signal("s0");
+        payload["id"] = json!(93);
+        let (d, _, _) = b.signal_target(SignalSource::Pattern).await.unwrap();
+        assert!(b.signal_target(SignalSource::Zone).await.is_none());
+        let batch = SignalBatch::Pattern {
+            payload: &payload,
+            contract: "pb2611",
+        };
+        b.dispatch_signals("old", 0, batch).await.unwrap();
+        b.dispatch_signals(&d, i64::MAX, batch).await.unwrap();
+        assert!(b.list_conditions().await.is_empty());
+        let mut old_payload = payload.clone();
+        old_payload["registration_revision"] = json!(a.definition().await.revision);
+        send(&a, old_payload).await;
+        for _ in 0..2 {
+            b.dispatch_signals(&d, 0, batch).await.unwrap();
+        }
+        let actual = b.list_conditions().await;
+        let legacy = a.list_conditions().await;
+        assert_eq!(actual.len(), 1);
+        assert_eq!(legacy.len(), 1);
+        assert_eq!(actual[0].volume, legacy[0].volume);
+        assert_eq!(actual[0].tier, legacy[0].tier);
+        assert_eq!(actual[0].max_wait_bars, legacy[0].max_wait_bars);
+        let normalized = |c: &ConditionOrder| {
+            let mut plan = c.frozen.as_ref().unwrap().plan.clone();
+            if let Some(v) = plan.evidence.as_object_mut() {
+                v.remove("registration_revision");
+            }
+            if let Some(v) = plan
+                .evidence
+                .get_mut("source_evidence")
+                .and_then(|x| x.as_object_mut())
+            {
+                v.remove("registration_revision");
+            }
+            plan
+        };
+        assert_eq!(normalized(&actual[0]), normalized(&legacy[0]));
+    }
 }

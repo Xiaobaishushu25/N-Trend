@@ -190,7 +190,7 @@ async fn p4_v3_uses_completed_contract_history_to_exit_at_ak_protection() {
     let position = engine.list_positions().await.remove(0);
     assert_eq!(position.open_ts, "2026-10-16 10:00:02");
     assert_eq!(position.target_price, 1036.0);
-    assert!(engine.p4_ak_history_symbols().await.contains("SHFE.pb2611"));
+    assert!(engine.exit_history_symbols().await.contains("SHFE.pb2611"));
 
     let bar = |time| crate::fetch::kline::Kline {
         datetime: format!("2026-10-16 {time}:00"),
@@ -204,17 +204,17 @@ async fn p4_v3_uses_completed_contract_history_to_exit_at_ak_protection() {
     let history = [bar("10:35"), bar("10:40"), bar("10:45")];
     clock.advance(at + 2700 - 1).unwrap();
     engine
-        .on_p4_ak_history("SHFE.pb2611", &history)
+        .on_exit_history("SHFE.pb2611", &history)
         .await
         .unwrap();
     assert_eq!(engine.list_positions().await[0].current_stop_price, 980.0);
     clock.advance(at + 2700).unwrap();
     engine
-        .on_p4_ak_history("SHFE.pb2611", &history)
+        .on_exit_history("SHFE.pb2611", &history)
         .await
         .unwrap();
     assert_eq!(engine.list_positions().await[0].current_stop_price, 992.0);
-    assert!(engine.p4_ak_history_symbols().await.is_empty());
+    assert!(engine.exit_history_symbols().await.is_empty());
     // A gap across both stop lines still belongs to the active AK protection.
     quote(&engine, 979.).await;
     assert_eq!(

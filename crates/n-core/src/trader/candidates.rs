@@ -517,8 +517,8 @@ pub fn atr_ratio_before_warning(
     }
     let history = &bars[..end];
     let idx = end - 1;
-    let fast = crate::analyze::indicators::atr(history, ATR_RATIO_FAST)[idx]?;
-    let slow = crate::analyze::indicators::atr(history, ATR_RATIO_SLOW)[idx]?;
+    let fast = crate::analyze::indicators::atr_iter(history, ATR_RATIO_FAST).nth(idx)??;
+    let slow = crate::analyze::indicators::atr_iter(history, ATR_RATIO_SLOW).nth(idx)??;
     (fast.is_finite() && fast > 0. && slow.is_finite() && slow > 0.).then_some(fast / slow)
 }
 
@@ -1043,6 +1043,9 @@ impl CandidateStrategy {
     }
 }
 impl Strategy for CandidateStrategy {
+    fn signal_policy(&self) -> crate::trader::signals::SignalPolicy {
+        crate::trader::signals::SignalPolicy::pattern()
+    }
     fn timer_uses_live_context(&self) -> bool {
         true
     }
@@ -1426,6 +1429,9 @@ impl SizingPolicy for OneLot {
 }
 struct FixedExit;
 impl ExitPolicy for FixedExit {
+    fn s1_filter(&self) -> S1Filter {
+        S1Filter::Fixed
+    }
     fn target_on_fill(&self, _: &ManagedPosition, plan: &EntryPlan) -> Option<f64> {
         let s: Snapshot = serde_json::from_value(plan.evidence["candidate"].clone()).ok()?;
         Some(s.target)

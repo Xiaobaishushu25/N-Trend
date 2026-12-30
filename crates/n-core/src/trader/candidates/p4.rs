@@ -232,6 +232,12 @@ impl P4Strategy {
 }
 
 impl Strategy for P4Strategy {
+    fn signal_policy(&self) -> crate::trader::signals::SignalPolicy {
+        crate::trader::signals::SignalPolicy {
+            pattern_filter: None,
+            ..crate::trader::signals::SignalPolicy::pattern()
+        }
+    }
     fn handles_event(&self, event: &StrategyEvent) -> bool {
         self.base.handles_event(event)
             || (self.first_ak && matches!(event, StrategyEvent::ContractBarsClosed { .. }))
@@ -383,6 +389,30 @@ pub(in crate::trader) fn protection_reason_at(
 struct P4Exit;
 
 impl ExitPolicy for P4Exit {
+    fn s1_filter(&self) -> S1Filter {
+        S1Filter::AboveRisk
+    }
+    fn profit_locked(&self, p: &ManagedPosition, tick: f64, parameters: &Value) -> bool {
+        matches!(
+            protection_reason_at(p, p.current_stop_price, tick, parameters, p.max_mfe_r),
+            "trailing" | "s1_lock"
+        )
+    }
+    fn crossed_reason(
+        &self,
+        p: &ManagedPosition,
+        q: &ExecutionQuote,
+        parameters: &Value,
+        _: &Value,
+    ) -> Option<&'static str> {
+        Some(protection_reason_at(
+            p,
+            p.current_stop_price,
+            q.tick,
+            parameters,
+            p.max_mfe_r,
+        ))
+    }
     fn target_on_fill(&self, _p: &ManagedPosition, plan: &EntryPlan) -> Option<f64> {
         plan.target_price
     }
@@ -562,7 +592,11 @@ pub fn legacy_preset() -> Value {
 
 mod ak;
 pub(super) use ak::AkDecision;
-pub(in crate::trader) use ak::{needs_history, stop_reason, AK_STOP};
+pub(in crate::trader) use ak::AK_STOP;
+#[cfg(test)]
+use ak::needs_history;
+#[cfg(test)]
+use ak::stop_reason;
 
 #[cfg(test)]
 #[path = "p4/tests.rs"]

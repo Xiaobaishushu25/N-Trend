@@ -158,17 +158,51 @@ impl ExecutionEngine {
         Ok(())
     }
 
-    pub async fn p4_ak_history_symbols(&self) -> std::collections::BTreeSet<String> {
-        use super::super::candidates::p4;
+    /// Combine persisted comparisons with live exits, including after a strategy switch.
+    pub async fn collect_contract_history(
+        &self,
+        now: i64,
+        due: &mut std::collections::BTreeSet<String>,
+        five_minute: &mut std::collections::BTreeSet<String>,
+    ) -> std::collections::BTreeSet<String> {
+        due.extend(self.p3_shadow_history_due(now).await);
+        let mut symbols = self.p3_shadow_history_symbols().await;
+        symbols.extend(self.exit_history_symbols().await);
+        let fast = self.target_ak_history_symbols().await;
+        five_minute.extend(fast.iter().cloned());
+        symbols.extend(fast);
+        symbols
+    }
 
+    pub async fn dispatch_contract_history(
+        &self,
+        symbol: &str,
+        bars: &[crate::fetch::kline::Kline],
+        fast: bool,
+    ) {
+        // A failed comparison must never prevent dispatch to the live exit policy.
+        if fast {
+            if let Err(error) = self.on_target_ak_history(symbol, bars).await {
+                tracing::warn!(%symbol, %error, "S1 反向 5 分钟 K 线保护处理失败");
+            }
+        }
+        if let Err(error) = self.on_p3_shadow_history(symbol, bars).await {
+            tracing::warn!(%symbol, %error, "P3影子收盘行情保存失败");
+        }
+        if let Err(error) = self.on_exit_history(symbol, bars).await {
+            tracing::warn!(%symbol, %error, "持仓退出策略历史行情处理失败");
+        }
+    }
+
+    pub async fn exit_history_symbols(&self) -> std::collections::BTreeSet<String> {
         let s = self.state.lock().await;
         s.positions
             .values()
             .filter_map(|p| {
                 let frozen = s.conditions.get(&p.condition_order_id)?.frozen.as_ref()?;
-                if frozen.definition.exit_policy != p4::AK_EXIT
-                    || s.closes.contains_key(&p.id)
-                    || !p4::needs_history(
+                let policy = self.registry.exit(&frozen.definition.exit_policy).ok()?;
+                if s.closes.contains_key(&p.id)
+                    || !policy.needs_contract_history(
                         p,
                         s.strategy_states
                             .get(&frozen.definition.revision)
@@ -203,12 +237,12 @@ impl ExecutionEngine {
             .collect()
     }
 
-    pub async fn on_p4_ak_history(
+    pub async fn on_exit_history(
         &self,
         symbol: &str,
         raw: &[crate::fetch::kline::Kline],
     ) -> Result<()> {
-        if raw.is_empty() || !self.p4_ak_history_symbols().await.contains(symbol) {
+        if raw.is_empty() || !self.exit_history_symbols().await.contains(symbol) {
             return Ok(());
         }
         let received_at = self.now_utc().timestamp();
@@ -515,7 +549,7 @@ impl ExecutionEngine {
             .filter(|c| {
                 c.frozen
                     .as_ref()
-                    .is_some_and(|f| !f.definition.uses_bar_expiry())
+                    .is_some_and(|_| c.max_wait_bars == usize::MAX)
             })
             .map(|c| c.symbol.clone())
             .collect::<Vec<_>>();
@@ -695,7 +729,7 @@ impl ExecutionEngine {
         });
         if switching {
             next.entry_symbols_ready.clear();
-            next.zone_checks.clear();
+            next.signal_checks.clear();
         }
         next.definition = d;
         next.active_config = Some(cfg.clone());
@@ -728,7 +762,7 @@ impl ExecutionEngine {
         let mut s = self.state.lock().await;
         s.paused = paused;
         if paused {
-            s.zone_checks.clear();
+            s.signal_checks.clear();
         }
         // Pause also prevents a working entry order from adding exposure.
         if paused {
@@ -1447,9 +1481,18 @@ impl ExecutionEngine {
         let mut guard = self.state.lock().await;
         let mut next = guard.clone();
         anyhow::ensure!(
-            definition.strategy_id != crate::trader::key_zone::ID
-                && guard.definition.strategy_id != crate::trader::key_zone::ID,
-            "关键区域只能从已核对的分析窗口注册"
+            self.registry
+                .shared_strategy(&definition)?
+                .signal_policy()
+                .lease
+                .is_none()
+                && self
+                    .registry
+                    .shared_strategy(&guard.definition)?
+                    .signal_policy()
+                    .lease
+                    .is_none(),
+            "此策略需要已核对的信号窗口"
         );
         let id = self.insert_plan(&mut next, plan, definition, cfg, identity)?;
         self.commit_state(&mut guard, next)?;
@@ -1560,14 +1603,12 @@ impl ExecutionEngine {
         anyhow::ensure!(!s.paused, "实例已暂停新入场");
         let id = uuid::Uuid::new_v4().to_string();
         let score = plan.evidence["entry_score"].as_f64().unwrap_or(0.0);
-        let is_n = definition.strategy_id == N_STRATEGY;
-        let uses_bar_expiry = definition.uses_bar_expiry();
-        let is_zone = definition.strategy_id == crate::trader::key_zone::ID;
-        let large = definition.is_p4_v5() || (is_n && score >= 3.5);
-        if definition.is_p4_v5() {
-            anyhow::ensure!(volume == 2, "P4 V5 高顺 B 仅允许两手计划");
-        }
-
+        let policy = self.registry.shared_strategy(&definition)?.signal_policy();
+        let expiry = policy.max_wait_bars;
+        let tier = match policy.order_tier {
+            Some(assign) => assign(score, volume)?,
+            None => PositionTier::Small,
+        };
         let c = ConditionOrder {
             origin: TradeOrigin {
                 account_id,
@@ -1586,11 +1627,7 @@ impl ExecutionEngine {
             symbol: plan.symbol.clone(),
             instrument_id: plan.instrument_id.clone(),
             direction: if sign > 0.0 { "up" } else { "down" }.into(),
-            tier: if large {
-                PositionTier::Large
-            } else {
-                PositionTier::Small
-            },
+            tier,
             entry_price: plan.reference_price,
             stop_price: plan.stop_price.unwrap_or(0.0),
             target_price: plan.target_price.unwrap_or(0.0),
@@ -1600,18 +1637,12 @@ impl ExecutionEngine {
             warning_bar_ts: plan.evidence["warning_ts"].as_str().unwrap_or("").into(),
             trigger_ts: None,
             bars_waited: 0,
-            max_wait_bars: if is_zone {
-                1
-            } else if uses_bar_expiry {
-                PENDING_BARS
-            } else {
-                usize::MAX
-            },
+            max_wait_bars: expiry.unwrap_or(usize::MAX),
             state: ConditionState::Pending,
             created_at: plan.created_at,
             note: plan.reason.clone(),
         };
-        if is_n {
+        if policy.compare_pattern {
             s.comparison.register(&c, &cfg, c.created_at);
             let evidence = plan
                 .evidence
@@ -1620,7 +1651,7 @@ impl ExecutionEngine {
                 .unwrap_or(&plan.evidence);
             s.comparison.attach_evidence(&id, evidence.clone());
         }
-        if !uses_bar_expiry {
+        if expiry.is_none() {
             s.entry_symbols_ready.insert(plan.symbol.clone());
         }
         s.conditions.insert(id.clone(), c);
@@ -1700,9 +1731,12 @@ impl ExecutionEngine {
         }
         let active = guard.definition.clone();
         if let StrategyEvent::Signal { source, payload } = event {
-            if source == crate::trader::key_zone::ID
+            let policy = self.registry.shared_strategy(&active)?.signal_policy();
+            if policy.lease.is_some()
                 || source == N_STRATEGY
-                    && (!active.accepts_source(source)
+                    && (!policy
+                        .sources
+                        .contains(&crate::trader::signals::SignalSource::Pattern)
                         || payload["registration_revision"]
                             .as_str()
                             .is_some_and(|r| r != active.revision))
@@ -1804,7 +1838,7 @@ impl ExecutionEngine {
                 })
                 .filter(|p| {
                     !(matches!(event, StrategyEvent::ContractBarsClosed { .. })
-                        || d.strategy_id == crate::trader::key_zone::ID
+                        || strategy.signal_policy().skip_closing_timer
                             && matches!(event, StrategyEvent::Timer { .. }))
                         || !guard.closes.contains_key(&p.id)
                 })
@@ -1936,7 +1970,7 @@ impl ExecutionEngine {
         // Strategy state and its resulting intents commit together: no crash window can lose a signal.
         self.commit_state(guard, s)
     }
-    fn apply_control_intent(
+    pub(super) fn apply_control_intent(
         s: &mut ExecutionState,
         d: &StrategyDefinition,
         intent: TradeIntent,
@@ -1977,11 +2011,6 @@ impl ExecutionEngine {
                     volume.is_none_or(|v| v > 0 && v <= p.volume),
                     "平仓数量无效"
                 );
-                if d.strategy_id == crate::trader::key_zone::ID
-                    && s.closes.contains_key(&position_id)
-                {
-                    return Ok(());
-                }
                 let reference = p.fill_price;
                 let first_exit = !s.closes.contains_key(&position_id);
                 Self::latch_exit_quantity(s, &position_id, &reason, reference, volume);

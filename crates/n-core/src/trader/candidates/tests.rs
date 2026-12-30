@@ -1104,3 +1104,53 @@ fn atr_ratio_uses_only_completed_bars_before_warning_bar() {
     // Fewer than 60 completed bars before warning -> unavailable.
     assert!(atr_ratio_before_warning(&bars[2..], &warning).is_none());
 }
+
+#[test]
+fn registered_subscriptions_preserve_n_score_basket_and_independent_history() {
+    use crate::trader::signals::SignalSource;
+    let registry = StrategyRegistry::default();
+    let catalog = registry.catalog();
+    let mut seen = std::collections::BTreeSet::new();
+    for item in catalog["presets"].as_array().unwrap() {
+        let d: StrategyDefinition = serde_json::from_value(item["definition"].clone()).unwrap();
+        let strategy = registry.shared_strategy(&d).unwrap();
+        let policy = strategy.signal_policy();
+        assert_eq!(policy.compare_pattern, d.strategy_id == crate::trader::strategy::N_STRATEGY);
+        seen.insert(d.strategy_id.clone());
+        match d.strategy_id.as_str() {
+            crate::trader::key_zone::ID => {
+                assert_eq!(policy.sources, &[SignalSource::Zone]);
+                assert_eq!(policy.zone_lookback, 2);
+                assert!(!policy.accepts("BU0", 4.));
+            }
+            crate::trader::b5::ID => {
+                assert!(policy.sources.is_empty());
+                assert!(strategy.uses_history());
+            }
+            _ => {
+                assert_eq!(policy.sources, &[SignalSource::Pattern]);
+                for symbol in ["BU0", "PB0"] {
+                    for score in [1., 2.5, 4.] {
+                        assert_eq!(
+                            policy.accepts(symbol, score),
+                            d.accepts_symbol(symbol) && (score >= 2.5 || d.uses_v3_clean()),
+                            "{} / {} / {symbol} / {score}",
+                            d.strategy_id,
+                            d.code_version
+                        );
+                    }
+                }
+                assert_eq!(policy.require_pattern_receipt, d.uses_n_entry());
+            }
+        }
+    }
+    for id in [
+        P2,
+        p3::ID,
+        p4::ID,
+        crate::trader::key_zone::ID,
+        crate::trader::b5::ID,
+    ] {
+        assert!(seen.contains(id));
+    }
+}

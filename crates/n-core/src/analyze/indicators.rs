@@ -1,13 +1,17 @@
 use crate::analyze::model::{Bar, Swing, Trend60, ATR_PERIOD};
 
 pub fn atr(bars: &[Bar], period: usize) -> Vec<Option<f64>> {
+    atr_iter(bars, period).collect()
+}
+
+/// Identical accumulation order to the full series without allocating its output.
+pub fn atr_iter(bars: &[Bar], period: usize) -> impl Iterator<Item = Option<f64>> + '_ {
     let n = bars.len();
     // Only the outgoing value is needed. Keep at most one period of TR
     // instead of allocating a second full-history array on every scan.
     let mut tr = Vec::with_capacity(period.min(n));
-    let mut out = vec![None; n];
     let mut sum = 0.0;
-    for i in 0..n {
+    (0..n).map(move |i| {
         let value = bars[i].true_range(i.checked_sub(1).map(|j| &bars[j]));
         sum += value;
         if i < period {
@@ -17,11 +21,8 @@ pub fn atr(bars: &[Bar], period: usize) -> Vec<Option<f64>> {
         } else {
             sum -= value;
         }
-        if i + 1 >= period {
-            out[i] = Some(sum / period as f64);
-        }
-    }
-    out
+        (i + 1 >= period).then(|| sum / period as f64)
+    })
 }
 
 /// 简单移动平均序列；不足 period 根的位置为 None。

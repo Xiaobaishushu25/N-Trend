@@ -25,7 +25,6 @@ use super::overnight::{append_snapshot_jsonl, check_pre_close_checkpoint, Overni
 use super::signal_trace::SignalTraceSource;
 use super::strategy::*;
 use crate::analyze::model::Dir;
-use crate::analyze::outcome::PENDING_BARS;
 pub use execution_timing::ExecutionTimings;
 use std::sync::Arc;
 
@@ -50,8 +49,8 @@ mod p3_stall;
 mod target_ak;
 #[path = "strategy_runtime.rs"]
 mod strategy_runtime;
-#[path = "zone_runtime.rs"]
-mod zone_runtime;
+#[path = "signal_runtime.rs"]
+mod signal_runtime;
 pub use execution_trade_time::normalize_archive as normalize_execution_archive;
 #[cfg(test)]
 #[path = "execution_guard_tests.rs"]
@@ -292,7 +291,12 @@ pub struct ConditionOrder {
 }
 
 impl ConditionOrder {
-    fn blocked_s1_wick_ratio(&self, proposed_price: f64, lots: i32) -> Option<f64> {
+    fn blocked_s1_wick_ratio(
+        &self,
+        registry: &StrategyRegistry,
+        proposed_price: f64,
+        lots: i32,
+    ) -> Option<f64> {
         let frozen = self.frozen.as_ref()?;
         if !frozen.execution.filter_long_s1_wick {
             return None;
@@ -315,21 +319,11 @@ impl ConditionOrder {
         {
             return None;
         }
-        let s1_applies = match (
-            frozen.definition.strategy_id.as_str(),
-            frozen.definition.exit_policy.as_str(),
-        ) {
-            (N_STRATEGY | super::candidates::p4::ID, "n_exit_v1") => {
-                self.tier == PositionTier::Large && lots >= 2 && target_distance > risk + 1e-6
-            }
-            (super::candidates::P2, "p2_fixed_exit_v1") => true,
-            (super::candidates::p3::ID, super::candidates::p3::EXIT)
-            | (
-                super::candidates::p4::ID,
-                super::candidates::p4::EXIT | super::candidates::p4::AK_EXIT,
-            ) => target_distance > risk + 1e-6,
-            _ => false,
-        };
+        let s1_applies = registry
+            .exit(&frozen.definition.exit_policy)
+            .ok()?
+            .s1_filter()
+            .applies(&frozen.definition, self.tier, lots, target_distance, risk);
         s1_applies.then_some(ratio)
     }
 }
@@ -1016,7 +1010,7 @@ struct ExecutionState {
     entry_symbols_ready: HashSet<String>,
     /// Renewed from a complete, current scanner window. Empty after every restart.
     #[serde(skip)]
-    zone_checks: HashMap<String, i64>,
+    signal_checks: HashMap<String, (super::signals::SignalSource, i64)>,
     #[serde(skip)]
     entry_started_conditions: HashSet<String>,
     #[serde(skip)]
@@ -1312,18 +1306,6 @@ impl ExecutionState {
             changed = true;
         }
         changed
-    }
-
-    fn source_ready(&self, c: &ConditionOrder, now: i64) -> bool {
-        c.origin.strategy_id != crate::trader::key_zone::ID
-            || (self.definition.strategy_id == crate::trader::key_zone::ID
-                && super::key_zone::cutoff(now).is_none()
-                && self.zone_checks.get(&c.origin.signal_id).is_some_and(|at| {
-                    now / 900 == *at / 900
-                        && now
-                            .checked_sub(*at)
-                            .is_some_and(|age| (0..=15).contains(&age))
-                }))
     }
 
     fn entry_stopped(&self, id: &str) -> bool {
@@ -3907,7 +3889,7 @@ impl ExecutionEngine {
                 );
                 let expires = o.frozen
                     .as_ref()
-                    .is_none_or(|f| f.definition.uses_bar_expiry())
+                    .is_none_or(|_| o.max_wait_bars != usize::MAX)
                     && waited > o.max_wait_bars;
                 if waited != o.bars_waited || expires {
                     updates.push((key.clone(), waited, expires));
@@ -4405,7 +4387,7 @@ impl ExecutionEngine {
                         .is_none_or(|t| self.now_utc().timestamp() <= t)
                 })
                 && !s.entry_stopped(&cond.id)
-                && s.source_ready(&cond, self.now_utc().timestamp())
+                && s.source_ready(&cond, strategy.as_ref(), now, None)
                 && s.entry_symbols_ready.contains(&cond.symbol)
             {
                 let hit = if cond
@@ -4420,18 +4402,23 @@ impl ExecutionEngine {
                     q.last <= cond.entry_price
                 };
                 if hit {
-                    if cond.frozen.as_ref().is_some_and(|f| f.definition.is_p4_v5()) {
+                    if let Some(filter) = strategy
+                        .as_ref()
+                        .and_then(|p| p.signal_policy().trigger_filter)
+                    {
                         let ts = self.now_local().format("%Y-%m-%d %H:%M:%S").to_string();
-                        let bar = self.energy_bars.read().ok().and_then(|bars| {
-                            bars.iter().find(|b| b.bar_end < ts && b.snapshot.observed_at < ts).cloned()
-                        });
-                        let (reason, values) = crate::storage::energy_regime::entry_filter(
-                            bar.as_deref(), &ts, &cond.symbol, &cond.direction,
-                        );
+                        let (field, reason, values) = {
+                            let bars = self.energy_bars.read().ok();
+                            filter(
+                                bars.as_deref().map(Vec::as_slice).unwrap_or_default(),
+                                &ts,
+                                &cond,
+                            )
+                        };
                         let order = s.conditions.get_mut(&cond.id).unwrap();
                         order.trigger_ts = Some(ts);
                         let frozen = Arc::make_mut(order.frozen.as_mut().unwrap());
-                        frozen.plan.evidence["energy_v2"] = values.clone();
+                        frozen.plan.evidence[field] = values.clone();
                         if let Some(reason) = reason {
                             self.reject_strategy_entry(s, &cond.id, reason)["values"] = values;
                             must_persist = true;
@@ -4483,7 +4470,11 @@ impl ExecutionEngine {
                         } else {
                             opposite < give_up - 1e-6
                         };
-                        if overshot && cond.origin.strategy_id == super::key_zone::ID {
+                        if overshot
+                            && strategy
+                                .as_ref()
+                                .is_some_and(|p| p.signal_policy().wait_on_overshoot)
+                        {
                             s.quote_observations_dirty |= Self::set_entry_note(
                                 s,
                                 &cond.id,
@@ -4608,15 +4599,20 @@ impl ExecutionEngine {
             let open_pos = s.positions.get(&cond.id).cloned().filter(|p| !p.is_closed);
             let definition = cond.frozen.as_ref().map(|f| &f.definition);
             let managed_ak_stop = s.target_ak.tightened_live(&cond.id)
-                || definition.is_some_and(|d| d.exit_policy == super::candidates::p4::AK_EXIT)
-                    && open_pos.as_ref().is_some_and(|p| {
-                        p.current_stop_price.is_finite() && p.current_stop_price > 0.0
-                    });
+                || definition.is_some_and(|d| {
+                    self.registry
+                        .exit(&d.exit_policy)
+                        .is_ok_and(|p| p.manages_initial_stop())
+                }) && open_pos.as_ref().is_some_and(|p| {
+                    p.current_stop_price.is_finite() && p.current_stop_price > 0.0
+                });
             if entry_started
                 && exposed
                 && stop_hit
                 && !managed_ak_stop
-                && cond.origin.strategy_id != super::key_zone::ID
+                && !strategy
+                    .as_ref()
+                    .is_some_and(|p| p.signal_policy().managed_stop)
             {
                 must_persist |= Self::latch_exit(s, &cond.id, "stop", cond.stop_price, true);
             }
@@ -4631,7 +4627,7 @@ impl ExecutionEngine {
             let parameters = definition
                 .map(|d| &d.parameters)
                 .unwrap_or(&serde_json::Value::Null);
-            if let Some(reason) = Self::crossed_protection(s, &pos, &q, definition) {
+            if let Some(reason) = self.crossed_protection(s, &pos, &q, definition) {
                 must_persist |= Self::latch_exit(s, &cond.id, reason, pos.current_stop_price, true);
             }
             // Keep evaluating protection while a profit-taking order is working.
@@ -4685,18 +4681,7 @@ impl ExecutionEngine {
                 }
                 must_persist |= pos.current_stop_price != update.stop;
                 pos.current_stop_price = update.stop;
-                let p4_locked = policy_id == super::candidates::p4::EXIT
-                    && matches!(
-                        super::candidates::p4::protection_reason_at(
-                            &pos,
-                            update.stop,
-                            q.tick,
-                            parameters,
-                            pos.max_mfe_r,
-                        ),
-                        "trailing" | "s1_lock"
-                    );
-                if p4_locked
+                if policy.profit_locked(&pos, q.tick, parameters)
                     || super::policy::protection_reason(
                         pos.lot1_closed,
                         pos.fill_price,
@@ -4777,7 +4762,7 @@ impl ExecutionEngine {
                     .interrupt_for(&state.positions, "quote_gap", Some(quote));
                 state.quote_observations_dirty = true;
                 if now >= received_at && quote.valid_at(received_at) {
-                    latched |= Self::latch_delayed_protection(state, quote);
+                    latched |= self.latch_delayed_protection(state, quote);
                 }
                 false
             } else {
@@ -4791,6 +4776,7 @@ impl ExecutionEngine {
     }
 
     fn crossed_protection(
+        &self,
         state: &ExecutionState,
         pos: &ManagedPosition,
         quote: &ExecutionQuote,
@@ -4802,30 +4788,31 @@ impl ExecutionEngine {
         if pos.current_stop_price <= 0.0 || (quote.last - pos.current_stop_price) * sign > 0.0 {
             return None;
         }
-        if pos.origin.strategy_id == super::key_zone::ID
-            && pos.current_stop_price != pos.initial_stop_price
-        {
-            return Some("trailing");
-        }
         if state.target_ak.tightened_live(&pos.id) {
             return Some(p4::AK_STOP);
         }
-        if let Some(d) = definition.filter(|d| d.exit_policy == p4::AK_EXIT) {
-            Some(p4::stop_reason(
-                pos,
-                state
-                    .strategy_states
-                    .get(&d.revision)
-                    .unwrap_or(&serde_json::Value::Null),
-            ))
-        } else if pos.origin.strategy_id == p4::ID && definition.is_none_or(|d| !d.is_p4_v5()) {
+        if let Some(d) = definition {
+            if let Ok(policy) = self.registry.exit(&d.exit_policy) {
+                if let Some(reason) = policy.crossed_reason(
+                    pos,
+                    quote,
+                    &d.parameters,
+                    state
+                        .strategy_states
+                        .get(&d.revision)
+                        .unwrap_or(&serde_json::Value::Null),
+                ) {
+                    return Some(reason);
+                }
+            }
+        }
+        // Pre-versioned P4 positions may lack a frozen exit module.
+        if definition.is_none() && pos.origin.strategy_id == p4::ID {
             Some(p4::protection_reason_at(
                 pos,
                 pos.current_stop_price,
                 quote.tick,
-                definition
-                    .map(|d| &d.parameters)
-                    .unwrap_or(&serde_json::Value::Null),
+                &serde_json::Value::Null,
                 pos.max_mfe_r,
             ))
         } else {
@@ -4839,7 +4826,7 @@ impl ExecutionEngine {
         }
     }
 
-    fn latch_delayed_protection(state: &mut ExecutionState, quote: &ExecutionQuote) -> bool {
+    fn latch_delayed_protection(&self, state: &mut ExecutionState, quote: &ExecutionQuote) -> bool {
         // A newer processed book may already have moved the protection price.
         if state
             .quotes
@@ -4872,7 +4859,7 @@ impl ExecutionEngine {
                     .get(&pos.condition_order_id)
                     .and_then(|c| c.frozen.as_ref())
                     .map(|f| &f.definition);
-                let reason = Self::crossed_protection(state, pos, quote, definition)?;
+                let reason = self.crossed_protection(state, pos, quote, definition)?;
                 Some((id.clone(), reason, pos.current_stop_price))
             })
             .collect();
@@ -4977,7 +4964,7 @@ impl ExecutionEngine {
         }
         // A working entry may outlive the scanner lease across a disconnect.
         // Request cancellation via the normal lifecycle and retain unknown exposure.
-        if s.definition.strategy_id == super::key_zone::ID {
+        if !s.unsettled_orders.is_empty() {
             let revoked = s
                 .unsettled_orders
                 .iter()
@@ -4986,11 +4973,21 @@ impl ExecutionEngine {
                     o.reason.is_none() && !o.settled() && o.reported_filled < o.request.volume
                 })
                 .filter_map(|o| s.conditions.get(&o.condition_id))
-                .filter(|c| !s.source_ready(c, now) && !s.entry_stopped(&c.id))
+                .filter(|c| {
+                    let strategy = c
+                        .frozen
+                        .as_ref()
+                        .and_then(|f| self.registry.shared_strategy(&f.definition).ok());
+                    strategy
+                        .as_ref()
+                        .is_some_and(|p| p.signal_policy().lease.is_some())
+                        && !s.source_ready(c, strategy.as_ref(), now, None)
+                        && !s.entry_stopped(&c.id)
+                })
                 .map(|c| c.id.clone())
                 .collect::<Vec<_>>();
             for id in revoked {
-                safety_changed |= s.abort_entry(&id, "zone_source_expired");
+                safety_changed |= s.abort_entry(&id, "signal_source_expired");
             }
         }
         let timed_out = s
@@ -5277,12 +5274,7 @@ impl ExecutionEngine {
                             || f.plan.expires_at.is_some_and(|t| now > t)
                     })
                     || cfg.mode == ExecutionMode::MonitorOnly
-                    || !s.source_ready(&cond, now)
-                    || (cond.origin.strategy_id == super::key_zone::ID
-                        && cond
-                            .frozen
-                            .as_ref()
-                            .is_none_or(|f| f.plan.evidence["tick_size"].as_f64() != Some(q.tick)))
+                    || !s.source_ready(&cond, strategy.as_ref(), now, Some(&q))
                     || !s.entry_symbols_ready.contains(&cond.symbol)
                     || !s.authorized_entries.contains(&cond.id)
                     || s.entry_stopped(&cond.id)
@@ -5522,7 +5514,7 @@ impl ExecutionEngine {
                 && filled == 0
                 && !s.positions.get(&cond.id).is_some_and(|p| !p.is_closed)
             {
-                if let Some(ratio) = cond.blocked_s1_wick_ratio(price, qty) {
+                if let Some(ratio) = cond.blocked_s1_wick_ratio(&self.registry, price, qty) {
                     let decision =
                         self.reject_strategy_entry(&mut s, &cond.id, "s1_wick_at_least_half");
                     decision["s1_wick_ratio"] = serde_json::json!(ratio);

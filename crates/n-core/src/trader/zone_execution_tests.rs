@@ -1,6 +1,9 @@
 use super::*;
 use crate::analyze::model::{Bar, DT};
-use crate::trader::key_zone::{self, Routed};
+use crate::trader::{
+    key_zone,
+    signals::{SignalBatch, SignalSource, ZoneSignal as Routed},
+};
 
 const TS: &str = "2026-10-16 10:00:00";
 fn row(kind: &str) -> Routed {
@@ -20,6 +23,7 @@ fn row(kind: &str) -> Routed {
         },
         quote_at: candidates::parse_time(TS).unwrap(),
         contract: "pb2611".into(),
+        last_close: candidates::parse_time(TS).unwrap(),
         age: 0,
     }
 }
@@ -45,8 +49,9 @@ async fn setup(counter: &Counter) -> (ExecutionEngine, Arc<ReplayClock>, String)
         .await
         .is_err());
     let d = e.definition().await;
-    assert!(!d.accepts_source("n_pattern"));
     e.pause(false).await.unwrap();
+    assert!(e.signal_target(SignalSource::Pattern).await.is_none());
+    assert!(e.signal_target(SignalSource::Zone).await.is_some());
     ready(&e, vec![], vec![]).await;
     (e, clock, d.revision)
 }
@@ -54,11 +59,15 @@ async fn setup(counter: &Counter) -> (ExecutionEngine, Arc<ReplayClock>, String)
 async fn zone_switch_window_restart_and_age() {
     let c = Counter::new();
     let (e, clock, rev) = setup(&c).await;
-    e.apply_zone_window("stale", 0, &[row("D")]).await.unwrap();
-    e.apply_zone_window(&rev, 0, &[row("RE1")]).await.unwrap();
+    e.dispatch_signals("stale", 0, SignalBatch::Zones(&[row("D")]))
+        .await
+        .unwrap();
+    e.dispatch_signals(&rev, 0, SignalBatch::Zones(&[row("RE1")]))
+        .await
+        .unwrap();
     assert!(e.list_conditions().await.is_empty());
     for _ in 0..2 {
-        e.apply_zone_window(&rev, 0, &[row("D"), row("RC5")])
+        e.dispatch_signals(&rev, 0, SignalBatch::Zones(&[row("D"), row("RC5")]))
             .await
             .unwrap();
     }
@@ -70,8 +79,10 @@ async fn zone_switch_window_restart_and_age() {
     let e = c.engine(ExecutionMode::FullAuto, 3).with_clock(clock);
     e.bind("test", "test").await.unwrap();
     ready(&e, vec![], vec![]).await;
-    assert!(e.state.lock().await.zone_checks.is_empty());
-    e.apply_zone_window(&rev, 0, &[row("D")]).await.unwrap();
+    assert!(e.state.lock().await.signal_checks.is_empty());
+    e.dispatch_signals(&rev, 0, SignalBatch::Zones(&[row("D")]))
+        .await
+        .unwrap();
     assert_eq!(e.list_conditions().await.len(), 1);
     e.pause(true).await.unwrap();
     let cfg = e.get_config().await;
@@ -97,7 +108,9 @@ async fn zone_switch_window_restart_and_age() {
 async fn zone_real_fill_structural_protection() {
     let c = Counter::new();
     let (e, clock, rev) = setup(&c).await;
-    e.apply_zone_window(&rev, 0, &[row("D")]).await.unwrap();
+    e.dispatch_signals(&rev, 0, SignalBatch::Zones(&[row("D")]))
+        .await
+        .unwrap();
     quote(&e, 1000.).await;
     assert!(c.inserts().is_empty());
     let at = candidates::parse_time(TS).unwrap();
@@ -125,7 +138,7 @@ async fn zone_real_fill_structural_protection() {
         hold: 1.,
         rollover: false,
     }];
-    e.zone_protection("PB0", Arc::new(bars)).await.unwrap();
+    e.apply_closed_history("PB0", Arc::new(bars)).await.unwrap();
     assert_eq!(e.list_positions().await[0].current_stop_price, 998.);
     age(&e).await;
     quote(&e, 997.).await;
@@ -137,7 +150,9 @@ async fn zone_recovery_overprice_and_confirmed_stop_retry() {
     let c = Counter::new();
     let (e, clock, rev) = setup(&c).await;
     let at = candidates::parse_time(TS).unwrap();
-    e.apply_zone_window(&rev, 0, &[row("R")]).await.unwrap();
+    e.dispatch_signals(&rev, 0, SignalBatch::Zones(&[row("R")]))
+        .await
+        .unwrap();
     quote(&e, 1010.).await;
     age(&e).await;
     quote(&e, 1010.).await;
@@ -147,7 +162,9 @@ async fn zone_recovery_overprice_and_confirmed_stop_retry() {
     assert!(c.inserts().is_empty());
     let mut a = row("R");
     a.quote_at = at + 17;
-    e.apply_zone_window(&rev, 0, &[a]).await.unwrap();
+    e.dispatch_signals(&rev, 0, SignalBatch::Zones(&[a]))
+        .await
+        .unwrap();
     quote(&e, 1000.).await;
     clock.advance(at + 18).unwrap();
     age(&e).await;
@@ -181,14 +198,15 @@ async fn zone_recovery_overprice_and_confirmed_stop_retry() {
     retry.signal.warning_ts = "2026-10-16 10:15:00".into();
     retry.signal.key = format!("PB0/{}/RE1", retry.signal.warning_ts);
     retry.quote_at = at + 901;
+    retry.last_close = at + 900;
     retry.signal.visit = Some(481);
-    e.apply_zone_window(&rev, 0, std::slice::from_ref(&retry))
+    e.dispatch_signals(&rev, 0, SignalBatch::Zones(std::slice::from_ref(&retry)))
         .await
         .unwrap();
     assert_eq!(e.list_conditions().await.len(), 1);
     retry.signal.visit = Some(480);
     for _ in 0..2 {
-        e.apply_zone_window(&rev, 0, std::slice::from_ref(&retry))
+        e.dispatch_signals(&rev, 0, SignalBatch::Zones(std::slice::from_ref(&retry)))
             .await
             .unwrap();
     }
@@ -230,7 +248,9 @@ async fn zone_all_accounts_share_immutable_window() {
         let rows = rows.clone();
         jobs.spawn(async move {
             for _ in 0..50 {
-                e.apply_zone_window(&rev, 0, &rows).await.unwrap();
+                e.dispatch_signals(&rev, 0, SignalBatch::Zones(&rows))
+                    .await
+                    .unwrap();
             }
             assert_eq!(e.list_conditions().await.len(), rows.len());
             assert!(c.inserts().is_empty());
@@ -250,18 +270,118 @@ async fn zone_all_accounts_share_immutable_window() {
 async fn zone_cancel_does_not_revive_secondary_and_correction_revokes_lease() {
     let counter = Counter::new();
     let (e, _, rev) = setup(&counter).await;
-    e.apply_zone_window(&rev, 0, &[row("D"), row("RC5")])
+    e.dispatch_signals(&rev, 0, SignalBatch::Zones(&[row("D"), row("RC5")]))
         .await
         .unwrap();
     let o = e.list_conditions().await.remove(0);
     let mut changed = row("D");
     changed.signal.band = Some([1060, 1070]);
-    e.apply_zone_window(&rev, 0, &[changed]).await.unwrap();
-    assert!(e.state.lock().await.zone_checks.is_empty());
+    e.dispatch_signals(&rev, 0, SignalBatch::Zones(&[changed]))
+        .await
+        .unwrap();
+    assert!(e.state.lock().await.signal_checks.is_empty());
     assert!(e.cancel_condition(&o.id).await.unwrap());
-    e.apply_zone_window(&rev, 0, &[row("D"), row("RC5")])
+    e.dispatch_signals(&rev, 0, SignalBatch::Zones(&[row("D"), row("RC5")]))
         .await
         .unwrap();
     assert_eq!(e.list_conditions().await.len(), 1);
-    assert!(e.state.lock().await.zone_checks.is_empty());
+    assert!(e.state.lock().await.signal_checks.is_empty());
+}
+
+#[tokio::test]
+async fn t181_owns_session_and_rank_even_when_source_order_is_reversed() {
+    let c = Counter::new();
+    let (e, clock, rev) = setup(&c).await;
+    e.dispatch_signals(&rev, 0, SignalBatch::Zones(&[row("RC5"), row("R")]))
+        .await
+        .unwrap();
+    assert!(e.list_conditions().await[0]
+        .origin
+        .signal_id
+        .ends_with("/R"));
+    let at = candidates::parse_time("2026-10-16 14:58:00").unwrap();
+    assert!(key_zone::cutoff(at - 1).is_none());
+    assert!(key_zone::cutoff(at).is_some());
+    clock.advance(at).unwrap();
+    e.dispatch(StrategyEvent::Timer { timestamp: at })
+        .await
+        .unwrap();
+    assert_eq!(e.list_conditions().await[0].state, ConditionState::Canceled);
+    assert!(c.inserts().is_empty());
+}
+
+#[tokio::test]
+async fn strategy_can_subscribe_to_both_sources_without_using_t181_trade_rules() {
+    use crate::trader::signals::{SignalContext, SignalDecision, SignalPolicy};
+    struct Both;
+    impl Strategy for Both {
+        fn signal_policy(&self) -> SignalPolicy {
+            SignalPolicy {
+                sources: &[SignalSource::Zone, SignalSource::Pattern],
+                zone_lookback: 3,
+                ..Default::default()
+            }
+        }
+        fn on_event(
+            &self,
+            _: &StrategyEvent,
+            _: &StrategyContext<'_>,
+            _: &mut Value,
+        ) -> anyhow::Result<Vec<TradeIntent>> {
+            Ok(vec![])
+        }
+        fn on_signals(
+            &self,
+            batch: SignalBatch<'_>,
+            _: &SignalContext<'_>,
+            state: &mut Value,
+        ) -> anyhow::Result<SignalDecision> {
+            match batch {
+                SignalBatch::Pattern { payload, .. } => *state = json!({"pattern":payload["id"]}),
+                SignalBatch::Zones(rows) => {
+                    state["ages"] = json!(rows.iter().map(|r| r.age).collect::<Vec<_>>())
+                }
+            }
+            Ok(Default::default())
+        }
+    }
+    let c = Counter::new();
+    let mut e = c.engine(ExecutionMode::MonitorOnly, 1);
+    let mut reg = StrategyRegistry::default();
+    reg.register_strategy("both", "1", |_| Ok(Box::new(Both)));
+    e.registry = Arc::new(reg);
+    e.set_definition(StrategyDefinition {
+        strategy_id: "both".into(),
+        exit_policy: "protect_only_v1".into(),
+        sizing_policy: "fixed_v1".into(),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    e.pause(false).await.unwrap();
+    let (d, _, _) = e.signal_target(SignalSource::Pattern).await.unwrap();
+    assert!(e.signal_target(SignalSource::Zone).await.is_some());
+    let payload = json!({"id":72,"entry_score":1.0,"symbol":"PB0","warning_ts":TS});
+    e.dispatch_signals(
+        &d,
+        0,
+        SignalBatch::Pattern {
+            payload: &payload,
+            contract: "pb2611",
+        },
+    )
+    .await
+    .unwrap();
+    let mut rows = [row("R"), row("D")];
+    rows[0].age = 3;
+    rows[1].age = 2;
+    e.dispatch_signals(&d, 0, SignalBatch::Zones(&rows))
+        .await
+        .unwrap();
+    assert_eq!(
+        e.state.lock().await.strategy_states[&d],
+        json!({"pattern":72,"ages":[2]})
+    );
+    assert!(e.list_conditions().await.is_empty());
+    assert!(c.inserts().is_empty());
 }

@@ -149,6 +149,9 @@ impl P3Strategy {
     }
 }
 impl Strategy for P3Strategy {
+    fn signal_policy(&self) -> crate::trader::signals::SignalPolicy {
+        crate::trader::signals::SignalPolicy::pattern()
+    }
     fn handles_event(&self, event: &StrategyEvent) -> bool {
         self.base.handles_event(event)
     }
@@ -255,6 +258,9 @@ pub(in crate::trader) fn runner_stop(
 }
 
 impl ExitPolicy for P3Exit {
+    fn s1_filter(&self) -> S1Filter {
+        S1Filter::AboveRisk
+    }
     fn target_on_fill(&self, p: &ManagedPosition, plan: &EntryPlan) -> Option<f64> {
         let native_target = plan.target_price?;
         let sign = if p.direction == "up" { 1. } else { -1. };

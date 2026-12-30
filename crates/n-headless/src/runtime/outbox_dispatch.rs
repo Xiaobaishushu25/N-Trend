@@ -1,6 +1,6 @@
 //! R4a durable publication worker. No trading signal depends solely on the
 //! volatile ScanResult.new_warnings vector surviving process shutdown.
-use super::{register_execution_signals, registered_event_ids};
+use super::register_execution_signals;
 use crate::state::ServerContext;
 use anyhow::{anyhow, Context, Result};
 use chrono::{Local, NaiveDateTime};
@@ -84,11 +84,13 @@ async fn deliver_registration(
         return Ok(DeliveryResult::Skipped);
     }
     if e.entry_score < 2.5 {
-        let has_v3_clean = if let Some(manager) = ctx.instances.get() {
+        let subscribed = if let Some(manager) = ctx.instances.get() {
             let mut found = false;
             for runtime in manager.all().await {
-                if !runtime.engine.paused().await
-                    && runtime.engine.definition().await.uses_v3_clean()
+                if runtime
+                    .engine
+                    .subscribes_pattern(&e.symbol, e.entry_score)
+                    .await
                 {
                     found = true;
                     break;
@@ -96,9 +98,11 @@ async fn deliver_registration(
             }
             found
         } else {
-            ctx.execution_engine.definition().await.uses_v3_clean()
+            ctx.execution_engine
+                .subscribes_pattern(&e.symbol, e.entry_score)
+                .await
         };
-        if !has_v3_clean {
+        if !subscribed {
             return Ok(DeliveryResult::Skipped);
         }
     }
@@ -135,16 +139,7 @@ async fn deliver_registration(
     register_execution_signals(ctx, std::slice::from_ref(e)).await;
     let Some(manager) = ctx.instances.get() else {
         let engine = &ctx.execution_engine;
-        let definition = engine.definition().await;
-        if !definition.accepts_symbol(&e.symbol) {
-            return Ok(DeliveryResult::Done);
-        }
-        let strategy_id = &definition.strategy_id;
-        if !definition.uses_n_entry() || e.entry_score < 2.5 {
-            return Ok(DeliveryResult::Done);
-        }
-        let registered = registered_event_ids(engine.list_conditions().await, strategy_id);
-        return if registered.contains(&e.id) {
+        return if engine.pattern_receipt(&e.symbol, e.entry_score, e.id).await != Some(false) {
             Ok(DeliveryResult::Done)
         } else {
             Err(anyhow!("默认交易实例尚未完成条件注册"))
@@ -155,20 +150,12 @@ async fn deliver_registration(
         if runtime.definition.id != "default" && warning_epoch < runtime.definition.created_at {
             continue;
         }
-        let definition = runtime.engine.definition().await;
-        if !definition.accepts_symbol(&e.symbol) {
-            continue;
-        }
-        let strategy_id = &definition.strategy_id;
-        if !definition.uses_n_entry() || e.entry_score < 2.5 {
-            continue;
-        }
-        if runtime.engine.paused().await {
-            missing.push(runtime.definition.id.clone());
-            continue;
-        }
-        let registered = registered_event_ids(runtime.engine.list_conditions().await, strategy_id);
-        if !registered.contains(&e.id) {
+        if runtime
+            .engine
+            .pattern_receipt(&e.symbol, e.entry_score, e.id)
+            .await
+            == Some(false)
+        {
             missing.push(runtime.definition.id.clone());
         }
     }

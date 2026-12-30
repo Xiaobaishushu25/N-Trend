@@ -6,13 +6,16 @@ pub mod comparison;
 pub mod execution;
 pub mod fee_schedule;
 pub mod instances;
-pub mod key_zone;
+pub mod t181;
+// Compatibility for clients compiled against the PORT-05 module name.
+pub use t181 as key_zone;
 pub mod model;
 pub mod overnight;
 mod p3_comparison;
 pub mod policy;
 mod shadow_market;
 pub(crate) mod signal_trace;
+pub mod signals;
 pub mod strategy;
 pub mod trade_time;
 mod trailing;

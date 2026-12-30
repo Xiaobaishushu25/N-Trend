@@ -2006,15 +2006,19 @@ async fn unified_zone_restart_retractions_and_daily_rebuild() -> anyhow::Result<
     db.execute_unprepared("UPDATE zone_state SET n=460").await?;
     db.execute_unprepared("UPDATE symbols SET tick_size=1 WHERE code='RB0'")
         .await?;
-    assert!(crate::storage::zone::execution_tail(&db).await?.is_empty());
+    assert!(crate::storage::zone::execution_tail(&db, 2)
+        .await?
+        .is_empty());
     db.execute_unprepared("UPDATE symbols SET tick_size=0.5 WHERE code='RB0'")
         .await?;
-    let tail = crate::storage::zone::execution_tail(&db).await?;
+    let tail = crate::storage::zone::execution_tail(&db, 2).await?;
     assert_eq!(tail.len(), 2);
     assert_eq!(tail[0].3.kind, "D");
     assert_eq!(tail[1].3.kind, "RC5");
     db.execute_unprepared("UPDATE zone_state SET n=462").await?;
-    assert!(crate::storage::zone::execution_tail(&db).await?.is_empty());
+    assert!(crate::storage::zone::execution_tail(&db, 2)
+        .await?
+        .is_empty());
     db.execute_unprepared("UPDATE zone_state SET n=460").await?;
     let engine = ReviewEngine::new(db.clone());
     let mut cursor = String::new();

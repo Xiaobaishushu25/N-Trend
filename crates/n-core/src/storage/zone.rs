@@ -214,12 +214,16 @@ pub(crate) async fn progress(db: &DatabaseConnection) -> Result<Vec<Progress>> {
     .collect()
 }
 
-/// Only the last two observations per contract can be inside the entry window.
-/// Do not fetch checkpoints or history per account, and release the reader before quotes.
+/// Fetch the largest requested horizon once, with a bounded index walk per contract.
 pub async fn execution_tail(
     db: &DatabaseConnection,
+    lookback: usize,
 ) -> Result<Vec<(String, i64, String, crate::analyze::zone::Candidate, usize)>> {
-    let window = 1_i64;
+    ensure!(
+        (1..=64).contains(&lookback),
+        "invalid signal history window"
+    );
+    let window = lookback as i64 - 1;
     let rows=db.query_all(sql(
        "SELECT z.symbol,z.generation,z.tick,z.bar_end,z.n,o.bar_end warning,o.payload
         FROM zone_state z JOIN symbols s ON s.code=z.symbol AND s.enabled=1

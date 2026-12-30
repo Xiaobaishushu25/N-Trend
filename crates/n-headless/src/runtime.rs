@@ -1,6 +1,9 @@
 mod outbox_dispatch;
 mod scan_queue;
-mod zone_execution;
+mod signal_hub;
+mod pattern_source;
+mod zone_source;
+pub use pattern_source::register_execution_signals;
 
 use crate::state::ServerContext;
 use chrono::{Local, Timelike};
@@ -229,43 +232,8 @@ fn market_checkpoint(last: &mut i64, at: i64) -> Option<i64> {
     }
 }
 
-struct SignalRegistrationTarget {
-    engine: Arc<n_core::trader::ExecutionEngine>,
-    definition: n_core::trader::strategy::StrategyDefinition,
-    created_at: Option<i64>,
-    registered: std::collections::HashSet<i64>,
-}
-
-impl SignalRegistrationTarget {
-    fn accepts(&self, symbol: &str, score: f64) -> bool {
-        self.definition
-            .accepts_source(n_core::trader::strategy::N_STRATEGY)
-            && self.definition.accepts_symbol(symbol)
-            && (score >= 2.5 || self.definition.uses_v3_clean())
-    }
-
-    fn needs(&self, id: i64, warning_ts: &str) -> bool {
-        !self.registered.contains(&id)
-            && self.created_at.is_none_or(|created| {
-                chrono::NaiveDateTime::parse_from_str(warning_ts, "%Y-%m-%d %H:%M:%S")
-                    .ok()
-                    .and_then(|d| d.and_local_timezone(Local).single())
-                    .is_some_and(|d| d.timestamp() >= created)
-            })
-    }
-}
-
-fn registered_event_ids(
-    conditions: Vec<n_core::trader::ConditionOrder>,
-    strategy_id: &str,
-) -> std::collections::HashSet<i64> {
-    conditions
-        .into_iter()
-        .filter(|c| c.origin.strategy_id == strategy_id)
-        .filter_map(|c| c.event_id)
-        .collect()
-}
-
+#[cfg(test)]
+use signal_hub::SignalRegistrationTarget;
 /// Owned by main until the server has finished shutting down. Never drop a
 /// Tokio Runtime directly inside an async context (its Drop would block).
 pub(crate) struct ExecutionPool(Option<tokio::runtime::Runtime>);
@@ -300,7 +268,7 @@ pub fn spawn_runtime_tasks(ctx: Arc<ServerContext>, close_scan_mode: CloseScanMo
     }
     let scan_wake = Arc::new(tokio::sync::Notify::new());
     scan_queue::spawn(ctx.clone(), scan_wake.clone(), close_scan_mode);
-    zone_execution::spawn(ctx.clone());
+    zone_source::spawn(ctx.clone());
     spawn_review_worker(ctx.clone());
     spawn_scheduler(ctx.clone());
     spawn_scan_maintenance(ctx.clone(), close_scan_mode);
@@ -371,11 +339,11 @@ fn spawn_chart_recovery_publisher(ctx: Arc<ServerContext>) {
 fn spawn_entry_factor_history(ctx: Arc<ServerContext>) {
     use n_core::analyze::model::Bar;
     use n_core::storage::repo;
-    use n_core::trader::{instances::DEFAULT_INSTANCE, strategy::N_STRATEGY};
+    use n_core::trader::instances::DEFAULT_INSTANCE;
     use std::collections::HashMap;
 
     tokio::spawn(async move {
-        let mut applied = HashMap::<String, Arc<Vec<Bar>>>::new();
+        let mut applied = HashMap::<String, std::sync::Weak<Vec<Bar>>>::new();
         let mut timer = tokio::time::interval(Duration::from_secs(15));
         timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
@@ -393,7 +361,7 @@ fn spawn_entry_factor_history(ctx: Arc<ServerContext>) {
                 continue;
             };
             let engine = &runtime.engine;
-            if engine.definition().await.strategy_id != N_STRATEGY {
+            if !engine.needs_pattern_comparison().await {
                 applied.clear();
                 continue;
             }
@@ -411,12 +379,12 @@ fn spawn_entry_factor_history(ctx: Arc<ServerContext>) {
                 };
                 if !applied
                     .get(&symbol.code)
-                    .is_some_and(|old| Arc::ptr_eq(old, &bars))
+                    .is_some_and(|old| old.ptr_eq(&Arc::downgrade(&bars)))
                 {
                     engine
                         .update_entry_factor_history(&symbol.code, &bars)
                         .await;
-                    applied.insert(symbol.code, bars);
+                    applied.insert(symbol.code, Arc::downgrade(&bars));
                 }
             }
         }
@@ -480,12 +448,9 @@ fn spawn_execution_contract_history(ctx: Arc<ServerContext>) {
             let mut history_due = BTreeSet::new();
             let mut five_minute = BTreeSet::new();
             for engine in engines {
-                history_due.extend(engine.p3_shadow_history_due(now).await);
-                let mut symbols = engine.p3_shadow_history_symbols().await;
-                symbols.extend(engine.p4_ak_history_symbols().await);
-                let ak = engine.target_ak_history_symbols().await;
-                five_minute.extend(ak.iter().cloned());
-                symbols.extend(ak);
+                let symbols = engine
+                    .collect_contract_history(now, &mut history_due, &mut five_minute)
+                    .await;
                 for symbol in symbols {
                     subscriptions
                         .entry(symbol)
@@ -497,8 +462,8 @@ fn spawn_execution_contract_history(ctx: Arc<ServerContext>) {
             retry_at.retain(|symbol, _| subscriptions.contains_key(symbol));
 
             for (symbol, watchers) in subscriptions {
-                let needs_ak = five_minute.contains(&symbol);
-                let bucket = now - now.rem_euclid(if needs_ak { 300 } else { 900 });
+                let fast_history = five_minute.contains(&symbol);
+                let bucket = now - now.rem_euclid(if fast_history { 300 } else { 900 });
                 let before_close = chrono::DateTime::from_timestamp(bucket - 1, 0)
                     .unwrap()
                     .with_timezone(&shanghai)
@@ -539,17 +504,7 @@ fn spawn_execution_contract_history(ctx: Arc<ServerContext>) {
                     .get(&symbol)
                     .map_or(&[][..], |(_, bars)| bars.as_slice());
                 for engine in watchers {
-                    if needs_ak {
-                        if let Err(error) = engine.on_target_ak_history(&symbol, bars).await {
-                            tracing::warn!(%symbol, %error, "S1 反向 5 分钟 K 线保护处理失败");
-                        }
-                    }
-                    if let Err(error) = engine.on_p3_shadow_history(&symbol, bars).await {
-                        tracing::warn!(%symbol, %error, "P3影子收盘行情保存失败");
-                    }
-                    if let Err(error) = engine.on_p4_ak_history(&symbol, bars).await {
-                        tracing::warn!(%symbol, %error, "P4反向K线保护处理失败");
-                    }
+                    engine.dispatch_contract_history(&symbol, bars, fast_history).await;
                 }
             }
         }
@@ -612,204 +567,6 @@ fn spawn_review_worker(ctx: Arc<ServerContext>) {
             tokio::time::sleep(Duration::from_millis(if busy { 100 } else { 5000 })).await;
         }
     });
-}
-
-pub async fn register_execution_signals(
-    ctx: &Arc<ServerContext>,
-    signals: &[n_core::storage::entities::pattern_events::Model],
-) {
-    // Covers both the periodic fallback and R4a delivery worker. It ensures
-    // both callers re-check persisted conditions before dispatching a signal.
-    let _registration_guard = ctx.execution_registration_lock.lock().await;
-    // Deduplication is per instance, never global across accounts.
-    let not_before =
-        match n_core::storage::repo::get_setting(&ctx.db, "execution_signal_not_before").await {
-            Ok(Some(value)) => match value.parse::<i64>() {
-                Ok(ts) => ts,
-                Err(_) => {
-                    tracing::error!("执行预警时间界限无效，停止注册新入场");
-                    return;
-                }
-            },
-            Ok(None) => 0,
-            Err(error) => {
-                tracing::error!("无法读取执行预警时间界限: {error}");
-                return;
-            }
-        };
-    let enabled = n_core::storage::repo::list_symbols(&ctx.db, true)
-        .await
-        .unwrap_or_default();
-    let engines = if let Some(manager) = ctx.instances.get() {
-        manager
-            .all()
-            .await
-            .into_iter()
-            .map(|r| {
-                let created = (r.definition.id != "default").then_some(r.definition.created_at);
-                (r.engine.clone(), created)
-            })
-            .collect::<Vec<_>>()
-    } else {
-        vec![(ctx.execution_engine.clone(), None)]
-    };
-    let mut targets = Vec::new();
-    for (engine, created_at) in engines {
-        if engine.paused().await {
-            continue;
-        }
-        let definition = engine.definition().await;
-        if definition.strategy_id == n_core::trader::key_zone::ID {
-            continue;
-        }
-        let registered =
-            registered_event_ids(engine.list_conditions().await, &definition.strategy_id);
-        targets.push(SignalRegistrationTarget {
-            engine,
-            definition,
-            created_at,
-            registered,
-        });
-    }
-    let signals = signals
-        .iter()
-        .filter(|s| {
-            n_core::trader::candidates::parse_time(&s.warning_ts).is_ok_and(|ts| ts >= not_before)
-                && matches!(s.direction.as_str(), "up" | "down")
-                && enabled.iter().any(|e| e.code == s.symbol)
-                && targets.iter().any(|t| {
-                    t.needs(s.id, &s.warning_ts)
-                        && t.accepts(&s.symbol, s.entry_score)
-                })
-        })
-        .collect::<Vec<_>>();
-    if signals.is_empty() {
-        return;
-    }
-    let tq = ctx.services.data_source.tq_client().await;
-    let codes = signals
-        .iter()
-        .map(|s| s.symbol.clone())
-        .collect::<std::collections::BTreeSet<_>>()
-        .into_iter()
-        .collect::<Vec<_>>();
-    let Ok(quotes) = tq.execution_quotes(&codes).await else {
-        return;
-    };
-    let mut signal_bars = std::collections::HashMap::new();
-    let mut raw_bars = std::collections::HashMap::new();
-    for code in &codes {
-        if let Ok(bars) = ctx.services.shared_bars_for(code, "15m").await {
-            signal_bars.insert(code.clone(), bars);
-        }
-        if let Ok(rows) = ctx.services.shared_raw_for(code).await {
-            raw_bars.insert(code.clone(), rows);
-        }
-    }
-    let matched_models = signals.iter().map(|s| (*s).clone()).collect::<Vec<_>>();
-    let quality_by_event = n_core::quality::store::display(&ctx.db, &matched_models).await;
-    for signal in signals {
-        let Some(bars) = signal_bars
-            .get(&signal.symbol)
-            .filter(|bars| !bars.is_empty())
-        else {
-            continue;
-        };
-        let Some(warning_time) = n_core::analyze::model::DT::from_bar_ts(&signal.warning_ts) else {
-            continue;
-        };
-        if bars.len() - bars.partition_point(|bar| bar.dt <= warning_time)
-            > n_core::analyze::outcome::PENDING_BARS
-        {
-            continue;
-        }
-        let Some(q) = quotes.get(&signal.symbol.to_uppercase()) else {
-            continue;
-        };
-        let actual = if q.underlying_symbol.is_empty() {
-            &q.instrument_id
-        } else {
-            q.underlying_symbol.rsplit('.').next().unwrap_or("")
-        };
-        if !n_core::trader::model::is_actual_futures_contract(actual)
-            || !(0..=15).contains(&(chrono::Utc::now().timestamp() - q.timestamp))
-        {
-            continue;
-        }
-        let warning_context = raw_bars.get(&signal.symbol).and_then(|raw| {
-            n_core::trader::candidates::warning_context(raw, &signal.warning_ts)
-                .ok()
-                .flatten()
-        });
-        let daily_trend = raw_bars
-            .get(&signal.symbol)
-            .and_then(|raw| n_core::trader::candidates::daily_trend(raw, &signal.warning_ts));
-        let s1_wick_ratio = n_core::analyze::model::DT::from_bar_ts(&signal.s1_ts)
-            .filter(|s1| *s1 < warning_time)
-            .and_then(|s1| bars.binary_search_by_key(&s1, |bar| bar.dt).ok())
-            .and_then(|i| {
-                n_core::trader::strategy::s1_target_wick_ratio(
-                    &bars[i],
-                    &signal.direction,
-                    signal.s1_price,
-                )
-            });
-        // 冻结在 S1 拐点可得的 15m ATR20（SMA(TR), rollover-aware），避免以后重算口径漂移。
-        let s1_atr20 = n_core::analyze::model::DT::from_bar_ts(&signal.s1_ts)
-            .filter(|s1| *s1 < warning_time)
-            .and_then(|s1| bars.binary_search_by_key(&s1, |bar| bar.dt).ok())
-            .and_then(|i| {
-                n_core::analyze::indicators::atr(bars, n_core::analyze::model::ATR_PERIOD)[i]
-            });
-        // 预警K线之前（不含预警K线）的 15m ATR20/ATR60；与 2026-12-20 复核脚本同口径。
-        let atr_ratio =
-            n_core::trader::candidates::atr_ratio_before_warning(bars, &signal.warning_ts);
-        let quality = quality_by_event.get(&signal.id);
-        let v3_clean = quality.and_then(|q| q.v3.as_ref().and_then(|v| v.v3_clean));
-        for target in &targets {
-            let engine = &target.engine;
-            if !target.needs(signal.id, &signal.warning_ts)
-                || engine.paused().await
-                || !target.accepts(&signal.symbol, signal.entry_score)
-            {
-                continue;
-            }
-            let mut payload = serde_json::to_value(signal).unwrap_or_default();
-            payload["s1_wick_ratio"] = serde_json::json!(s1_wick_ratio);
-            payload["s1_atr20"] = serde_json::json!(s1_atr20);
-            payload["atr_ratio"] = serde_json::json!(atr_ratio);
-            if let Some(v3) = v3_clean {
-                payload["v3_clean"] = serde_json::json!(v3);
-            }
-            if let Some(q) = quality {
-                payload["quality"] = serde_json::to_value(q).unwrap_or_default();
-            }
-            payload["source_evidence"] = payload.clone();
-            if let Some(trend) = &daily_trend {
-                if let Some(source) = payload["source_evidence"].as_object_mut() {
-                    source.insert(
-                        "daily_trend".into(),
-                        serde_json::to_value(trend).unwrap_or_default(),
-                    );
-                }
-            }
-            payload["registration_revision"] = serde_json::json!(target.definition.revision);
-            payload["instrument_id"] = serde_json::json!(actual);
-            payload["created_at_epoch"] = serde_json::json!(chrono::Utc::now().timestamp());
-            payload["tick_size"] = serde_json::json!(q.tick);
-            payload["multiplier"] = serde_json::json!(engine.broker_client().multiplier(actual));
-            payload["warning_context"] = serde_json::json!(warning_context);
-            if let Err(e) = engine
-                .dispatch(n_core::trader::strategy::StrategyEvent::Signal {
-                    source: n_core::trader::strategy::N_STRATEGY.into(),
-                    payload,
-                })
-                .await
-            {
-                tracing::warn!("预警 {} 注册交易任务失败: {e}", signal.id);
-            }
-        }
-    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -3583,24 +3340,31 @@ mod quote_delivery_tests {
             )
             .await
             .unwrap();
-        let conditions = engine.list_conditions().await;
-        let definition = engine.definition().await;
+        let (revision, policy, registered) = engine
+            .signal_target(n_core::trader::signals::SignalSource::Pattern)
+            .await
+            .unwrap();
         let first = SignalRegistrationTarget {
+            policy,
             engine: engine.clone(),
-            definition: definition.clone(),
+            revision,
             created_at: None,
-            registered: registered_event_ids(conditions.clone(), &definition.strategy_id),
+            registered,
         };
         let other = SignalRegistrationTarget {
+            policy: n_core::trader::signals::SignalPolicy::pattern(),
             engine: registration_engine(),
-            definition: Default::default(),
+            revision: Default::default(),
             created_at: None,
             registered: Default::default(),
         };
         assert!(!first.needs(42, "2026-10-27 10:00:00"));
         assert!(first.needs(43, "2026-10-27 10:00:00"));
         assert!(other.needs(42, "2026-10-27 10:00:00"));
-        assert!(registered_event_ids(conditions, "another_strategy").is_empty());
+        assert!(engine
+            .signal_target(n_core::trader::signals::SignalSource::Zone)
+            .await
+            .is_none());
     }
 
     #[test]
@@ -3613,8 +3377,9 @@ mod quote_delivery_tests {
                 .unwrap()
                 .timestamp();
         let target = SignalRegistrationTarget {
+            policy: n_core::trader::signals::SignalPolicy::pattern(),
             engine: registration_engine(),
-            definition: Default::default(),
+            revision: Default::default(),
             created_at: Some(created),
             registered: Default::default(),
         };

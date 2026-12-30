@@ -1,6 +1,7 @@
 //! Broker-independent, statically registered strategy extension points.
 use super::{model::ExecutionQuote, ExecutionConfig, ManagedPosition, PositionTier};
 use anyhow::{ensure, Result};
+use super::signals::*;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
@@ -64,17 +65,6 @@ impl StrategyDefinition {
 
     pub fn uses_n_entry(&self) -> bool {
         self.strategy_id == N_STRATEGY || self.is_p4_v5()
-    }
-
-    pub fn uses_bar_expiry(&self) -> bool {
-        self.uses_n_entry() || self.strategy_id == super::key_zone::ID
-    }
-    pub fn accepts_source(&self, source: &str) -> bool {
-        if self.strategy_id == super::key_zone::ID {
-            source == super::key_zone::ID
-        } else {
-            source == N_STRATEGY
-        }
     }
 
     pub fn uses_v3_clean(&self) -> bool {
@@ -273,6 +263,23 @@ impl EventStateScope {
 }
 
 pub trait Strategy: Send + Sync {
+    fn signal_policy(&self) -> SignalPolicy {
+        SignalPolicy::default()
+    }
+    fn on_signals(
+        &self,
+        batch: SignalBatch<'_>,
+        ctx: &SignalContext<'_>,
+        state: &mut Value,
+    ) -> Result<SignalDecision> {
+        let mut result = SignalDecision::default();
+        if let Some(event) = pattern_event(batch, ctx) {
+            if self.handles_event(&event) {
+                result.intents = self.on_event(&event, &ctx.account, state)?;
+            }
+        }
+        Ok(result)
+    }
     fn uses_history(&self) -> bool {
         false
     }
@@ -362,7 +369,62 @@ pub struct PartialExitUpdate {
     pub stop: f64,
     pub first_target_completed: bool,
 }
+#[derive(Clone, Copy)]
+pub enum S1Filter {
+    Disabled,
+    LargeSplit,
+    Fixed,
+    AboveRisk,
+}
+impl S1Filter {
+    pub(super) fn applies(
+        self,
+        d: &StrategyDefinition,
+        tier: PositionTier,
+        lots: i32,
+        distance: f64,
+        risk: f64,
+    ) -> bool {
+        match self {
+            Self::Disabled => false,
+            Self::LargeSplit => {
+                matches!(
+                    d.strategy_id.as_str(),
+                    N_STRATEGY | super::candidates::p4::ID
+                ) && tier == PositionTier::Large
+                    && lots >= 2
+                    && distance > risk + 1e-6
+            }
+            Self::Fixed => true,
+            Self::AboveRisk => distance > risk + 1e-6,
+        }
+    }
+}
 pub trait ExitPolicy: Send + Sync {
+    fn needs_contract_history(&self, _: &ManagedPosition, _: &Value) -> bool {
+        false
+    }
+    fn s1_filter(&self) -> S1Filter {
+        S1Filter::Disabled
+    }
+    fn history_rule(&self) -> Option<HistoryRule> {
+        None
+    }
+    fn profit_locked(&self, _: &ManagedPosition, _: f64, _: &Value) -> bool {
+        false
+    }
+    fn manages_initial_stop(&self) -> bool {
+        false
+    }
+    fn crossed_reason(
+        &self,
+        _: &ManagedPosition,
+        _: &ExecutionQuote,
+        _: &Value,
+        _: &Value,
+    ) -> Option<&'static str> {
+        None
+    }
     /// Called only after a confirmed fill. Pending conditions retain their original target.
     fn target_on_fill(&self, _position: &ManagedPosition, _plan: &EntryPlan) -> Option<f64> {
         None
@@ -403,6 +465,17 @@ const MAX_VARIANTS_PER_REVISION: usize = 4;
 struct SharedStrategy(Arc<dyn Strategy>);
 
 impl Strategy for SharedStrategy {
+    fn signal_policy(&self) -> SignalPolicy {
+        self.0.signal_policy()
+    }
+    fn on_signals(
+        &self,
+        batch: SignalBatch<'_>,
+        ctx: &SignalContext<'_>,
+        state: &mut Value,
+    ) -> Result<SignalDecision> {
+        self.0.on_signals(batch, ctx, state)
+    }
     fn uses_history(&self) -> bool {
         self.0.uses_history()
     }
@@ -489,7 +562,7 @@ impl Default for StrategyRegistry {
         super::candidates::p3::register(&mut r);
         super::candidates::p4::register(&mut r);
         super::b5::register(&mut r);
-        super::key_zone::register(&mut r);
+        super::t181::register(&mut r);
         r
     }
 }
@@ -587,14 +660,17 @@ impl StrategyRegistry {
                 }
             }
         }
-        self.shared_strategy(d)?;
+        ensure!(
+            self.shared_strategy(d)?.signal_policy().zone_lookback <= 64,
+            "信号窗口超过上限"
+        );
         self.exit(&d.exit_policy)?;
         self.sizing(&d.sizing_policy)?;
         super::candidates::validate_definition(d)?;
         super::candidates::p3::validate_definition(d)?;
         super::candidates::p4::validate_definition(d)?;
         super::b5::validate_definition(d)?;
-        super::key_zone::validate(d)?;
+        super::t181::validate(d)?;
         if let Ok(mut cache) = self.validated_cache.write() {
             if cache.len() >= MAX_REGISTRY_CACHE_ENTRIES {
                 cache.clear();
@@ -614,7 +690,7 @@ impl StrategyRegistry {
             .as_array()
             .cloned()
             .unwrap_or_default();
-        presets.push(super::key_zone::preset());
+        presets.push(super::t181::preset());
         presets.push(super::b5::preset());
         presets.push(super::candidates::p3::preset());
         presets.push(super::candidates::p4::preset());
@@ -633,6 +709,44 @@ struct NPatternStrategy {
     energy_only: bool,
 }
 impl Strategy for NPatternStrategy {
+    fn signal_policy(&self) -> SignalPolicy {
+        let mut p = SignalPolicy {
+            require_pattern_receipt: true,
+            max_wait_bars: Some(crate::analyze::outcome::PENDING_BARS),
+            compare_pattern: !self.energy_only,
+            ..SignalPolicy::pattern()
+        };
+        if self.energy_only {
+            p.pattern_filter = Some(|symbol, score| {
+                score >= 2.5 && crate::storage::energy_regime::BASKET.contains(&symbol)
+            });
+            p.order_tier = Some(|_, lots| {
+                ensure!(lots == 2, "P4 V5 高顺 B 仅允许两手计划");
+                Ok(PositionTier::Large)
+            });
+            p.trigger_filter = Some(|bars, ts, order| {
+                let bar = bars
+                    .iter()
+                    .find(|b| b.bar_end.as_str() < ts && b.snapshot.observed_at.as_str() < ts);
+                let (reason, values) = crate::storage::energy_regime::entry_filter(
+                    bar.map(Arc::as_ref),
+                    ts,
+                    &order.symbol,
+                    &order.direction,
+                );
+                ("energy_v2", reason, values)
+            });
+        } else {
+            p.order_tier = Some(|score, _| {
+                Ok(if score >= 3.5 {
+                    PositionTier::Large
+                } else {
+                    PositionTier::Small
+                })
+            });
+        }
+        p
+    }
     fn handles_event(&self, event: &StrategyEvent) -> bool {
         matches!(event,StrategyEvent::Signal{source,..} if source==N_STRATEGY)
     }
@@ -728,6 +842,9 @@ impl SizingPolicy for FixedSizing {
 }
 struct NExitPolicy;
 impl ExitPolicy for NExitPolicy {
+    fn s1_filter(&self) -> S1Filter {
+        S1Filter::LargeSplit
+    }
     fn on_partial_close(
         &self,
         p: &ManagedPosition,
