@@ -69,6 +69,29 @@ impl Services {
         ]
     }
 
+    // Only explicit offline datasets and individual contract codes use the
+    // file-backed series. A missing live head must never expose continuous bars.
+    pub(super) async fn actual_stamp(&self, symbol: &str) -> Result<Option<SeriesRevision>> {
+        if !symbol.ends_with('0') || symbol.chars().filter(char::is_ascii_digit).count() != 1 {
+            return Ok(None);
+        }
+        if let Some((contract, revision, _)) =
+            crate::storage::actual::head(&self.chart_db, symbol).await?
+        {
+            return Ok(Some(SeriesRevision {
+                revision: -revision,
+                changed_at: contract,
+            }));
+        }
+        if self.config.read().await.data_source.primary_source == "offline" {
+            return Ok(None);
+        }
+        Ok(Some(SeriesRevision {
+            revision: i64::MIN,
+            changed_at: String::new(),
+        }))
+    }
+
     pub async fn shared_bars_for(&self, symbol: &str, timeframe: &str) -> Result<Arc<Vec<Bar>>> {
         let tf = Timeframe::parse(timeframe).ok_or_else(|| anyhow!("不支持的级别 {timeframe}"))?;
         let timeframe = tf.as_str();
@@ -77,6 +100,59 @@ impl Services {
             .analysis_history
             .lock((symbol.to_owned(), timeframe.to_owned()))
             .await;
+        if let Some(series) = self.actual_stamp(symbol).await? {
+            let stamp = BarHistoryStamp {
+                series,
+                raw: None,
+                rollovers: 0,
+                visible: None,
+            };
+            if let Some((prev, rows)) = slot.as_ref() {
+                if *prev == stamp {
+                    return Ok(rows.clone());
+                }
+            }
+            let _read = self.history_reads.acquire().await?;
+            let rows = match tf {
+                Timeframe::M15 | Timeframe::M60 | Timeframe::M5 => {
+                    crate::storage::actual::feed(
+                        &self.chart_db,
+                        symbol,
+                        tf.minutes().unwrap(),
+                        false,
+                    )
+                    .await?
+                }
+                _ => aggregate(
+                    &crate::storage::actual::feed(&self.chart_db, symbol, 5, false).await?,
+                    tf,
+                ),
+            };
+            let mut bars: Vec<_> = rows.iter().filter_map(fetch_to_bar).collect();
+            if let Some((_, revision, first)) =
+                crate::storage::actual::head(&self.chart_db, symbol).await?
+            {
+                anyhow::ensure!(
+                    stamp.series.revision == -revision,
+                    "{symbol} 合约行情已更新，请重试"
+                );
+                if !first.is_empty() {
+                    let marker = if tf == Timeframe::M5 {
+                        (NaiveDateTime::parse_from_str(&first, "%Y-%m-%d %H:%M:%S")?
+                            - ChronoDuration::minutes(10))
+                        .to_string()
+                    } else {
+                        first
+                    };
+                    if let Some(bar) = bars.iter_mut().find(|b| bar_ts(b) >= marker) {
+                        bar.rollover = true;
+                    }
+                }
+            }
+            let bars = Arc::new(bars);
+            *slot = Some((stamp, bars.clone()));
+            return Ok(bars);
+        }
         if let Some((stamp, rows)) = slot.as_ref() {
             let current = market_series_boundary(&self.chart_db, symbol, timeframe).await?;
             if *stamp == BarHistoryStamp::new(current.versions, current.visible, stamp.uses_raw()) {
@@ -166,6 +242,18 @@ impl Services {
             .raw_history
             .lock((symbol.to_owned(), "5m".into()))
             .await;
+        if let Some(stamp) = self.actual_stamp(symbol).await? {
+            if let Some((prev, rows)) = slot.as_ref() {
+                if *prev == stamp {
+                    return Ok(rows.clone());
+                }
+            }
+            let _read = self.history_reads.acquire().await?;
+            let rows =
+                Arc::new(crate::storage::actual::feed(&self.chart_db, symbol, 5, false).await?);
+            *slot = Some((stamp, rows.clone()));
+            return Ok(rows);
+        }
         if let Some((stamp, rows)) = slot.as_ref() {
             if *stamp
                 == market_series_revisions(&self.chart_db, symbol, "5m")

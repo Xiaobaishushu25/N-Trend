@@ -27,13 +27,26 @@ fn row(kind: &str) -> Routed {
         age: 0,
     }
 }
+#[test]
+fn zone_stop_and_calendar_rules_belong_to_the_strategy() {
+    let registry = crate::trader::strategy::StrategyRegistry::default();
+    let mut d = key_zone::definition();
+    assert_eq!(d.parameters["flat_before_weekend"], false);
+    assert_eq!(d.parameters["flat_before_holiday"], false);
+    registry.validate(&d).unwrap();
+    d.parameters = json!({"flat_before_weekend": "false"});
+    assert!(registry.validate(&d).is_err());
+}
+
 async fn setup(counter: &Counter) -> (ExecutionEngine, Arc<ReplayClock>, String) {
     let clock = Arc::new(ReplayClock::new(candidates::parse_time(TS).unwrap() + 1));
     let e = counter
         .engine(ExecutionMode::FullAuto, 3)
         .with_clock(clock.clone());
     e.bind("test", "test").await.unwrap();
-    let cfg = e.get_config().await;
+    let mut cfg = e.get_config().await;
+    // An N-pattern filter saved by a previous strategy must not affect zones.
+    cfg.strategy_options.min_entry_risk_ticks = 100;
     let rev = e.definition().await.revision;
     e.pause(false).await.unwrap();
     assert!(e

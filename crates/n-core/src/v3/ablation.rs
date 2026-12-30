@@ -625,7 +625,7 @@ pub fn evaluate_research_with_holidays(
     };
     if !(rules.disable_admission_for_fixed_policy && ex.policy != Policy::ActualTier)
         && (ev.setup_features.setup_quality < 2.5
-            || ev.risk / ev.tick_size + 1e-6 < config.min_entry_risk_ticks as f64)
+            || ev.risk / ev.tick_size + 1e-6 < config.strategy_options.min_entry_risk_ticks as f64)
     {
         state.e.status = "filtered".into();
         return ResultRow {

@@ -233,6 +233,23 @@ impl TqBridgeClient {
         }
     }
 
+    pub async fn contract_page(
+        &self,
+        s: &str,
+        contract: &str,
+        tail: bool,
+        before: Option<&str>,
+    ) -> anyhow::Result<crate::storage::actual::Page> {
+        Ok(self.http.get(format!("{}/api/actual", self.base_url))
+            .query(&[
+                ("symbol", s),
+                ("contract", contract),
+                ("tail", if tail { "1" } else { "0" }),
+                ("before", before.unwrap_or("")),
+            ])
+            .send().await?.error_for_status()?.json().await?)
+    }
+
     pub fn with_port(port: u16) -> Self {
         Self::new(&format!("http://127.0.0.1:{port}"))
     }

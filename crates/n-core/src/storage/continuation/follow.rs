@@ -536,6 +536,7 @@ async fn link_instances(
 }
 
 async fn advance(
+    db: &DatabaseConnection,
     w: &Warning,
     f: &mut ContinuationFollow,
     data: &HybridDataSource,
@@ -573,7 +574,7 @@ async fn advance(
                 if !cache.contains_key(&sym) {
                     let bars = tokio::time::timeout(
                         Duration::from_secs(5),
-                        data.fetch_tq_minute(&sym, "5m", 240),
+                        crate::storage::actual::contract_tail(db, data, &sym),
                     )
                     .await;
                     let rows = match bars {
@@ -657,7 +658,7 @@ pub async fn refresh(
     let mut cache = HashMap::new();
     for (w, mut f, prior, linked) in pending {
         let outcome = match linked {
-            Ok(()) => advance(&w, &mut f, data, now, &mut cache).await,
+            Ok(()) => advance(db, &w, &mut f, data, now, &mut cache).await,
             Err(error) => Err(error),
         };
         let next = match outcome {

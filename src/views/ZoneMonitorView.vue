@@ -36,9 +36,19 @@ const events = computed(() => snapshot.value?.events ?? [])
 const event = computed(() => events.value.find(e => e.bar_end === at.value))
 const end = computed(() => event.value?.bar_end || snapshot.value?.bar_end || '')
 const reaction = computed(() => event.value?.observation ?? snapshot.value?.latest)
-const rows = computed(() => snapshot.value?.rows.filter(r => r.ts <= end.value) ?? [])
+const mode = ref<'smart'|'actual'|'continuous'>('smart')
+ const rows = computed(() => {
+   const s = snapshot.value
+   if (!s) return []
+   const actual = s.rows.filter(r => r.ts <= end.value)
+   if (!s.continuous || mode.value === 'actual') return actual
+   if (mode.value === 'continuous') return s.continuous.filter(r => r.ts <= end.value)
+   if (!actual.length) return []
+   const left = s.continuous.filter(r => r.ts < actual[0].ts)
+   return left.length ? [...left, {...actual[0], rollover:true}, ...actual.slice(1)] : actual
+ })
 const chartReady = computed(() => rows.value.length && rows.value[rows.value.length-1].ts === end.value)
-const layer = computed(() => snapshot.value && chartReady.value
+const layer = computed(() => snapshot.value && chartReady.value && mode.value !== "continuous"
   ? zoneLayer(snapshot.value, end.value, rows.value[0].ts) : undefined)
 const stamp = (ts?: string | null) => ts?.slice(5, 16) || '—'
 let timer: ReturnType<typeof setTimeout> | undefined
@@ -62,7 +72,7 @@ async function refresh(force = false) {
       detail.value = undefined
       lastKey = ''
     } else {
-      const key = [item.symbol, item.generation, item.state, next.version].join('/')
+      const key = [item.symbol, item.generation, item.input_revision, item.state, next.version].join('/')
       if (force || key !== lastKey) {
         const data = await api.getZoneSnapshot(item.symbol)
         if (!active || item.symbol !== symbol.value) return
@@ -133,6 +143,12 @@ onBeforeUnmount(() => {
       <section v-if="selected">
         <div class="headline">
           <h2>{{ symbol }}</h2>
+           <select v-if="snapshot?.contract" v-model="mode" aria-label="行情视图">
+             <option value="smart">智能连续</option>
+             <option value="actual">实际合约</option>
+             <option value="continuous">主连历史</option>
+           </select>
+           <span v-if="snapshot?.contract">{{ snapshot.contract }} · 主力首根 {{ stamp(snapshot.first_main) }} · 最小跳动 {{ snapshot.tick }}</span>
           <span>{{ event ? '历史快照' : states[selected.state] + ' · ' + selected.n + ' 根' }}</span>
           <span>{{ event ? '事件截点' : '分析截至' }} {{ end || '—' }}</span>
           <button v-if="event" @click="inspect()">回到最新</button>
@@ -140,12 +156,13 @@ onBeforeUnmount(() => {
         <div v-if="selected.error" class="notice">{{ selected.error }} · {{ selected.retry_s }} 秒后可重试</div>
         <div v-if="!event && snapshot && !snapshot.caught_up" class="notice">尚未追平 · 库内最新收线 {{ snapshot.latest_closed || '未知' }}</div>
         <div class="plot">
-          <KLineChart v-if="layer" :key="symbol" :symbol="symbol" timeframe="15m"
+          <KLineChart v-if="chartReady" :key="symbol+mode" :symbol="symbol" timeframe="15m"
             :rows="rows" :signals="[]" :zone-layer="layer" :focus-ts="end" :focus-key="symbol+end" />
-          <p v-else>{{ busy ? '正在读取收线数据…' : event ? '该事件超出最近 600 根范围' : '暂无匹配的已收线行情，等待分析更新' }}</p>
+          <p v-else>{{ busy ? '正在读取收线数据…' : event ? '当前视图未覆盖该事件' : '暂无匹配的已收线行情，等待分析更新' }}</p>
         </div>
         <div class="foot">
-          <span>浅色为外沿，深色为核心，虚线为已收破区域</span>
+          <span v-if="mode === 'continuous'">主连仅供观察，已隐藏区域。右侧分析基于实际合约。</span>
+           <span v-else>实际合约从 {{ stamp(snapshot?.rows[0]?.ts) }} 开始{{ mode === 'smart' ? ' · 更早部分为主连历史' : '' }} · 虚线区域已收破</span>
           <span>{{ monitor?.version }} · 累计失败 {{ selected.failures }} 次</span>
         </div>
       </section>

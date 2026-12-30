@@ -112,7 +112,6 @@ fn plan(id: &str) -> EntryPlan {
 fn config() -> ExecutionConfig {
     ExecutionConfig {
         mode: ExecutionMode::FullAuto,
-        min_entry_risk_ticks: 0,
         ..Default::default()
     }
 }
@@ -744,7 +743,7 @@ async fn global_fee_profile_updates_candidate_instances_only() {
     let dir = migrate_default(&root).unwrap();
     let registry = Arc::new(StrategyRegistry::default());
     let cfg = ExecutionConfig {
-        min_entry_risk_ticks: 10,
+        strategy_options: crate::trader::strategy::StrategyOptions { min_entry_risk_ticks: 10 },
         ..config()
     };
     let e = Arc::new(ExecutionEngine::with_config_path(

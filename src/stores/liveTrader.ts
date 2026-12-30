@@ -105,7 +105,7 @@ function buildCombinedPositions<M extends LiveManagedPosition | OverviewManagedP
     const verifiedMult = bp.volume_multiple != null && Number.isFinite(bp.volume_multiple) && bp.volume_multiple > 0
       ? bp.volume_multiple
       : undefined
-    const mult = verifiedMult ?? DEFAULT_MULTIPLIERS[getSymbolPrefix(inst)]
+    const mult = verifiedMult ?? DEFAULT_MULTIPLIERS[inst.toUpperCase()] ?? DEFAULT_MULTIPLIERS[getSymbolPrefix(inst)]
     const avgPrice = mult && bp.position > 0 && bp.open_cost > 0 ? bp.open_cost / (bp.position * mult) : 0
     // Never substitute a continuous/main contract for the actual held contract.
     const pq = params.positionQuotes[bp.instrument_id.trim().toUpperCase()]
@@ -695,7 +695,7 @@ export const useLiveTraderStore = defineStore('liveTrader', {
         if (h.realized_pnl_amount != null && !Number.isNaN(h.realized_pnl_amount) && h.realized_pnl_amount !== 0) {
           return sum + h.realized_pnl_amount
         }
-        const mult = DEFAULT_MULTIPLIERS[getSymbolPrefix(h.instrument_id || h.symbol)] ?? 10
+        const mult = DEFAULT_MULTIPLIERS[(h.instrument_id || h.symbol).toUpperCase()] ?? DEFAULT_MULTIPLIERS[getSymbolPrefix(h.instrument_id || h.symbol)] ?? Number.NaN
         return sum + (h.realized_pnl_pts || 0) * mult * (h.volume || 1)
       }, 0)
     },

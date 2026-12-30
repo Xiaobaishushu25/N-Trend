@@ -116,6 +116,11 @@ async fn process(
     if !enabled || !expected_5m_close(&job.symbol, bar) {
         return Ok(Next::Skipped);
     }
+    if let Some((_, _, first)) = n_core::storage::actual::head(&ctx.db, &job.symbol).await? {
+        if !first.is_empty() && job.bar_end < first {
+            return Ok(Next::Skipped);
+        }
+    }
     let now = Local::now();
     let due = symbol_scan_due_at(&job.symbol, bar);
     let repair_at = now.timestamp() + (due - now.naive_local()).num_seconds().max(0);

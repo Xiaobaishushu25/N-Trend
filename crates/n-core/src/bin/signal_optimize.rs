@@ -122,7 +122,7 @@ fn main() -> Result<()> {
     let mut candidates = 0;
     for ev in signals {
         if ev.setup_features.setup_quality < 2.5
-            || ev.risk / ev.tick_size + 1e-6 < input.execution_config.min_entry_risk_ticks as f64
+            || ev.risk / ev.tick_size + 1e-6 < input.execution_config.strategy_options.min_entry_risk_ticks as f64
         {
             continue;
         }

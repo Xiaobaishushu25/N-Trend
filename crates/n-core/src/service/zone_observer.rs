@@ -71,7 +71,9 @@ impl Services {
                     Err(e) => {
                         tracing::warn!(%symbol,"zone observation deferred: {e:#}");
                         let msg = format!("{e:#}");
-                        r.error = Some(if msg.contains("incomplete 15m") {
+                        r.error = Some(if msg.contains("actual history pending") {
+                            "等待实际合约映射与分钟历史"
+                        } else if msg.contains("incomplete 15m") {
                             "收线不完整"
                         } else if msg.contains("stale zone") {
                             "行情或游标已变更"
@@ -127,7 +129,7 @@ impl Services {
                 });
                 json!({
                     "symbol": p.symbol, "state": state, "n": p.n, "bar_end": p.end,
-                    "generation": p.generation, "elapsed_ms": elapsed,
+                    "generation": p.generation, "input_revision": p.revision, "elapsed_ms": elapsed,
                     "failures": run.map_or(0, |r|r.failures), "error": run.and_then(|r|r.error),
                     "retry_s": retry
                 })
@@ -158,12 +160,21 @@ impl Services {
     }
 
     async fn zone_batch(&self, symbol: &str, tick: f64, revision: i64) -> Result<Option<bool>> {
-        let bars = self.shared_bars_for(symbol, "15m").await?;
+        let bars = if revision < 0 {
+            crate::storage::actual::history(&self.chart_db, symbol).await?
+        } else {
+            // Offline fixtures can supply their own contract-local bars.
+            anyhow::ensure!(
+                cfg!(test) && self.config.read().await.data_source.primary_source == "offline",
+                "actual history pending: {symbol}"
+            );
+            self.shared_bars_for(symbol, "15m").await?
+        };
         let Some(last) = bars.last() else {
             return Ok(None);
         };
         let end = last.dt.to_bar_ts();
-        if !self.closed_scan_inputs_ready(symbol, &end).await? {
+        if revision >= 0 && !self.closed_scan_inputs_ready(symbol, &end).await? {
             return Err(anyhow!("incomplete 15m zone input {symbol}/{end}"));
         }
         let snapshot = SharedSnapshot::closed(symbol, tick, bars);
@@ -185,6 +196,49 @@ mod tests {
     use super::*;
     use sea_orm::{ConnectionTrait, TransactionTrait};
 
+    #[tokio::test]
+    #[ignore = "requires a local PP2705 bridge capture through 2026-12-30"]
+    async fn actual_contract_pp_capture() -> Result<()> {
+        let path = std::env::temp_dir().join(format!("actual-zone-{}.db", uuid::Uuid::new_v4()));
+        let db = crate::storage::connect(&path).await?;
+        let mut cfg = Config::default();
+        cfg.data_source.primary_source = "offline".into();
+        let svc = Services::new(db.clone(), cfg, path.with_extension("json")).await?;
+        svc.seed_symbols("PP0").await?;
+        let pages: Vec<crate::storage::actual::Page> =
+            serde_json::from_slice(&std::fs::read(std::env::var("PP_CAPTURE")?)?)?;
+        for (i, page) in pages.iter().enumerate() {
+            crate::storage::actual::store(&db, "PP0", page, i > 0).await?;
+        }
+        let (s, t, r) = svc.zone_work().await?.pop().unwrap();
+        assert!(r < 0);
+        for _ in 0..8 {
+            if svc.observe_zone(&s, t, r).await? {
+                break;
+            }
+        }
+        let v = zone::snapshot(&db, &s, true).await?.unwrap();
+        assert_eq!(v["contract"], "DCE.pp2705");
+        assert_eq!(v["first_main"], "2026-12-22 21:15:00");
+        assert_eq!(v["origin"], "2026-11-24 21:15:00");
+        assert_eq!(v["caught_up"], true);
+        assert_eq!(v["latest"]["n"], 598);
+        let bar = v["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|b| b["ts"] == "2026-12-24 21:15:00")
+            .unwrap();
+        assert_eq!(bar["open"], 8648.);
+        assert_eq!(bar["close"], 8608.);
+        assert!(zone::execution_tail(&db, 2)
+            .await?
+            .iter()
+            .all(|r| r.3.warning_ts.as_str() >= "2026-12-22 21:15:00"));
+        db.close().await?;
+        let _ = std::fs::remove_file(path);
+        Ok(())
+    }
     #[tokio::test]
     async fn zone_service_atomic_recovery() -> Result<()> {
         let path = std::env::temp_dir().join(format!("zones-{}.db", uuid::Uuid::new_v4()));

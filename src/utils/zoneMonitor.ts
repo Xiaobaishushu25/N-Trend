@@ -5,6 +5,7 @@ import { researchChartTime } from './researchBoxes'
 export const states = { ready: '已追平', warmup: '预热中', running: '计算中', queued: '排队中', retry: '待重试', empty: '无行情' }
 export const health = { online: '运行中', waiting: '等待启动', stalled: '心跳超时', error: '调度异常' }
 export interface Progress {
+  input_revision?: number
   symbol: string
   state: keyof typeof states
   n: number
@@ -30,6 +31,9 @@ interface Reaction {
   conflict?: boolean
 }
 export interface ZoneSnapshot {
+  continuous?: KlineRow[]
+  contract?: string
+  first_main?: string
   rows: KlineRow[]
   generation: number
   symbol: string

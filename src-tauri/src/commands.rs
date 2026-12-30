@@ -1342,6 +1342,11 @@ pub async fn update_server_settings(
 }
 
 #[tauri::command]
+pub async fn instrument_specs(state: State<'_, Arc<AppState>>, action: String) -> Result<Value, String> {
+    state.api.instrument_specs(&action).await.map_err(|e| e.message)
+}
+
+#[tauri::command]
 pub async fn get_fee_schedule(state: State<'_, Arc<AppState>>) -> Result<Value, String> {
     state.api.get_fee_schedule().await.map_err(|e| e.message)
 }

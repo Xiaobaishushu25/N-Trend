@@ -158,7 +158,7 @@ async fn build(db: &DatabaseConnection, day: NaiveDate) -> Result<Baseline> {
     let times = grid(day);
     let mut basket = vec![Some(0.); times.len()];
     for s in BASKET {
-        let rows=db.query_all(sql("SELECT ts,open,close FROM klines WHERE symbol=? AND timeframe='15m' AND ts BETWEEN ? AND ? ORDER BY ts",
+        let rows=db.query_all(sql("SELECT ts,open,close FROM strategy_klines WHERE symbol=? AND timeframe='15m' AND ts BETWEEN ? AND ? ORDER BY ts",
             vec![s.into(),times[0].0.as_str().into(),times.last().unwrap().0.as_str().into()])).await?;
         let mut prices = HashMap::new();
         for r in rows {

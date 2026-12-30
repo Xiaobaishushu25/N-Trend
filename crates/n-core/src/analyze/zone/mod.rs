@@ -16,7 +16,7 @@ use std::io::{Read, Write};
 #[cfg(test)]
 use std::time::Instant;
 
-pub const VERSION: &str = "T1.9.0-eng.1";
+pub const VERSION: &str = "T1.9.1-actual-1m";
 const CHUNK: usize = 128;
 const MAX_JSON: usize = 8 * 1024 * 1024;
 

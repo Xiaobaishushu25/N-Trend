@@ -108,7 +108,7 @@ async fn prices(db: &DatabaseConnection, warning: &str) -> Result<Series> {
         .enumerate()
         .map(|(i, s)| {
             format!(
-                "SELECT * FROM (SELECT {i} AS component,symbol,ts,open,close FROM klines
+                "SELECT * FROM (SELECT {i} AS component,symbol,ts,open,close FROM strategy_klines
          WHERE symbol='{s}' AND timeframe='15m' AND ts<?1 ORDER BY ts DESC LIMIT 64)"
             )
         })
@@ -326,9 +326,9 @@ async fn complete_basket(db: &DatabaseConnection, end: NaiveDateTime) -> Result<
         .query_one(Statement::from_sql_and_values(
             DbBackend::Sqlite,
             "SELECT
-                (SELECT count(*) FROM klines WHERE symbol IN (?1,?2,?3,?4,?5,?6,?7,?8)
+                (SELECT count(*) FROM strategy_klines WHERE symbol IN (?1,?2,?3,?4,?5,?6,?7,?8)
                     AND timeframe='15m' AND ts=?9) +
-                (SELECT count(*) FROM klines WHERE symbol IN (?1,?2,?3,?4,?5,?6,?7,?8)
+                (SELECT count(*) FROM strategy_klines WHERE symbol IN (?1,?2,?3,?4,?5,?6,?7,?8)
                     AND timeframe='5m' AND source='raw' AND ts IN (?10,?11,?12)) AS n",
             args,
         ))

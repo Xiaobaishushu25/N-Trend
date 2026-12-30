@@ -715,7 +715,7 @@ fn main() -> Result<()> {
                 && context_pass(def.filter, &ev, &contexts[&ev.symbol], guard, mult)
                 && breadth_pass(def.breadth_filter, &ev, &contexts[&ev.symbol]);
             let mut cfg = input.execution_config.clone();
-            cfg.min_entry_risk_ticks = def.min_risk_ticks;
+            cfg.strategy_options.min_entry_risk_ticks = def.min_risk_ticks;
             for slip in [0., 1., 2.] {
                 let result = if !pass {
                     ResultRow {

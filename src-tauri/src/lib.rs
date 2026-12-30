@@ -286,6 +286,7 @@ pub fn run() {
             commands::set_timeframes,
             commands::get_server_settings,
             commands::update_server_settings,
+            commands::instrument_specs,
             commands::get_fee_schedule,
             commands::update_fee_schedule,
             commands::get_holiday_calendar,

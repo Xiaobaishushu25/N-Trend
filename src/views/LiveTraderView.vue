@@ -2805,7 +2805,7 @@ async function handleOverviewJumpInstance(instanceId: string) {
               <!-- 底部博弈关键指标: 仅针对真正的升级前归档历史记录展示 -->
               <pre v-if="rec.signal_evidence?.origin === 'pre-v3-archive'" style="white-space:pre-wrap;font-size:11px;max-height:180px;overflow:auto">原始信号依据（升级前归档）{{ JSON.stringify(rec.signal_evidence.signal, null, 2) }}</pre>
               <div class="hist-meta">
-                <span>合约乘数 {{ getSymbolMultiplier(rec.instrument_id) }} 元/点</span>
+                <span>合约乘数 {{ getSymbolMultiplier(rec.instrument_id) || "待核验" }} 元/点</span>
                 <span>持仓 {{ rec.bars_held }} 根K线</span>
                 <span class="mfe-tag">最大有利 MFE +{{ rec.max_mfe_r.toFixed(2) }}R</span>
                 <span class="mae-tag">最大不利 MAE {{ rec.max_mae_r.toFixed(2) }}R</span>

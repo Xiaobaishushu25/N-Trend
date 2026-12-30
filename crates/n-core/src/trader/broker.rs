@@ -39,7 +39,7 @@ impl BrokerClient {
         match self {
             Self::Replay(p) => p.multiplier(instrument),
             Self::Disabled(_) => 0.0,
-            Self::Ctp(_) => crate::precision::effective_multiplier(instrument, ""),
+            Self::Ctp(c) => c.contract_multiple(instrument).unwrap_or_else(|| crate::precision::effective_multiplier(instrument, "")),
             Self::Paper(p) => p
                 .config
                 .contracts

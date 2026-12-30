@@ -490,6 +490,18 @@ function presetKey(p: { id?: string; definition: { strategy_id: string; code_ver
   return p.definition.strategy_id
 }
 
+function zoneExitToggle(key: 'flat_before_weekend' | 'flat_before_holiday') {
+  // Saved null parameters are the original strategy with both exits enabled.
+  const read = () => JSON.parse(parameters.value) ?? { flat_before_weekend: true, flat_before_holiday: true }
+  return computed({
+    get: () => read()[key] === true,
+    set: (enabled: boolean) => {
+      parameters.value = JSON.stringify({ ...read(), [key]: enabled }, null, 2)
+    },
+  })
+}
+const zoneWeekendExit = zoneExitToggle('flat_before_weekend')
+const zoneHolidayExit = zoneExitToggle('flat_before_holiday')
 const isZone = computed(() => strategy.value?.strategy_id === 'key_zone')
 const editing = ref({ id: '', revision: '' })
 function selectStrategy(id: string) {
@@ -517,7 +529,7 @@ function applyPreset(id: string) {
   if (isZone.value) {
     if (config.value) Object.assign(config.value, {
       mode: config.value.mode === 'MonitorOnly' ? 'MonitorOnly' : 'SemiAuto',
-      default_large_volume: 1, default_small_volume: 1, filter_long_s1_wick: false,
+      default_large_volume: 1, default_small_volume: 1, min_entry_risk_ticks: 0, filter_long_s1_wick: false,
     })
     return
   }
@@ -530,7 +542,7 @@ function applyPreset(id: string) {
     }
     return
   }
-  if (config.value) Object.assign(config.value, { min_entry_risk_ticks: 10, default_large_volume: 1, default_small_volume: 1, entry_offset_ticks: 0, exit_offset_ticks: 0, max_chase_ticks: 0, entry_wait_seconds: 3, order_wait_seconds: 3 })
+  if (config.value) Object.assign(config.value, { min_entry_risk_ticks: 0, default_large_volume: 1, default_small_volume: 1, entry_offset_ticks: 0, exit_offset_ticks: 0, max_chase_ticks: 0, entry_wait_seconds: 3, order_wait_seconds: 3 })
 }
 
 const hasFeeProfile = computed(() => {
@@ -778,7 +790,7 @@ async function create() {
       account.config = { initial_balance: balance.value, contracts: mapping }
     }
     const preset = presets.value.find(p => presetKey(p) === createPreset.value || p.definition.strategy_id === createPreset.value)
-    const candidateConfig: ExecutionConfig = { mode: 'SemiAuto', max_risk_percent: 1, daily_loss_limit_r: 3, default_large_volume: 1, default_small_volume: 1, order_wait_seconds: 3, entry_offset_ticks: 0, exit_offset_ticks: 0, max_chase_ticks: 0, entry_wait_seconds: 3, max_exit_slippage_ticks: 0, min_entry_risk_ticks: 10, quote_source: 'ctp' }
+    const candidateConfig: ExecutionConfig = { mode: 'SemiAuto', max_risk_percent: 1, daily_loss_limit_r: 3, default_large_volume: 1, default_small_volume: 1, order_wait_seconds: 3, entry_offset_ticks: 0, exit_offset_ticks: 0, max_chase_ticks: 0, entry_wait_seconds: 3, max_exit_slippage_ticks: 0, min_entry_risk_ticks: 0, quote_source: 'ctp' }
     if (creatingSimnow) dialogStatus.value = '正在创建暂停实例，并等待柜台验证账号、密码和认证码…'
     const result = await api.traderInstanceRequest<{ instance_id: string }>('create', undefined, { name: name.value, ...(creatingSimnow ? { simnow: { ...simnow.value } } : { account }), copy_from: copyFrom.value,
       ...(preset ? { strategy: preset.definition, ...(preset.definition.strategy_id === 'n_p4_v1' && preset.definition.code_version === '5' ? { copy_from: 'default' } : { config: candidateConfig }) } : {}) })
@@ -1674,12 +1686,12 @@ watch(
                   <option v-for="p in presets" :key="presetKey(p)" :value="presetKey(p)">{{ p.label }}</option>
                 </select>
               </div>
-              <p v-if="createPreset === 'key_zone'" class="field-hint">T1.8.1 固定一手，结构保护，默认半自动，最小风险 10 tick。</p>
+              <p v-if="createPreset === 'key_zone'" class="field-hint">T1.8.1 固定一手，默认半自动。按结构设置止损，默认允许跨周末和节假日持仓。</p>
               <p v-else-if="createPreset === 'n_p4_v1' && presets.some(p => p.definition.strategy_id === 'n_p4_v1' && p.definition.code_version === '5')" class="field-hint">P4 V5 高顺 B 固定两手。仅能化八品种，首次触价检查 ER23 和同行方向。1R 平一手，余仓保本追踪。其余执行配置沿用默认实例。</p>
               <p v-else-if="createPreset === 'n_p4_v3' || createPreset === 'n_p4_v1'" class="field-hint">P4 V3 固定一手，默认风险预算 600 元。到原生 S1 全平，+1R 前的首根完整反向 15m K 可收紧一次止损。</p>
               <p v-else-if="createPreset === 'n_p3_v1'" class="field-hint">P3 V6 按 600 元含成本预算最多开一手。沿用 V5 准入，符合开盘快速到价条件时转入 5 分钟 AK 保护。</p>
               <p v-else-if="createPreset === 'n_p2_v2'" class="field-hint">P2 V2 准入门槛评分为 2.5（原版 P2 为 3.0），其余固定一手、10 tick 最小风险与 ATR 过滤规则保持一致。</p>
-              <p v-else-if="createPreset" class="field-hint">候选策略使用固定一手、10 tick 最小风险和半自动模式。创建后请核对费用与日历；六品种 B5 固定交易 EG、PP、PVC、JD、SR、CJ。</p>
+              <p v-else-if="createPreset" class="field-hint">默认半自动，最小止损距离与休市前平仓由所选策略决定。创建后请核对费用与日历；六品种 B5 固定交易 EG、PP、PVC、JD、SR、CJ。</p>
 
               <div class="form-row">
                 <label class="form-label">账户类型</label>
@@ -1849,7 +1861,7 @@ watch(
                   <select v-model="strategy.code_version" class="form-select" @change="onStrategyVersionChanged">
                     <option v-for="s in trader.instanceCatalog?.modules.strategies.filter(s => s.id === strategy?.strategy_id)" :key="s.version" :value="s.version">{{ s.version }}</option>
                   </select>
-                  <span v-if="isZone" class="field-hint">固定一手，后两根 15 分钟线有效。1R 后按结构保护，周末及节前提前平仓。保留账户风控。</span>
+                  <span v-if="isZone" class="field-hint">固定一手，后两根 15 分钟线有效。1R 后按结构保护。休市前撤销待开仓单，已有持仓按下方设置处理。</span>
                   <span v-else-if="isP4V5" class="field-hint">高顺 B 只接收能化八品种，评分 ≥ 2.5，首次触价检查高 ER 和同行方向。固定两手，不按评分分档。套用时复制默认实例配置，保留本实例模式和行情源。</span>
                   <span v-else-if="isP4V4" class="field-hint">P4 V4（开发中）：V3 基础 + ATR20/ATR60 扩张态门槛；0=仅记录，&gt;0 拦截低于门槛的信号。</span>
                   <span v-else-if="isP4V3" class="field-hint">P4 V3：原生 S1 全平与首根反向 K 保护。</span>
@@ -1886,8 +1898,13 @@ watch(
                   <input v-model.number="config.default_small_volume" type="number" min="1" class="form-input" :disabled="isBudgeted" required>
                 </div>
 
-                <div class="form-row">
-                  <label class="form-label">最小入场风险 (tick)</label>
+                <div v-if="isZone" class="form-row full-width">
+                  <label class="form-label"><input v-model="zoneWeekendExit" type="checkbox"> 周末前平仓</label>
+                  <label class="form-label"><input v-model="zoneHolidayExit" type="checkbox"> 节假日前平仓</label>
+                  <span class="field-hint">仅对新策略版本生效。已有条件单和持仓沿用各自冻结的设置。</span>
+                </div>
+                <div v-if="strategy.strategy_id === 'n_pattern'" class="form-row">
+                  <label class="form-label">N 字形最小止损距离（跳，0 为不限）</label>
                   <input v-model.number="config.min_entry_risk_ticks" type="number" min="0" class="form-input" :disabled="isBudgeted" required>
                 </div>
 

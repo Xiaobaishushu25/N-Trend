@@ -3,6 +3,7 @@ pub mod admin;
 pub mod annotations;
 pub mod devices;
 pub mod fee_schedule;
+pub mod instrument_specs;
 pub mod holiday_calendar;
 pub mod instances;
 pub mod integrity;
@@ -248,6 +249,9 @@ pub fn build_router(ctx: Arc<ServerContext>) -> Router {
             post(trader::emergency_close_all),
         )
         .route("/trader/history", get(trader::get_trade_history))
+        .route("/instrument-specs", get(instrument_specs::get))
+        .route("/instrument-specs/history", get(instrument_specs::history))
+        .route("/instrument-specs/refresh", post(instrument_specs::refresh))
         .route(
             "/trader/fee-schedule",
             get(fee_schedule::get).put(fee_schedule::update),

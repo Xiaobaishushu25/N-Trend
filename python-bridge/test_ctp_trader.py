@@ -703,6 +703,24 @@ class MarketDataTests(unittest.TestCase):
             server.shutdown()
             server.server_close()
 
+    def test_spec_refresh_rejects_disk_cache_and_partial_reply(self):
+        m = bridge.CtpTraderManager({"BrokerID": "9999", "UserID": "u1"})
+        m.trading_day, m._spec_session, m.is_logged_in = "20261230", 5, True
+        m.instruments_meta["y2705"] = {"price_tick": 2}
+        self.assertEqual(m.contract_specs(["y2705", "y2705", "Y0"]), [])
+        self.assertIn("instrument:y2705", m._pending_queries)
+        self.assertNotIn("instrument:Y0", m._pending_queries)
+        m._inflight = dict(id=11, kind="instrument:y2705", started=time.monotonic(),
+                           rows={}, error=None, revision=0, spec_session=5)
+        m.OnRspQryInstrument(types.SimpleNamespace(InstrumentID="y2705", PriceTick=1,
+            ExchangeID="DCE", ProductID="y", VolumeMultiple=10, DeliveryYear=2027,
+            DeliveryMonth=5, IsTrading=True), None, 11, False)
+        self.assertEqual(m.contract_specs(["y2705"]), [])
+        m.OnRspQryInstrument(None, None, 11, True)
+        self.assertEqual(m.contract_specs(["y2705"])[0]["delivery"], 202705)
+        m.trading_day = "20261231"
+        self.assertEqual(m.contract_specs(["y2705"]), [])
+
     def test_volume_multiple_only_forwarded_when_verified_positive(self):
         mgr = bridge.CtpTraderManager({"BrokerID": "9999", "UserID": "u1"})
         mgr.positions = {

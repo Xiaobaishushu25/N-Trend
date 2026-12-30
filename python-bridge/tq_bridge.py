@@ -972,6 +972,123 @@ class TqDataWorker:
 # Historical HTTP requests use a separate TqApi session. TqSdk retains kline
 # serials for the lifetime of an API object, so deleting a dict entry does not
 # release their subscriptions or memory from the live quote session.
+def contract_transitions(table, main, day):
+    history = [(str(d)[:10], str(c)) for d, c in zip(table["date"], table[main]) if str(d)[:10] <= day]
+    return [(d + " 18:00:00", prev.split(".")[-1], nxt.split(".")[-1])
+                   for (d, prev), (_, nxt) in zip(history, history[1:])
+                   if prev != nxt and all(re.fullmatch(re.escape(main[5:]) + r"\d{3,4}", name)
+                                          for name in (prev, nxt))]
+
+
+def contract_segment(table, main, actual, last_start):
+    """Tq dates are trading days. The previous trading day's night opens the segment."""
+    rows = [(str(day)[:10], str(code)) for day, code in zip(table["date"], table[main])]
+    eligible = [(day, code) for day, code in rows if day <= last_start[:10]]
+    after_midnight = (last_start[11:16] < "04:00" and
+                      (not eligible or eligible[-1][0] != last_start[:10]))
+    if last_start[11:16] >= "18:00" or after_midnight:
+        eligible += [(day, code) for day, code in rows if day > last_start[:10]][:1]
+    if not eligible or eligible[-1][1] != actual:
+        raise ValueError("current contract and trading-day history disagree")
+    i = len(eligible) - 1
+    while i and eligible[i - 1][1] == actual:
+        i -= 1
+    if not i or not re.fullmatch(re.escape(main[5:]) + r"\d{3,4}", eligible[i-1][1]):
+        raise ValueError("unconfirmed start of main contract")
+    return eligible[i][0], eligible[i - 1][0] + " 18:00:00"
+
+
+def contract_minutes(frame, cutoff, historical=False):
+    # Tq timestamps denote starts; storage uses Shanghai close times.
+    frame = frame.loc[frame.id >= 0]
+    if frame.empty:
+        raise ValueError("empty actual contract")
+    ends = pd.to_datetime(frame.datetime.astype("int64"), unit="ns") + pd.Timedelta(hours=8, minutes=1)
+    closed = ends <= pd.Timestamp(cutoff)
+    if historical:
+        closed.iloc[-1] = False
+    elif ends.iloc[-1] > pd.Timestamp(cutoff) - pd.Timedelta(seconds=30):
+        closed.iloc[-1] = False
+    frame = frame.loc[closed]
+    if frame.empty or not (frame.id.diff().dropna() == 1).all():
+        raise ValueError("missing actual minutes")
+    return [[int(r.id), t, float(r.open), float(r.high), float(r.low), float(r.close),
+             float(r.volume), float(r.close_oi)]
+            for t, r in zip(ends.loc[closed].dt.strftime("%Y-%m-%d %H:%M:%S"), frame.itertuples())]
+
+
+def actual_history(worker, args):
+    main = args["main"]
+    if worker.api is None:
+        worker._open()
+    api = worker.api
+    actual = str(api.get_quote(main).underlying_symbol)
+    if not re.fullmatch(re.escape(main[5:]) + r"\d{3,4}", actual):
+        raise ValueError("unresolved actual contract")
+    q = api.get_quote(actual)
+    tick = float(q.price_tick)
+    delivery = int(q.delivery_year) * 100 + int(q.delivery_month)
+    if not 0 < tick < 1e6 or delivery < 200001 or not 1 <= delivery % 100 <= 12:
+        raise ValueError("invalid actual contract metadata")
+    now = datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=8))).replace(tzinfo=None)
+    key = (main, actual, now.date(), now.hour >= 18)
+    cache = getattr(worker, "_mapping", {})
+    if key not in cache:
+        if len(cache) > 256:
+            cache.clear()
+        cache[key] = api.query_his_cont_quotes([main], n=400)
+        worker._mapping = cache
+    table = cache[key]
+    before = args.get("before")
+    if before and args.get("contract") == actual:
+        # A separate historical clock pages past the 10,000 row live window.
+        from tqsdk import TqBacktest, TqSim
+        start = datetime.datetime.fromisoformat(before)
+        # Anchor after the requested close, including when the close ends a session.
+        # A later clock cannot leak into the page: contract_minutes clips by start.
+        anchor = start + datetime.timedelta(hours=24)
+        with TqApi(TqSim(), auth=TqAuth(worker.account, worker.password),
+                   backtest=TqBacktest(start_dt=anchor, end_dt=anchor+datetime.timedelta(days=14)),
+                   web_gui=False, disable_print=True) as history:
+            frame = history.get_kline_serial(actual, 60, data_length=9900)
+            rows = contract_minutes(frame, start, True)
+        worker.last_used_at = time.monotonic()
+        if rows[-1][1] != before:
+            raise ValueError("historical minute anchor missing")
+        return dict(contract=actual, delivery=delivery, tick=tick, day="", boundary="", rows=rows)
+    tail = args.get("contract") == actual and args.get("tail")
+    frame = worker._fetch(actual, 60, 9900)
+    rows = contract_minutes(frame.tail(120) if tail else frame, now)
+    last = (datetime.datetime.fromisoformat(rows[-1][1])-datetime.timedelta(minutes=1)).isoformat(" ")
+    try:
+        day, boundary = contract_segment(table, main, actual, last)
+    except ValueError:
+        cache.pop(key, None)
+        raise
+    if str(worker.api.get_quote(main).underlying_symbol) != actual:
+        raise ValueError("main contract changed during synchronization")
+    return dict(contract=actual, delivery=delivery, tick=tick, day=day, boundary=boundary, rows=rows,
+                transitions=contract_transitions(table, main, day),
+                multiple=int(q.volume_multiple) if pd.notna(getattr(q, "volume_multiple", None)) else 0)
+
+
+async def handle_actual(request):
+    symbol = request.query.get("symbol", "")
+    if not history_worker or not re.fullmatch(r"[A-Za-z]{1,4}0", symbol):
+        return web.json_response({"error":"invalid or unavailable symbol"}, status=400)
+    main = SymbolMapper.parse_code(symbol)[2]
+    if not main.startswith("KQ.m@") or main.split(".")[-1].upper() != symbol[:-1].upper():
+        return web.json_response({"error":"unknown variety"}, status=400)
+    try:
+        args = dict(main=main, contract=request.query.get("contract"),
+                    before=request.query.get("before"), tail=request.query.get("tail")=="1")
+        result = await asyncio.to_thread(history_worker.fetch, args, 35.0)
+        return web.json_response(result)
+    except Exception as error:
+        logger.warning("Actual history %s unavailable: %s", symbol, type(error).__name__)
+        return web.json_response({"error":"actual history unavailable"}, status=503)
+
+
 class TqHistoryWorker:
     # Rotating the TqApi session closes it and clears every cached kline serial,
     # so the next request for each key has to re-subscribe (~2s each). The
@@ -1086,7 +1203,7 @@ class TqHistoryWorker:
             if cancelled.is_set():
                 continue
             try:
-                result = self._fetch(
+                result = actual_history(self, args) if "main" in args else self._fetch(
                     args["tq_symbol"], args["duration_seconds"], args["data_length"],
                     http_tail=args.get("http_tail", False),
                 )
@@ -1095,7 +1212,10 @@ class TqHistoryWorker:
             except Exception as error:
                 self.last_error = f"{type(error).__name__}: {str(error)[:500]}"
                 logger.warning("Historical TqApi request failed: %s", self.last_error)
-                self._close()
+                # A mapping mismatch is local to a variety. Do not discard all
+                # active subscriptions when Tq is between trading days.
+                if "main" not in args or not isinstance(error, ValueError):
+                    self._close()
                 if not cancelled.is_set():
                     response.put_nowait((False, self.last_error))
         self._close()
@@ -1659,6 +1779,7 @@ def create_app() -> web.Application:
     app.router.add_post("/api/quotes", handle_quotes)
     app.router.add_post("/api/execution-events", handle_execution_events)
     app.router.add_get("/api/quotes", handle_quotes)
+    app.router.add_get("/api/actual", handle_actual)
     app.router.add_get("/api/kline", handle_kline)
     app.router.add_get("/api/search", handle_search)
     app.router.add_get("/api/trading-calendar", handle_trading_calendar)

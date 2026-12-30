@@ -5,6 +5,7 @@ Powered by openctp_ctp.
 """
 
 import argparse
+import re
 import datetime
 import http.server
 import json
@@ -240,6 +241,35 @@ class CtpTraderManager(tdapi.CThostFtdcTraderSpi):
             except Exception as e:
                 logger.warning(f"读取合约元数据缓存失败: {e}")
 
+    def contract_specs(self, requested, refresh=False):
+        """Nonblocking snapshots. Only trust completed responses from this session."""
+        day = self.trading_day
+        now = time.time()
+        session = getattr(self, "_spec_session", None)
+        rows = []
+        with self._condition:
+            if not self.is_logged_in or not session or not day:
+                return []
+            if not hasattr(self, "_spec_attempt"):
+                self._spec_attempt = {}
+            for inst in dict.fromkeys(requested):
+                if not isinstance(inst, str) or not re.fullmatch(r"[A-Za-z]{1,8}[0-9]{3,4}", inst):
+                    continue
+                key = "instrument:" + inst
+                meta = self.instruments_meta.get(inst, {})
+                current = (meta.get("spec_session") == session and meta.get("trading_day") == day
+                           and meta.get("volume_multiple_verified") and meta.get("price_tick", 0) > 0
+                           and meta.get("exchange_verified") and meta.get("delivery"))
+                if current:
+                    rows.append(dict(meta))
+                if (not current or refresh or now - meta["updated_at"] >= 3600) and (
+                        now - self._spec_attempt.get(inst, 0) >= 30
+                        and (self._inflight or {}).get("kind") != key):
+                    self._spec_attempt[inst] = now
+                    self._pending_queries.setdefault(key, time.monotonic())
+            self._condition.notify_all()
+        return rows
+
     def request_instrument_query(self, inst_id: str):
         with self._condition:
             key = f"instrument:{inst_id}"
@@ -383,6 +413,8 @@ class CtpTraderManager(tdapi.CThostFtdcTraderSpi):
                 self._synced.clear()
                 self.is_ready = False
         self.trading_day = day
+        self._spec_session = time.time_ns()
+        self._spec_attempt = {}
         self.front_id = int(pRspUserLogin.FrontID)
         self.session_id = int(pRspUserLogin.SessionID)
         # Initialize order_ref offset based on MaxOrderRef to prevent conflict
@@ -559,14 +591,15 @@ class CtpTraderManager(tdapi.CThostFtdcTraderSpi):
                 if not self.is_logged_in or not self._settlement_confirmed or not self._pending_queries:
                     self._condition.wait(0.5)
                     continue
-                kind = min(self._pending_queries, key=self._pending_queries.get)
+                ready = [k for k, due_at in self._pending_queries.items() if due_at <= now]
+                kind = min(ready, key=lambda k: (k.startswith("instrument:"), self._pending_queries[k])) if ready else min(self._pending_queries, key=self._pending_queries.get)
                 due = max(self._pending_queries[kind], self._last_query_sent + self._query_interval)
                 if now < due:
                     self._condition.wait(min(due - now, 0.5))
                     continue
                 del self._pending_queries[kind]
                 req_id = self.get_req_id()
-                self._inflight = {"id": req_id, "kind": kind, "started": now, "rows": {}, "error": None,
+                self._inflight = {"id": req_id, "kind": kind, "spec_session": getattr(self, "_spec_session", None), "started": now, "rows": {}, "error": None,
                                   "revision": self._data_revision}
                 self._last_query_sent = now
             # Native CTP calls can wait for a callback thread. SPI callbacks also
@@ -952,8 +985,23 @@ class CtpTraderManager(tdapi.CThostFtdcTraderSpi):
                     "price_tick": price_tick,
                     "volume_multiple": vol_mult,
                     "volume_multiple_verified": vol_mult is not None,
+                    "exchange_verified": bool(str(getattr(pInstrument, "ExchangeID", "") or "").strip()),
+                    "trading_day": self.trading_day,
+                    "spec_session": query.get("spec_session"),
+                    "delivery": int(getattr(pInstrument, "DeliveryYear", 0) or 0) * 100 + int(getattr(pInstrument, "DeliveryMonth", 0) or 0),
+                    "product": str(getattr(pInstrument, "ProductID", "") or "").strip(),
+                    "expire_date": str(getattr(pInstrument, "ExpireDate", "") or ""),
+                    "open_date": str(getattr(pInstrument, "OpenDate", "") or ""),
+                    "is_trading": bool(getattr(pInstrument, "IsTrading", False)),
+                    "min_limit": int(getattr(pInstrument, "MinLimitOrderVolume", 0) or 0),
+                    "max_limit": int(getattr(pInstrument, "MaxLimitOrderVolume", 0) or 0),
                     "updated_at": time.time(),
                 }
+                if query["kind"].split(":", 1)[-1].lower() == inst_id.lower():
+                    query["spec_result"] = meta
+            if bIsLast and not query.get("error") and query.get("spec_result"):
+                meta = query["spec_result"]
+                inst_id = meta["instrument_id"]
                 self.instruments_meta[inst_id] = meta
                 if g_md_mgr:
                     g_md_mgr.instruments_meta[inst_id] = meta
@@ -2070,6 +2118,16 @@ class CtpHttpHandler(http.server.BaseHTTPRequestHandler):
             return self._send_json(409, {"success": False, "msg": "Account identity mismatch"})
 
         path = self.path.split("?")[0]
+        if path == "/instrument/specs":
+            if not expected_broker or not expected_user or not g_trader_mgr.is_logged_in:
+                return self._send_json(409, {"status": "retry"})
+            ids = params.get("instruments")
+            if not isinstance(ids, list) or len(ids) > 512 or not all(isinstance(i, str) for i in ids):
+                return self._send_json(400, {"error": "invalid instruments"})
+            extra = list(g_md_mgr.subscribed_symbols.copy()) if g_md_mgr else []
+            rows = g_trader_mgr.contract_specs(ids + extra, params.get("refresh") is True)
+            return self._send_json(200, {"rows": rows, "day": g_trader_mgr.trading_day,
+                                        "sim": expected_broker == "9999"})
         if path == "/settlement/query":
             if not expected_broker or not expected_user or not g_trader_mgr.is_logged_in:
                 return self._send_json(409, {"status": "retry"})

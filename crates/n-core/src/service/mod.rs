@@ -23,7 +23,7 @@ use crate::analyze::model::{Bar, Dir, Grade, NPattern, Swing, ATR_PERIOD, DT};
 use crate::analyze::outcome;
 use crate::analyze::strategy::{BarState, NPatternAnalyzer, SharedSnapshot, StrategyAnalyzer};
 use crate::config::Config;
-use crate::derive::{aggregate, rollover, Timeframe};
+use crate::derive::{aggregate, Timeframe};
 use crate::fetch::kline::Kline;
 use crate::fetch::{
     ClosedBarEvent, HybridDataSource, MarketDataSource, SinaClient, TqBridgeClient,
@@ -43,13 +43,10 @@ pub use pipeline::{RawPipeline, SymbolLocks};
 mod chart_recovery;
 mod history_reads;
 
-const MONTH_KLINE_CACHE_TTL: Duration = Duration::from_secs(900);
 const CHART_FALLBACK_COUNT: usize = 100;
 const CHART_FALLBACK_CACHE_TTL: Duration = Duration::from_secs(300);
 const CHART_COMPARE_BARS: usize = 30;
 static CHART_AGGREGATION: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
-const ROLLOVER_SCAN_SETTING_PREFIX: &str = "rollover_scanned::";
-const ROLLOVER_PENDING_RETENTION_DAYS: i64 = 30;
 /// 临时未收盘扫描沿用正式预警的有效门槛，避免把低分噪声显示成预做多/预做空。
 const PRECLOSE_CANDIDATE_MIN_SCORE: f64 = 3.0;
 
@@ -1186,7 +1183,7 @@ fn populate_trigger_features(e: &mut pattern_events::Model, bars: &[Bar]) -> boo
 /// The original V3 evaluator and its input resolution remain unchanged.
 struct PreparedEventReplay {
     raw: Vec<Kline>,
-    roll: Vec<rollover::RolloverRecord>,
+    roll: Vec<crate::derive::rollover::RolloverRecord>,
 }
 
 impl PreparedEventReplay {
@@ -1206,7 +1203,7 @@ impl PreparedEventReplay {
         let roll = bars
             .iter()
             .filter(|b| b.rollover)
-            .map(|b| rollover::RolloverRecord {
+            .map(|b| crate::derive::rollover::RolloverRecord {
                 symbol: symbol.to_string(),
                 ts: b.dt.to_bar_ts(),
                 from_contract: String::new(),
@@ -1633,8 +1630,6 @@ pub struct Services {
     deep_backfilled: RwLock<HashSet<String>>,
     /// 下一根开始后已提交的天勤闭合事件，绑定数据库历史版本。
     tq_refresh_closures: RwLock<HashMap<String, (String, i64)>>,
-    /// 月合约 5m K 线缓存：同一品种换月确认短时间不重复抓取
-    month_kline_cache: RwLock<HashMap<String, (Instant, usize, Vec<Kline>)>>,
     /// 图表临时新浪数据缓存；只存在内存，不进入 RawPipeline。
     chart_fallback_cache: Arc<Mutex<HashMap<String, ChartFallbackCache>>>,
     chart_recovery: chart_recovery::ChartRecovery,
@@ -1788,7 +1783,6 @@ impl Services {
             preclose_candidate_last_tick: Mutex::new(None),
             deep_backfilled: RwLock::new(HashSet::new()),
             tq_refresh_closures: RwLock::new(HashMap::new()),
-            month_kline_cache: RwLock::new(HashMap::new()),
             chart_fallback_cache: Arc::default(),
             chart_recovery: chart_recovery::ChartRecovery::default(),
             scan_lock: RwLock::new(()),
@@ -1962,6 +1956,11 @@ impl Services {
                 bars_by_symbol.insert(row.symbol.clone(), bars);
             }
             let bars = bars_by_symbol.get(&row.symbol).and_then(Option::as_deref);
+            if self.actual_stamp(&row.symbol).await?.is_some()
+                && !bars.is_some_and(|series|series.iter().find(|b|b.rollover).is_some_and(|b|bar_ts(b)<=row.warning_ts))
+            {
+                continue;
+            }
 
             let observed_at = now_ts();
             let next = match self
@@ -2855,7 +2854,7 @@ impl Services {
             row.outcome.clone(),
             row.state.clone(),
         );
-        let bars = repo::klines(&self.db, &row.symbol, "5m", Some(500), None).await?;
+        let bars = crate::storage::actual::strategy_tail(&self.db, &row.symbol, 500).await?;
         let Some(close) = parse_local_ts(&row.session_close_ts) else {
             return Ok(false);
         };
@@ -3685,6 +3684,10 @@ impl Services {
     pub async fn repair_closed_scan_inputs(&self, symbol: &str, bar_end: &str) -> Result<()> {
         let end = NaiveDateTime::parse_from_str(bar_end, "%Y-%m-%d %H:%M:%S")?;
         let missing = self.missing_closed_scan_inputs(symbol, end).await?;
+        if self.actual_stamp(symbol).await?.is_some() {
+            anyhow::ensure!(missing.is_empty(),"{symbol}/{bar_end} 实际合约仍在补齐");
+            return Ok(());
+        }
         if missing.is_empty() {
             if !repo::has_closed_15m(&self.db, symbol, bar_end).await? {
                 self.pipeline.rebuild_derived(symbol).await?;
@@ -3732,7 +3735,7 @@ impl Services {
             .missing_closed_scan_inputs(symbol, end)
             .await?
             .is_empty()
-            && repo::has_closed_15m(&self.db, symbol, bar_end).await?)
+            && (self.actual_stamp(symbol).await?.is_some() || repo::has_closed_15m(&self.db, symbol, bar_end).await?))
     }
 
     async fn missing_closed_scan_inputs(
@@ -3752,6 +3755,14 @@ impl Services {
             .filter(|slot| crate::scheduler::expected_5m_close(symbol, *slot))
             .map(|slot| slot.format("%Y-%m-%d %H:%M:%S").to_string())
             .collect();
+        if self.actual_stamp(symbol).await?.is_some() {
+            let bars = self.shared_bars_for(symbol, "15m").await?;
+            return Ok(if bars.binary_search_by_key(&end.to_string(), bar_ts).is_ok() {
+                Vec::new()
+            } else {
+                expected
+            });
+        }
         let rows = repo::raw_klines_window(
             &self.db,
             symbol,
@@ -3969,255 +3980,6 @@ impl Services {
         Ok(())
     }
 
-    /// 低频换月扫描入口：只处理有新增断点或仍待确认的品种，
-    /// 首次会按本地连续 5m 全量回扫，之后按进度增量扫描。
-    pub async fn sync_rollovers_if_needed(&self) -> Result<()> {
-        self.sync_rollovers(false).await
-    }
-
-    async fn sync_rollovers(&self, scan_gate_held: bool) -> Result<()> {
-        let symbols = repo::list_symbols(&self.db, true).await?;
-        let codes: Vec<String> = symbols.into_iter().map(|s| s.code).collect();
-        self.sync_rollovers_for_symbols_inner(&codes, scan_gate_held)
-            .await
-    }
-
-    /// 只扫描指定品种（测试/运维用）。
-    pub async fn sync_rollovers_for_symbols(&self, symbols: &[String]) -> Result<()> {
-        self.sync_rollovers_for_symbols_inner(symbols, false).await
-    }
-
-    async fn sync_rollovers_for_symbols_inner(
-        &self,
-        symbols: &[String],
-        scan_gate_held: bool,
-    ) -> Result<()> {
-        for code in symbols {
-            if let Err(e) = self
-                .sync_symbol_rollovers_if_needed(code, scan_gate_held)
-                .await
-            {
-                tracing::warn!("{} 换月扫描失败: {e}", code);
-            }
-        }
-        Ok(())
-    }
-
-    async fn sync_symbol_rollovers_if_needed(
-        &self,
-        symbol: &str,
-        scan_gate_held: bool,
-    ) -> Result<()> {
-        let history_started = Instant::now();
-        let revision = market_history_revision(&self.db, symbol).await?;
-        let bars = self.shared_raw_for(symbol).await?;
-        let history_ms = history_started.elapsed().as_millis();
-        let candidate_started = Instant::now();
-        let candidates = if bars.len() >= 3 {
-            rollover::detect_candidates(symbol, &bars)
-        } else {
-            Vec::new()
-        };
-        tracing::info!(
-            target: "scan_perf",
-            symbol,
-            history_ms,
-            rows = bars.len(),
-            candidate_ms = candidate_started.elapsed().as_millis(),
-            candidates = candidates.len(),
-            "[ROLLOVER] candidates checked"
-        );
-        if candidates.is_empty() {
-            return Ok(());
-        }
-
-        let existing = repo::symbol_rollovers(&self.db, symbol).await?;
-        let confirmed_ts: HashSet<String> = existing
-            .iter()
-            .filter(|r| r.confirmed)
-            .map(|r| r.ts.clone())
-            .collect();
-        let pending_ts: HashSet<String> = existing
-            .iter()
-            .filter(|r| !r.confirmed)
-            .map(|r| r.ts.clone())
-            .collect();
-        let mut confirmed_pairs: HashSet<(String, String)> = existing
-            .iter()
-            .filter(|r| r.confirmed && !r.from_contract.is_empty() && !r.to_contract.is_empty())
-            .map(|r| (r.from_contract.clone(), r.to_contract.clone()))
-            .collect();
-        let progress_key = format!("{ROLLOVER_SCAN_SETTING_PREFIX}{symbol}");
-        let progress = repo::get_setting(&self.db, &progress_key).await?;
-        let pending: Vec<rollover::RolloverCandidate> = candidates
-            .into_iter()
-            .filter(|c| !confirmed_ts.contains(&c.ts))
-            .filter(|c| {
-                pending_ts.contains(&c.ts)
-                    || progress.as_deref().map_or(true, |p| c.ts.as_str() > p)
-            })
-            .collect();
-        if pending.is_empty() {
-            return Ok(());
-        }
-
-        let prefix = contract_prefix(symbol);
-        let search_started = Instant::now();
-        let contracts = match crate::fetch::symbols::search_contracts(&self.client, &prefix).await {
-            Ok(rows) => rows,
-            Err(e) => {
-                tracing::warn!(
-                    symbol,
-                    search_ms = search_started.elapsed().as_millis(),
-                    "换月确认跳过（合约列表获取失败）: {e}"
-                );
-                return Ok(());
-            }
-        };
-        let search_ms = search_started.elapsed().as_millis();
-        let mut month_codes: Vec<String> = contracts
-            .into_iter()
-            .map(|r| r.code)
-            .filter(|code| rollover::is_month_contract(code))
-            .collect();
-        month_codes.sort();
-        month_codes.dedup();
-
-        // 一次按最早断点估足抓取深度，避免对同一合约重复请求。
-        let count = pending
-            .iter()
-            .map(|c| bars_needed_for(&c.before.datetime))
-            .max()
-            .unwrap_or(300)
-            .max(300);
-        let mut month_bars: HashMap<String, Vec<Kline>> = HashMap::new();
-        let fetch_started = Instant::now();
-        for code in &month_codes {
-            match self.month_kline_cached(code, count).await {
-                Ok(rows) => {
-                    month_bars.insert(code.clone(), rows);
-                }
-                Err(e) => {
-                    tracing::debug!("{code} 换月确认拉取失败（跳过）: {e}");
-                }
-            }
-        }
-
-        let fetch_ms = fetch_started.elapsed().as_millis();
-        let confirm_started = Instant::now();
-        let now = crate::analyze::time::now_display();
-        let mut rows = Vec::new();
-        let mut stale: Vec<(String, String)> = Vec::new();
-        for c in &pending {
-            match rollover::confirm_candidate(c, &month_bars) {
-                Ok(rollover::ConfirmResult::Confirmed(from, to)) => {
-                    if confirmed_pairs.contains(&(from.clone(), to.clone())) {
-                        tracing::debug!("{symbol} 已记录过 {from} -> {to}，忽略重复点 @ {}", c.ts);
-                        continue;
-                    }
-                    confirmed_pairs.insert((from.clone(), to.clone()));
-                    tracing::info!("{symbol} 识别换月 {from} -> {to} @ {}", c.ts);
-                    rows.push(rollover_row(
-                        symbol,
-                        &c.ts,
-                        Some(&from),
-                        Some(&to),
-                        true,
-                        &now,
-                    ));
-                }
-                Ok(rollover::ConfirmResult::NotRollover) => {
-                    tracing::debug!("{symbol} 候选断点 {} 判定为普通断点", c.ts);
-                    if pending_ts.contains(&c.ts) {
-                        stale.push((symbol.to_string(), c.ts.clone()));
-                    }
-                }
-                Ok(rollover::ConfirmResult::InsufficientData) => {
-                    if candidate_within_retention(&c.ts) {
-                        tracing::debug!("{symbol} 候选断点 {} 月合约数据不足，保留待确认", c.ts);
-                        rows.push(rollover_row(symbol, &c.ts, None, None, false, &now));
-                    } else {
-                        tracing::debug!("{symbol} 候选断点 {} 数据不足且已超期，不再保留", c.ts);
-                        if pending_ts.contains(&c.ts) {
-                            stale.push((symbol.to_string(), c.ts.clone()));
-                        }
-                    }
-                }
-                Err(e) => {
-                    tracing::warn!("{symbol} 候选断点 {} 确认失败: {e}", c.ts);
-                    rows.push(rollover_row(symbol, &c.ts, None, None, false, &now));
-                }
-            }
-        }
-        let confirm_ms = confirm_started.elapsed().as_millis();
-        let persist_started = Instant::now();
-        // Work on the fetched history outside the symbol lock. Check that
-        // both price/rollover history and progress still match before writing.
-        let _scan_guard = if scan_gate_held {
-            None
-        } else {
-            Some(self.scan_lock.read().await)
-        };
-        let symbol_lock = self.pipeline.symbol_locks().get(symbol);
-        let _symbol_guard = symbol_lock.lock().await;
-        if market_history_revision(&self.db, symbol).await? != revision
-            || repo::get_setting(&self.db, &progress_key).await? != progress
-        {
-            tracing::debug!(
-                symbol,
-                "[ROLLOVER] history or progress changed; defer confirmation"
-            );
-            return Ok(());
-        }
-        let tx = self.db.begin().await?;
-        for (sym, ts) in stale {
-            repo::delete_symbol_rollover(&tx, &sym, &ts).await?;
-        }
-        repo::upsert_rollovers(&tx, rows).await?;
-
-        let latest = pending.iter().map(|c| c.ts.as_str()).max().unwrap_or("");
-        if !latest.is_empty() {
-            let mut map = HashMap::new();
-            map.insert(progress_key, latest.to_string());
-            repo::set_settings(&tx, &map).await?;
-        }
-        tx.commit().await?;
-        tracing::info!(
-            target: "scan_perf",
-            symbol,
-            pending = pending.len(),
-            contracts = month_codes.len(),
-            contracts_with_bars = month_bars.len(),
-            search_ms,
-            fetch_ms,
-            confirm_ms,
-            persist_ms = persist_started.elapsed().as_millis(),
-            "[ROLLOVER] confirmation complete"
-        );
-        Ok(())
-    }
-
-    async fn month_kline_cached(&self, code: &str, count: usize) -> Result<Vec<Kline>> {
-        let fresh = {
-            let guard = self.month_kline_cache.read().await;
-            guard
-                .get(code)
-                .filter(|(at, cached_count, _)| {
-                    at.elapsed() < MONTH_KLINE_CACHE_TTL && *cached_count >= count
-                })
-                .map(|(_, _, rows)| rows.clone())
-        };
-        if let Some(rows) = fresh {
-            return Ok(rows);
-        }
-        let rows = self.data_source.fetch_minute(code, "5", count).await?;
-        self.month_kline_cache
-            .write()
-            .await
-            .insert(code.to_string(), (Instant::now(), count, rows.clone()));
-        Ok(rows)
-    }
-
     /// 取某级别的分析用 bar；派生数据不足时从原始 5m 现场聚合兜底。
     pub async fn bars_for(&self, symbol: &str, timeframe: &str) -> Result<Vec<Bar>> {
         Ok(self
@@ -4234,6 +3996,11 @@ impl Services {
         timeframe: &str,
         limit: Option<usize>,
     ) -> Result<Vec<Bar>> {
+        if self.actual_stamp(symbol).await?.is_some() {
+            let bars = self.shared_bars_for(symbol, timeframe).await?;
+            let count = limit.unwrap_or(bars.len()).max(ATR_PERIOD + 2);
+            return Ok(bars[bars.len().saturating_sub(count)..].to_vec());
+        }
         // Preserve the existing insufficient-derived-history fallback decision.
         let limit = limit.map(|n| n.max(ATR_PERIOD + 2));
         let cutoff = repo::latest_raw_ts(db, symbol).await?.unwrap_or_default();
@@ -4998,10 +4765,11 @@ impl Services {
     ) -> Result<(Vec<MarketSnapshot>, Vec<MarketSnapshot>)> {
         // R5a: enabled symbols are read from the same cache as entry detection.
         let symbols = self.market_cache.symbols(&self.db).await?;
+        let active = crate::storage::actual::active_contracts(&self.db).await?;
         let mut codes: Vec<String> = symbols
             .iter()
             .filter(|s| s.enabled)
-            .map(|s| s.code.clone())
+            .map(|s| active.get(&s.code).unwrap_or(&s.code).clone())
             .collect();
         for code in contracts {
             if !codes.iter().any(|c| c.eq_ignore_ascii_case(code)) {
@@ -5028,7 +4796,11 @@ impl Services {
         let enabled = symbols
             .iter()
             .filter(|s| s.enabled)
-            .map(|s| snapshot(s.code.clone()))
+            .map(|s| {
+                let mut value = snapshot(active.get(&s.code).unwrap_or(&s.code).clone());
+                value.code = s.code.clone();
+                value
+            })
             .collect();
         let held = contracts.iter().cloned().map(snapshot).collect();
         Ok((enabled, held))
@@ -5069,13 +4841,12 @@ impl Services {
             data_lock_wait_ms = data_lock_started.elapsed().as_millis(),
             "[SCAN] full scan locks acquired"
         );
-        self.run_scan_internal(true).await
+        self.run_scan_internal().await
     }
 
     /// Background maintenance has its own window and yields if scanning is busy.
     pub async fn try_scan_maintenance(&self, mode: CloseScanMode) -> Result<bool> {
         if !mode.uses_global_scan_locks() {
-            self.sync_rollovers(false).await?;
             for symbol in repo::pattern_event_symbols(&self.db).await? {
                 let Ok(_scan_guard) = self.scan_lock.try_read() else {
                     return Ok(true);
@@ -5096,7 +4867,6 @@ impl Services {
         let Ok(_cycle_guard) = self.data_cycle_lock.try_lock() else {
             return Ok(false);
         };
-        self.sync_rollovers(true).await?;
         repo::delete_fast_pattern_events(&self.db).await?;
         self.cleanup_duplicate_events().await?;
         Ok(true)
@@ -5135,7 +4905,7 @@ impl Services {
         })
     }
 
-    /// 手工完整扫描：保留换月同步，但忙时立即拒绝，绝不在锁前排队。
+    /// 手工完整扫描：忙时立即拒绝，绝不在锁前排队。
     pub async fn run_scan_try(&self) -> Result<ScanResult> {
         let _guard = self
             .scan_lock
@@ -5145,32 +4915,15 @@ impl Services {
             .data_cycle_lock
             .try_lock()
             .map_err(|_| anyhow!("行情数据正在刷新，请稍后再试"))?;
-        self.run_scan_internal(true).await
+        self.run_scan_internal().await
     }
 
-    /// 手工快速扫描：跳过换月、try_lock防排队，定时任务会后台补换月
+    /// 兼容旧版快速扫描入口，两种手工请求共用同一份历史。
     pub async fn run_scan_fast(&self) -> Result<ScanResult> {
-        let _guard = self
-            .scan_lock
-            .try_write()
-            .map_err(|_| anyhow!("扫描进行中，请稍后再试"))?;
-        let _cycle_guard = self
-            .data_cycle_lock
-            .try_lock()
-            .map_err(|_| anyhow!("行情数据正在刷新，请稍后再试"))?;
-        self.run_scan_internal(false).await
+        self.run_scan_try().await
     }
 
-    async fn run_scan_internal(&self, with_rollover: bool) -> Result<ScanResult> {
-        if with_rollover {
-            let started = Instant::now();
-            self.sync_rollovers(true).await?;
-            tracing::info!(
-                target: "scan_perf",
-                rollover_ms = started.elapsed().as_millis(),
-                "[SCAN] rollover synchronization complete"
-            );
-        }
+    async fn run_scan_internal(&self) -> Result<ScanResult> {
         let symbols = repo::list_symbols(&self.db, true).await?;
         self.run_scan_models(symbols, true, true, ScanResultMode::Full, None)
             .await
@@ -5386,6 +5139,11 @@ impl Services {
             // A missing, malformed or invalidated cursor triggers a full replay.
             let cursor_key = n_cursor_key(&sym.code);
             let mut events = repo::pattern_events_by_symbol(&self.db, &sym.code, None).await?;
+            let first_main = crate::storage::actual::head(&self.db, &sym.code)
+                .await?
+                .map(|v| v.2)
+                .unwrap_or_default();
+            events.retain(|e| e.warning_ts >= first_main);
             let existing_event_hash = r3_event_key_fingerprint(&events);
             let from = plan.from(&existing_event_hash);
             tracing::info!(
@@ -5415,6 +5173,9 @@ impl Services {
             for c in candidates {
                 let direction = if c.direction == Dir::Up { "up" } else { "down" };
                 let warning_ts = bar_ts(&bars15[c.warning_index]);
+                if warning_ts < first_main {
+                    continue;
+                }
                 let key = (direction.to_string(), warning_ts);
                 if seen.contains(&key) || has_similar_warning(&bars15, &c, &events)? {
                     continue;
@@ -5723,13 +5484,20 @@ impl Services {
         Ok(deleted)
     }
 
-    /// 清空旧事件后按当前全部 15m K 线重建：前向识别预警并插入，
-    /// 再把每个事件推进到现在的真实状态（触发/失效/已了结）。
+    /// 重建当前主力阶段的事件，保留换月之前的历史结果。
     pub async fn rebuild_events(&self) -> Result<usize> {
         let _guard = self.scan_lock.write().await;
         let mut inserted = 0;
         for sym in repo::list_symbols(&self.db, true).await? {
-            self.pipeline.rebuild_derived(&sym.code).await?;
+            let first_main = match crate::storage::actual::head(&self.db, &sym.code).await? {
+                Some((_, _, first)) if first.is_empty() => continue,
+                Some((_, _, first)) => first,
+                None if self.actual_stamp(&sym.code).await?.is_some() => continue,
+                None => {
+                    self.pipeline.rebuild_derived(&sym.code).await?;
+                    String::new()
+                }
+            };
             let history = self.shared_bars_for(&sym.code, "15m").await?;
             let tick = crate::precision::effective_tick(sym.tick_size, &sym.code, &sym.variety);
             let snapshot = SharedSnapshot::closed(&sym.code, tick, history);
@@ -5737,6 +5505,9 @@ impl Services {
             for c in self.analysis.run(NPatternAnalyzer, &snapshot, 0).await? {
                 let dir = if c.direction == Dir::Up { "up" } else { "down" };
                 let warning = bar_ts(&bars[c.warning_index]);
+                if warning < first_main {
+                    continue;
+                }
                 if repo::pattern_event_by_warning(&self.db, &sym.code, dir, &warning)
                     .await?
                     .is_none()
@@ -5746,6 +5517,9 @@ impl Services {
                 }
             }
             for old in repo::pattern_events_by_symbol(&self.db, &sym.code, None).await? {
+                if old.warning_ts < first_main {
+                    continue;
+                }
                 persist_event_replay(&self.db, old, |event| advance_event_model(event, bars))
                     .await?;
             }
@@ -6387,57 +6161,6 @@ fn fetch_to_bar(k: &Kline) -> Option<Bar> {
     })
 }
 
-/// 连续合约代码取品种前缀（BU0 -> BU；已存在的非连续代码原样返回）。
-fn contract_prefix(symbol: &str) -> String {
-    let trimmed = symbol.trim_end_matches(|c: char| c.is_ascii_digit());
-    if trimmed.is_empty() {
-        symbol.to_string()
-    } else {
-        trimmed.to_string()
-    }
-}
-
-/// 断点距今的分钟数折算成 5m 根数，保证月合约切片能覆盖断点两侧。
-fn bars_needed_for(ts: &str) -> usize {
-    let fmt = "%Y-%m-%d %H:%M:%S";
-    let Ok(dt) = chrono::NaiveDateTime::parse_from_str(ts, fmt) else {
-        return 300;
-    };
-    let now = chrono::Local::now().naive_local();
-    let mins = (now - dt).num_minutes().max(0);
-    ((mins / 5) as usize).max(300)
-}
-
-fn candidate_within_retention(ts: &str) -> bool {
-    let fmt = "%Y-%m-%d %H:%M:%S";
-    let Ok(dt) = chrono::NaiveDateTime::parse_from_str(ts, fmt) else {
-        return false;
-    };
-    let now = chrono::Local::now().naive_local();
-    (now - dt).num_days() <= ROLLOVER_PENDING_RETENTION_DAYS
-}
-
-fn rollover_row(
-    symbol: &str,
-    ts: &str,
-    from: Option<&str>,
-    to: Option<&str>,
-    confirmed: bool,
-    now: &str,
-) -> crate::storage::entities::rollovers::ActiveModel {
-    use crate::storage::entities::rollovers;
-    use sea_orm::Set;
-    rollovers::ActiveModel {
-        symbol: Set(symbol.to_string()),
-        ts: Set(ts.to_string()),
-        from_contract: Set(from.unwrap_or("").to_string()),
-        to_contract: Set(to.unwrap_or("").to_string()),
-        confirmed: Set(confirmed),
-        created_at: Set(now.to_string()),
-        updated_at: Set(now.to_string()),
-    }
-}
-
 /// 把 rollovers 表的时间戳标记到目标级别的 bar 上：5m 精确到该根，
 /// 15m/60m 标记换月后第一根聚合 bar（如 21:05 -> 15m 的 21:15、60m 的 22:00）。
 fn mark_rollover_bars(
@@ -6478,7 +6201,7 @@ fn mark_rollover_bars(
     }
 }
 
-fn parse_dt(s: &str) -> Option<DT> {
+pub(crate) fn parse_dt(s: &str) -> Option<DT> {
     let mut parts = s.split_whitespace();
     let date = parts.next()?;
     let time = parts.next().unwrap_or("00:00:00");
@@ -7616,19 +7339,22 @@ mod tests {
             bar_model("2026-08-11 10:00:00", 2577.0, 2580.0, 2575.0, 2579.0),
         ];
         for state in ["pending", "triggered"] {
-            for (score, risk) in [(2.3, 13.0), (3.8, 3.0)] {
-                let mut e = pattern_event(1, score, state);
-                e.risk = risk;
-                assert!(advance_event_model(&mut e, &bars));
-                assert_eq!(
-                    e.state, "filtered",
-                    "initial state={state}, score={score}, risk={risk}"
-                );
-                assert_eq!(e.exit_reason.as_deref(), Some("filtered"));
-                assert!(e.trigger_ts.is_none());
-                assert!(e.trigger_bar_ts.is_none());
-                assert!(e.outcome.is_none());
-            }
+            let mut low_score = pattern_event(1, 2.3, state);
+            assert!(advance_event_model(&mut low_score, &bars));
+            assert_eq!(low_score.state, "filtered");
+            assert_eq!(low_score.exit_reason.as_deref(), Some("filtered"));
+            assert!(low_score.trigger_ts.is_none());
+            assert!(low_score.trigger_bar_ts.is_none());
+            assert!(low_score.outcome.is_none());
+
+            // Signal observation must not impose a strategy's stop filter.
+            let mut narrow = pattern_event(2, 3.8, state);
+            narrow.risk = 3.0;
+            narrow.stop = narrow.entry - narrow.risk;
+            assert!(advance_event_model(&mut narrow, &bars));
+            assert_eq!(narrow.state, "triggered");
+            assert_eq!(narrow.trigger_ts.as_deref(), Some("2026-08-11 10:00:00"));
+            assert_eq!(narrow.trigger_bar_ts, narrow.trigger_ts);
         }
     }
 
@@ -8036,13 +7762,6 @@ mod tests {
         assert!(out[2].rollover);
         assert_eq!(out[2].ts, "2026-08-05 21:15:00");
         assert_eq!(out[2].source, "derived");
-    }
-
-    #[test]
-    fn contract_prefix_strips_continuous_digits() {
-        assert_eq!(contract_prefix("BU0"), "BU");
-        assert_eq!(contract_prefix("RB2610"), "RB");
-        assert_eq!(contract_prefix("0"), "0");
     }
 
     #[test]

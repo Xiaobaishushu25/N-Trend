@@ -560,9 +560,8 @@ pub struct ExecutionConfig {
     pub entry_wait_seconds: u64,
     #[serde(default)]
     pub max_exit_slippage_ticks: u32,
-    /// Reject new entries whose structural stop is too narrow for trading costs.
-    #[serde(default = "default_min_entry_risk_ticks")]
-    pub min_entry_risk_ticks: u32,
+    #[serde(flatten)]
+    pub strategy_options: super::strategy::StrategyOptions,
     #[serde(default)]
     pub filter_long_s1_wick: bool,
     #[serde(default)]
@@ -593,7 +592,7 @@ impl Default for ExecutionConfig {
             max_chase_ticks: 0,
             entry_wait_seconds: default_wait(),
             max_exit_slippage_ticks: 0,
-            min_entry_risk_ticks: default_min_entry_risk_ticks(),
+            strategy_options: Default::default(),
             filter_long_s1_wick: false,
             quote_source: QuoteSource::default(),
             exit_on_stale_quote: StaleQuoteExit::default(),
@@ -608,10 +607,6 @@ fn default_exit_quote_max_age_seconds() -> u64 {
 
 fn default_wait() -> u64 {
     3
-}
-fn default_min_entry_risk_ticks() -> u32 {
-    // User-selected live lane; baseline remains a paired shadow observation.
-    10
 }
 fn default_slippage() -> u32 {
     2
@@ -659,6 +654,8 @@ pub struct EntryRuleSnapshot {
     pub version: String,
     pub config: ExecutionConfig,
     pub planned_risk_ticks: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spec_snapshot: Option<crate::storage::instrument_specs::Contract>,
     pub comparison_run_id: Option<String>,
 }
 
@@ -1023,6 +1020,14 @@ struct ExecutionState {
 }
 
 impl ExecutionState {
+    // Preserve the monetary unit across refreshes, restarts and partial exits.
+    fn opening_multiple(&self, id: &str) -> Option<f64> {
+        self.orders.values()
+            .filter(|o| o.condition_id == id && o.reason.is_none() && o.filled > 0)
+            .filter_map(|o| Some((o.submitted_at, o.entry_rules.as_ref()?.spec_snapshot.as_ref()?.volume_multiple)))
+            .min().map(|(_, multiple)| multiple as f64)
+    }
+
     /// 条件 id 的确定性顺序：`(warning_bar_ts, origin.signal_id, id)`。
     ///
     /// `drive` 与报价观察都要按这个顺序处理候选（先到期的先处理、结果可复现）。
@@ -3111,6 +3116,7 @@ impl ExecutionEngine {
                         s.seen_trades.insert(key.clone());
                         let close_vol = trade.volume.min(s.positions[&pos_id].volume);
                         s.record_fill_link(key, &pos_id, trade, close_vol);
+                        let original_multiple = s.opening_multiple(&pos_id);
                         let pos = s.positions.get_mut(&pos_id).unwrap();
                         let points = (trade.price - pos.fill_price)
                             * if pos.direction == "up" { 1.0 } else { -1.0 };
@@ -3119,7 +3125,7 @@ impl ExecutionEngine {
                         pos.exit_price = Some(trade.price);
                         pos.exit_reason = Some("external_manual".into());
                         let r = points / pos.risk.max(1e-9);
-                        let mult = self.client.multiplier(&pos.instrument_id);
+                        let mult = original_multiple.unwrap_or_else(|| self.client.multiplier(&pos.instrument_id));
                         let pnl_amount = points * mult * close_vol as f64;
                         let cond = s.conditions.get(&pos_id).cloned();
                         let rec = TradeRecord {
@@ -3257,6 +3263,7 @@ impl ExecutionEngine {
                 ord.phase = OrderPhase::Terminal;
             }
             let cond = s.conditions[&order.condition_id].clone();
+            let original_multiple = s.opening_multiple(&cond.id);
             if order.reason.is_none() {
                 let order_insert_ts = s
                     .orders
@@ -3415,7 +3422,7 @@ impl ExecutionEngine {
                 }
                 {
                     let p = &s.positions[&cond.id];
-                    let mult = self.client.multiplier(&cond.instrument_id);
+                    let mult = original_multiple.unwrap_or_else(|| self.client.multiplier(&cond.instrument_id));
                     let (slippage_pts, target_pts, stop_pts) = if cond.direction == "up" {
                         (
                             trade.price - cond.entry_price,
@@ -3474,7 +3481,7 @@ impl ExecutionEngine {
                 pos.exit_price = Some(trade.price);
                 pos.exit_reason = order.reason.clone();
                 let r = points / pos.risk.max(1e-9);
-                let mult = self.client.multiplier(&pos.instrument_id);
+                let mult = original_multiple.unwrap_or_else(|| self.client.multiplier(&pos.instrument_id));
                 let pnl_amount = points * mult * trade.volume as f64;
                 let rec = TradeRecord {
                     origin: cond.origin.clone(),
@@ -5253,6 +5260,7 @@ impl ExecutionEngine {
                 .get(&cond.id)
                 .map_or(0, |progress| progress.open_filled);
             let exit = s.closes.get(&cond.id).cloned();
+            let mut spec_snapshot = None;
             let (mut qty, reason, reference, attempts) = if let Some(task) = &exit {
                 (
                     (task.target - task.filled)
@@ -5298,17 +5306,14 @@ impl ExecutionEngine {
                     entry_state_changed = true;
                     continue;
                 }
-                let risk_ticks = cond.risk / q.tick;
-                if risk_ticks + 1e-6 < cfg.min_entry_risk_ticks as f64 {
-                    entry_state_changed |= Self::set_entry_note(
-                        &mut s,
-                        &cond.id,
-                        format!(
-                            "入场筛选：止损距离{risk_ticks:.2} tick小于{} tick，暂缓新开仓",
-                            cfg.min_entry_risk_ticks,
-                        ),
-                    );
-                    continue;
+                if let super::broker::BrokerClient::Ctp(c) = &self.client {
+                    spec_snapshot = c.verified_spec(&cond.instrument_id, &q.exchange_id, q.tick);
+                    if spec_snapshot.is_none() {
+                        entry_state_changed |= Self::set_entry_note(
+                            &mut s, &cond.id, "合约参数未通过当日核验，暂缓新开仓".into(),
+                        );
+                        continue;
+                    }
                 }
                 if let Some(note) = Self::entry_funding_note(&s, &cond.id, now) {
                     entry_state_changed |= Self::set_entry_note(&mut s, &cond.id, note);
@@ -5444,7 +5449,7 @@ impl ExecutionEngine {
                     }
                 }
                 if let (Some(strategy), Some(frozen)) = (&strategy, &cond.frozen) {
-                    let decision = strategy.check_entry(&frozen.plan, &q, price, now);
+                    let decision = strategy.check_submission(frozen, &q, price, now);
                     match decision {
                         EntryDecision::Allow => {
                             if constraints.terminal_rejections {
@@ -5554,6 +5559,16 @@ impl ExecutionEngine {
                 );
                 continue;
             }
+            if let Some(spec) = &spec_snapshot {
+                if i64::from(qty) < spec.min_limit
+                    || (spec.max_limit > 0 && i64::from(qty) > spec.max_limit)
+                {
+                    entry_state_changed |= Self::set_entry_note(
+                        &mut s, &cond.id, "开仓手数超出合约限价单范围，暂缓新开仓".into(),
+                    );
+                    continue;
+                }
+            }
             if protective {
                 tracing::warn!(
                     condition_id = %cond.id,
@@ -5581,6 +5596,7 @@ impl ExecutionEngine {
                 version: "live-entry-funding-v1".into(),
                 config: cfg.clone(),
                 planned_risk_ticks: cond.risk / q.tick,
+                spec_snapshot,
                 comparison_run_id: s
                     .comparison
                     .runs

@@ -485,7 +485,7 @@ fn spawn_execution_contract_history(ctx: Arc<ServerContext>) {
                         .is_none_or(|time| Instant::now() >= *time)
                 {
                     retry_at.insert(symbol.clone(), Instant::now() + Duration::from_secs(10));
-                    let fetch = ctx.services.data_source.fetch_tq_minute(&symbol, "5m", 240);
+                    let fetch = n_core::storage::actual::contract_tail(&ctx.db, &ctx.services.data_source, &symbol);
                     if let Ok(Ok(mut raw)) =
                         tokio::time::timeout(Duration::from_secs(5), fetch).await
                     {
@@ -579,43 +579,6 @@ pub(crate) struct CtpSubscriptionPlan {
     /// Only the current main contract for each continuous symbol (e.g. `EB2701` -> `EB0`).
     /// Keeps held/old contracts out of `live_chart` updates.
     main_contract_to_symbol: std::collections::HashMap<String, String>,
-}
-
-fn actual_contract_from_quote(q: &ExecutionQuote) -> Option<String> {
-    let from_underlying = q.underlying_symbol.rsplit('.').next().unwrap_or("");
-    if n_core::trader::model::is_actual_futures_contract(from_underlying) {
-        return Some(from_underlying.to_string());
-    }
-    if n_core::trader::model::is_actual_futures_contract(&q.instrument_id) {
-        return Some(q.instrument_id.clone());
-    }
-    None
-}
-
-fn latest_rollover_contracts(
-    rollovers: &[n_core::storage::entities::rollovers::Model],
-) -> std::collections::HashMap<String, String> {
-    use n_core::trader::model::is_actual_futures_contract;
-    let mut latest_by_sym = std::collections::HashMap::<String, (bool, String, String)>::new();
-    for row in rollovers {
-        if !is_actual_futures_contract(&row.to_contract) {
-            continue;
-        }
-        let sym = row.symbol.to_uppercase();
-        let replace = latest_by_sym.get(&sym).is_none_or(|(confirmed, ts, _)| {
-            (row.confirmed, row.ts.as_str()) > (*confirmed, ts.as_str())
-        });
-        if replace {
-            latest_by_sym.insert(
-                sym,
-                (row.confirmed, row.ts.clone(), row.to_contract.clone()),
-            );
-        }
-    }
-    latest_by_sym
-        .into_iter()
-        .map(|(sym, (_, _, contract))| (sym, contract))
-        .collect()
 }
 
 fn ctp_chart_symbol_for_tick<'a>(
@@ -806,7 +769,6 @@ fn record_quote_route(
 
 pub(crate) async fn collect_ctp_subscriptions(
     quote_ctx: &ServerContext,
-    continuous_cache: &mut std::collections::HashMap<String, (String, Instant)>,
 ) -> CtpSubscriptionPlan {
     use n_core::trader::model::is_actual_futures_contract;
     use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -845,60 +807,18 @@ pub(crate) async fn collect_ctp_subscriptions(
         }
     }
 
-    // Resolve continuous symbols (e.g. EB0 -> eb2701).
-    // 优先使用已确认换月记录：它正是图表连续序列实际拼接的合约，天勤主连报价的
-    // underlying_symbol 在换月窗口可能滞后，若优先采用会把旧合约 Tick 注入新主连。
-    // 没有确认换月记录时再走缓存 -> 实时天勤报价兜底。
-    let rollover_contracts = match n_core::storage::repo::all_rollovers(&quote_ctx.db).await {
-        Ok(rows) => latest_rollover_contracts(&rows),
-        Err(error) => {
-            tracing::warn!(%error, "读取换月合约失败，暂用行情报价解析主连");
+    let active = n_core::storage::actual::active_contracts(&quote_ctx.db)
+        .await
+        .unwrap_or_else(|error| {
+            tracing::warn!(%error, "读取实际合约失败，暂停新增主连映射");
             HashMap::new()
-        }
-    };
-    let mut unresolved = Vec::new();
+        });
     for sym in &continuous_symbols {
-        if let Some(contract) = rollover_contracts.get(sym) {
+        if let Some(contract) = active.get(sym) {
             let upper = contract.to_uppercase();
-            continuous_cache.insert(sym.clone(), (contract.clone(), Instant::now()));
-            contracts_by_upper
-                .entry(upper.clone())
-                .or_insert_with(|| contract.clone());
+            contracts_by_upper.entry(upper.clone()).or_insert_with(|| contract.clone());
             contract_to_symbol.insert(upper.clone(), sym.clone());
             main_contract_to_symbol.insert(upper, sym.clone());
-            continue;
-        }
-        if let Some((contract, cached_at)) = continuous_cache.get(sym) {
-            if cached_at.elapsed() < Duration::from_secs(300) {
-                let upper = contract.to_uppercase();
-                contracts_by_upper
-                    .entry(upper.clone())
-                    .or_insert_with(|| contract.clone());
-                contract_to_symbol.insert(upper.clone(), sym.clone());
-                main_contract_to_symbol.insert(upper, sym.clone());
-                continue;
-            }
-        }
-        unresolved.push(sym.clone());
-    }
-
-    if !unresolved.is_empty() && quote_ctx.services.data_source.tq_is_available() {
-        let tq = quote_ctx.services.data_source.tq_client().await;
-        if let Ok(Ok(quotes)) =
-            tokio::time::timeout(Duration::from_secs(3), tq.execution_quotes(&unresolved)).await
-        {
-            let now_inst = Instant::now();
-            unresolved.retain(|sym| {
-                let Some(contract) = quotes.get(sym).and_then(actual_contract_from_quote) else {
-                    return true;
-                };
-                let upper = contract.to_uppercase();
-                continuous_cache.insert(sym.clone(), (contract.clone(), now_inst));
-                contracts_by_upper.entry(upper.clone()).or_insert(contract);
-                contract_to_symbol.insert(upper.clone(), sym.clone());
-                main_contract_to_symbol.insert(upper, sym.clone());
-                false
-            });
         }
     }
 
@@ -1252,7 +1172,6 @@ fn spawn_execution(ctx: Arc<ServerContext>, execution: &tokio::runtime::Handle) 
         let mut last_complete_poll = None;
         let mut last_checkpoint = 0i64;
         let mut ctp_disconnected = false;
-        let mut continuous_cache = std::collections::HashMap::<String, (String, Instant)>::new();
         let mut ctp_stream: Option<(
             u16,
             n_core::trader::CtpTraderClient,
@@ -1286,7 +1205,7 @@ fn spawn_execution(ctx: Arc<ServerContext>, execution: &tokio::runtime::Handle) 
                     tracing::info!("{line}");
                 }
             }
-            let plan = collect_ctp_subscriptions(&quote_ctx, &mut continuous_cache).await;
+            let plan = collect_ctp_subscriptions(&quote_ctx).await;
             if plan.raw_codes.is_empty() {
                 ctp_stream = None;
                 ctp_subscribed.clear();
@@ -1902,7 +1821,7 @@ fn spawn_execution(ctx: Arc<ServerContext>, execution: &tokio::runtime::Handle) 
                                         );
                                     }
                                 }
-                                let next_plan = collect_ctp_subscriptions(&quote_ctx, &mut continuous_cache).await;
+                                let next_plan = collect_ctp_subscriptions(&quote_ctx).await;
                                 contract_to_symbol = next_plan.contract_to_symbol;
                                 main_contract_to_symbol = next_plan.main_contract_to_symbol;
                                 let missing: Vec<String> = next_plan
@@ -3595,48 +3514,6 @@ mod quote_delivery_tests {
         assert_eq!(backoff.next(), std::time::Duration::from_secs(2));
         backoff.reset();
         assert_eq!(backoff.next(), std::time::Duration::from_millis(500));
-    }
-
-    #[test]
-    fn actual_contract_from_quote_prefers_underlying_contract_and_handles_continuous_code() {
-        let mut tq_continuous = quote("eb", 8522.0).quote;
-        tq_continuous.underlying_symbol = "DCE.eb2701".into();
-        assert_eq!(
-            actual_contract_from_quote(&tq_continuous).as_deref(),
-            Some("eb2701")
-        );
-
-        let mut explicit_contract = quote("pb2611", 16800.0).quote;
-        explicit_contract.underlying_symbol = "PB0".into();
-        assert_eq!(
-            actual_contract_from_quote(&explicit_contract).as_deref(),
-            Some("pb2611")
-        );
-
-        let mut unresolved = quote("eb", 8522.0).quote;
-        unresolved.underlying_symbol = "EB0".into();
-        assert_eq!(actual_contract_from_quote(&unresolved), None);
-    }
-
-    #[test]
-    fn latest_rollover_contracts_picks_confirmed_latest_and_ignores_invalid_rows() {
-        use n_core::storage::entities::rollovers::Model;
-        let row = |symbol: &str, ts: &str, to_contract: &str, confirmed: bool| Model {
-            symbol: symbol.into(),
-            ts: ts.into(),
-            from_contract: String::new(),
-            to_contract: to_contract.into(),
-            confirmed,
-            created_at: String::new(),
-            updated_at: String::new(),
-        };
-        let resolved = latest_rollover_contracts(&[
-            row("EB0", "2026-10-20 09:05:00", "", false),
-            row("EB0", "2026-11-25 21:05:00", "eb2612", true),
-            row("EB0", "2026-12-01 09:05:00", "eb2701", true),
-            row("EB0", "2026-12-01 21:05:00", "eb2702", false),
-        ]);
-        assert_eq!(resolved.get("EB0").map(String::as_str), Some("eb2701"));
     }
 
     #[test]

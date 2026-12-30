@@ -238,7 +238,11 @@ pub fn spawn(ctx: Arc<ServerContext>, execution: tokio::runtime::Handle) {
                         }
                     });
                 }
-                execution.spawn(run_account(ctx.clone(), r, tokio::runtime::Handle::current()));
+                execution.spawn(run_account(
+                    ctx.clone(),
+                    r,
+                    tokio::runtime::Handle::current(),
+                ));
             }
         }
         for (_, sidecar) in ctx.ctp_sidecars.lock().await.drain() {
@@ -362,7 +366,7 @@ impl HistoryCache {
         needs: HistoryRequirements,
         applied: Option<&HistoryVersion>,
     ) -> anyhow::Result<Option<LoadedHistory>> {
-        use n_core::storage::{cache_revisions::market_history_revision, repo};
+        use n_core::storage::{actual, repo};
         let (symbol, timeframe) = key;
         let slot = self
             .slots
@@ -373,7 +377,7 @@ impl HistoryCache {
             .clone();
         let mut slot = slot.lock().await;
         for _ in 0..3 {
-            let revision = market_history_revision(db, symbol).await?;
+            let revision = actual::strategy_revision(db, symbol).await?;
             let version = (strategy_revision.to_owned(), revision, needs);
             if applied == Some(&version) {
                 return Ok(None);
@@ -396,14 +400,22 @@ impl HistoryCache {
                     rollovers: None,
                 },
             };
+            if revision < 0 && data.bars.is_empty() {
+                // A new instrument is still warming up. Do not advance the
+                // account cursor or dispatch an empty replacement history.
+                return Ok(None);
+            }
             if needs.raw && data.raw.is_none() {
                 data.raw = Some(services.shared_raw_for(symbol).await?);
             }
             if needs.rollovers && data.rollovers.is_none() {
+                let mut markers = repo::symbol_rollovers(db, symbol).await?;
+                if revision < 0 {
+                    // Older chart transitions belong to different instruments.
+                    markers = markers.pop().into_iter().collect();
+                }
                 data.rollovers = Some(Arc::new(
-                    repo::symbol_rollovers(db, symbol)
-                        .await?
-                        .into_iter()
+                    markers.into_iter()
                         .map(|v| n_core::derive::rollover::RolloverRecord {
                             symbol: v.symbol,
                             ts: v.ts,
@@ -415,7 +427,7 @@ impl HistoryCache {
                 ));
             }
             // A write during the reads may have mixed two database versions.
-            if market_history_revision(db, symbol).await? == revision {
+            if actual::strategy_revision(db, symbol).await? == revision {
                 *slot = Some((revision, data.clone()));
                 return Ok(Some(LoadedHistory { version, data }));
             }
@@ -614,14 +626,18 @@ async fn apply_history(
         None if key.1 == "15m" => engine.last_bar(&key.0).await,
         None => None,
     };
+    // Pre-main candles are indicator inputs only. Replay closed-bar events
+    // starting at the actual rollover even if the account was offline.
+    let bars = &update.data.bars;
+    let start = if update.version.1 < 0 {
+        bars.iter().position(|b| b.rollover).unwrap_or(bars.len())
+    } else {
+        0
+    };
+    let active = &bars[start..];
     let pending = match last {
-        Some(last) => update
-            .data
-            .bars
-            .iter()
-            .filter(|b| b.dt.to_bar_ts() > last)
-            .collect::<Vec<_>>(),
-        None => update.data.bars.last().into_iter().collect(),
+        Some(last) => &active[active.partition_point(|b| b.dt.to_bar_ts() <= last)..],
+        None => &active[active.len().saturating_sub(1)..],
     };
     for bar in pending {
         let timestamp = bar.dt.to_bar_ts();
@@ -647,9 +663,7 @@ async fn apply_history(
         engine
             .reconcile_entry_age(
                 &key.0,
-                &update
-                    .data
-                    .bars
+                &active
                     .iter()
                     .map(|b| b.dt.to_bar_ts())
                     .collect::<Vec<_>>(),
@@ -924,7 +938,11 @@ fn slow_cycle_summary_keeps_the_slowest_breakdown_and_counts_expired_quotes() {
     assert_eq!(summary.max_waiting_batches, 4);
 }
 
-async fn run_account(ctx: Arc<ServerContext>, r: Arc<InstanceRuntime>, background: tokio::runtime::Handle) {
+async fn run_account(
+    ctx: Arc<ServerContext>,
+    r: Arc<InstanceRuntime>,
+    background: tokio::runtime::Handle,
+) {
     let Some(mut rx) = r.quote_rx.lock().await.take() else {
         return;
     };
@@ -934,8 +952,10 @@ async fn run_account(ctx: Arc<ServerContext>, r: Arc<InstanceRuntime>, backgroun
     // The UI publisher and history loader must stay off the execution pool.
     let (_publisher, mut history) = {
         let _background = background.enter();
-        (InstancePublisher::spawn(ctx.clone(), r.clone(), diagnostics.clone()),
-         HistoryLoader::spawn(ctx.clone(), r.clone()))
+        (
+            InstancePublisher::spawn(ctx.clone(), r.clone(), diagnostics.clone()),
+            HistoryLoader::spawn(ctx.clone(), r.clone()),
+        )
     };
     let mut last_bars = HashMap::<(String, String), String>::new();
     let mut history_errors = HashMap::<HistoryKey, String>::new();
@@ -952,8 +972,15 @@ async fn run_account(ctx: Arc<ServerContext>, r: Arc<InstanceRuntime>, backgroun
                 AccountEvent::Tick => (None, None),
                 AccountEvent::Closed => break,
             };
-        let queue_age = quotes.as_ref().and_then(|b| b.enqueued).map(|t| t.elapsed()).unwrap_or_default();
-        let dispatch_elapsed = quotes.as_ref().map(|b| b.dispatch_elapsed).unwrap_or_default();
+        let queue_age = quotes
+            .as_ref()
+            .and_then(|b| b.enqueued)
+            .map(|t| t.elapsed())
+            .unwrap_or_default();
+        let dispatch_elapsed = quotes
+            .as_ref()
+            .map(|b| b.dispatch_elapsed)
+            .unwrap_or_default();
         let waiting_batches_at_start = rx.len();
         queue_high_water = queue_high_water.max(waiting_batches_at_start);
         let quotes = quotes.map(|events| crate::runtime::drain_quote_batches(&mut rx, events));
@@ -967,7 +994,11 @@ async fn run_account(ctx: Arc<ServerContext>, r: Arc<InstanceRuntime>, backgroun
         let mut cycle = AccountCycleTimings {
             queue_age,
             batch_id: quotes.as_ref().map_or(0, |b| b.batch_id),
-            receive_to_consumer: quotes.as_ref().and_then(|b| b.received).map(|t| t.elapsed()).unwrap_or_default(),
+            receive_to_consumer: quotes
+                .as_ref()
+                .and_then(|b| b.received)
+                .map(|t| t.elapsed())
+                .unwrap_or_default(),
             dispatch_elapsed,
             batch_quotes,
             waiting_batches_at_start,

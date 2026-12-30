@@ -1,8 +1,8 @@
 //! T1.8.1 consumes account-independent zone observations.
 //! The legacy ID remains stable for saved revisions, orders and fills.
 //! Orders, sizing, quote protection and lifecycle belong to the shared executor.
-use super::{strategy::*, signals::*, execution::ConditionState};
-use std::collections::{HashSet, HashMap};
+use super::{execution::ConditionState, signals::*, strategy::*};
+use std::collections::{HashMap, HashSet};
 
 use anyhow::{ensure, Result};
 use chrono::{Datelike, Timelike};
@@ -18,7 +18,7 @@ pub fn definition() -> StrategyDefinition {
         revision: "1".into(),
         exit_policy: "zone_structure_v1".into(),
         sizing_policy: "fixed_v1".into(),
-        parameters: Value::Null,
+        parameters: json!(T181::default()),
     }
 }
 pub(super) fn validate(d: &StrategyDefinition) -> Result<()> {
@@ -27,25 +27,52 @@ pub(super) fn validate(d: &StrategyDefinition) -> Result<()> {
         "关键区域结构保护仅用于关键区域策略"
     );
     if d.strategy_id == ID {
+        T181::from_parameters(&d.parameters)?;
         ensure!(
             d.code_version == VERSION
                 && d.sizing_policy == "fixed_v1"
-                && d.exit_policy == "zone_structure_v1"
-                && d.parameters.is_null(),
+                && d.exit_policy == "zone_structure_v1",
             "关键区域 T1.8.1 须使用固定一手和结构保护退出"
         );
     }
     Ok(())
 }
 pub(super) fn register(r: &mut StrategyRegistry) {
-    r.register_exit("zone_structure_v1", std::sync::Arc::new(T181));
-    r.register_strategy(ID, VERSION, |_| Ok(Box::new(T181)));
+    r.register_exit("zone_structure_v1", std::sync::Arc::new(T181::default()));
+    r.register_strategy(ID, VERSION, |p| Ok(Box::new(T181::from_parameters(p)?)));
 }
 pub(super) fn preset() -> Value {
     json!({"id":ID,"label":"关键区域 · T1.8.1 结构保护","definition":definition()})
 }
 
-struct T181;
+#[derive(Default, serde::Deserialize, serde::Serialize)]
+#[serde(default, deny_unknown_fields)]
+struct T181 {
+    flat_before_weekend: bool,
+    flat_before_holiday: bool,
+}
+
+impl T181 {
+    fn from_parameters(value: &Value) -> Result<Self> {
+        // Original saved revisions had no parameters and mandated both exits.
+        if value.is_null() {
+            return Ok(Self {
+                flat_before_weekend: true,
+                flat_before_holiday: true,
+            });
+        }
+        ensure!(value.is_object(), "关键区域参数须为对象");
+        Ok(serde_json::from_value(value.clone())?)
+    }
+
+    fn closes_positions(&self, reason: &str) -> bool {
+        match reason {
+            "pre_weekend" => self.flat_before_weekend,
+            "pre_holiday" => self.flat_before_holiday,
+            _ => false,
+        }
+    }
+}
 impl Strategy for T181 {
     fn signal_policy(&self) -> SignalPolicy {
         SignalPolicy {
@@ -258,7 +285,12 @@ impl Strategy for T181 {
                 return Ok(vec![]);
             };
             let mut actions = vec![];
-            for p in c.positions.iter().filter(|p| !p.is_closed && p.volume > 0) {
+            // Entry cancellation remains independent of the holding policy.
+            for p in c
+                .positions
+                .iter()
+                .filter(|p| self.closes_positions(reason) && !p.is_closed && p.volume > 0)
+            {
                 actions.push(TradeIntent::Close {
                     position_id: p.id.clone(),
                     direction: if p.direction == "up" {
@@ -481,4 +513,27 @@ fn structural_stop(
         stop: update.stop,
         exit: update.crossed.then_some((reason, update.stop)),
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn independent_calendar_exits_and_frozen_revisions() {
+        for weekend in [false, true] {
+            for holiday in [false, true] {
+                let strategy = T181::from_parameters(&json!({
+                    "flat_before_weekend": weekend,
+                    "flat_before_holiday": holiday,
+                }))
+                .unwrap();
+                assert_eq!(strategy.closes_positions("pre_weekend"), weekend);
+                assert_eq!(strategy.closes_positions("pre_holiday"), holiday);
+            }
+        }
+        let frozen = T181::from_parameters(&Value::Null).unwrap();
+        assert!(frozen.closes_positions("pre_weekend"));
+        assert!(frozen.closes_positions("pre_holiday"));
+    }
 }

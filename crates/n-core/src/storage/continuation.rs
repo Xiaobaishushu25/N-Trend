@@ -160,7 +160,7 @@ async fn observe_at(db: &DatabaseConnection, e: &Event, bars: &[Bar], now: i64) 
         if repo::get_setting(db, "signal_origin").await?.as_deref() == Some("historical_rebuild") {
             return Ok(());
         }
-        let raw: Vec<_> = repo::raw_klines_tail(db, &e.symbol, Some(72))
+        let raw: Vec<_> = super::actual::strategy_tail(db, &e.symbol, 72)
             .await?
             .into_iter()
             .map(|v| Kline {

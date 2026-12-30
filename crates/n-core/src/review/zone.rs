@@ -116,7 +116,7 @@ impl ReviewEngine {
         FROM zone_state z JOIN symbols s ON s.code=z.symbol AND s.enabled=1
         LEFT JOIN review_zone_heads h USING(symbol)
         LEFT JOIN market_series_revisions r ON r.symbol=z.symbol AND r.timeframe='5m'
-        WHERE z.version=?1 AND z.caught_up=1 AND z.series=(SELECT coalesce(sum(revision),0) FROM market_series_revisions WHERE symbol=z.symbol AND timeframe IN ('15m','rollovers'))
+        WHERE z.version=?1 AND z.caught_up=1 AND z.series=(SELECT series FROM zone_inputs WHERE symbol=z.symbol)
         AND (h.generation IS NULL OR h.generation<>z.generation OR h.raw_revision<>coalesce(r.revision,0) OR h.version<>?1 OR (?2<>'' AND h.rebuild_day<>?2))
         ORDER BY z.symbol<=?3,z.symbol LIMIT 1";
         let Some(row) = self
@@ -135,7 +135,7 @@ impl ReviewEngine {
         };
         let symbol: String = row.try_get("", "symbol")?;
         cursor.clone_from(&symbol);
-        let origin: String = row.try_get("", "origin")?;
+        let mut origin: String = row.try_get("", "origin")?;
         let end: String = row.try_get("", "bar_end")?;
         let generation: i64 = row.try_get("", "generation")?;
         let raw_rev: i64 = row.try_get("", "raw")?;
@@ -143,8 +143,12 @@ impl ReviewEngine {
         let previous = row
             .try_get::<Option<String>>("", "rebuild_day")?
             .unwrap_or_default();
-        let full = !day.is_empty() && day != previous;
-        let rebuild_day = if full { day } else { previous };
+        let actual = crate::storage::actual::head(&self.db, &symbol).await?;
+        if let Some((_, _, first)) = &actual {
+            origin = first.clone();
+        }
+        let full = actual.is_none() && !day.is_empty() && day != previous;
+        let rebuild_day = if !day.is_empty() { day } else { previous };
         let old_rev = row
             .try_get::<Option<i64>>("", "raw_revision")?
             .unwrap_or_default();
@@ -158,7 +162,8 @@ impl ReviewEngine {
                 .try_get::<Option<String>>("", "old_origin")?
                 .as_ref()
                 .is_some_and(|o| o < &origin);
-        let reusable = !full
+        let reusable = actual.is_none()
+            && !full
             && row.try_get::<Option<String>>("", "old_origin")?.as_ref() == Some(&origin)
             && row.try_get::<Option<f64>>("", "old_tick")? == Some(tick);
         let mut old = BTreeMap::new();
@@ -194,6 +199,12 @@ impl ReviewEngine {
                 .query_all(sql(candidates, vec![symbol.clone().into()]))
                 .await?
             {
+                if actual
+                    .as_ref()
+                    .is_some_and(|a| r.try_get::<String>("", "bar_end").is_ok_and(|ts| ts < a.2))
+                {
+                    continue;
+                }
                 collect(
                     &mut plans,
                     &symbol,
@@ -211,10 +222,17 @@ impl ReviewEngine {
             None
         };
         let raw = if full || !plans.is_empty() {
-            services.shared_raw_for(&symbol).await?
+            if actual.is_some() {
+                std::sync::Arc::new(
+                    crate::storage::actual::feed(&self.db, &symbol, 5, false).await?,
+                )
+            } else {
+                services.shared_raw_for(&symbol).await?
+            }
         } else {
             Default::default()
         };
+        let specs = crate::storage::instrument_specs::Timeline::load(&self.db, &symbol).await?;
         let (updates, removed) = tokio::task::spawn_blocking(move || -> Result<_> {
             let mut roll = HashSet::new();
             if let Some(bars) = bars {
@@ -264,6 +282,7 @@ impl ReviewEngine {
                         }
                     }
                 }
+                let (historical_tick, multiplier, _) = specs.at(&name, &s.warning_ts, Some(tick), multiplier);
                 let start = raw.partition_point(|b| b.datetime < s.warning_ts);
                 let signal = ReferenceSignal {
                     symbol: name.clone(),
@@ -279,7 +298,7 @@ impl ReviewEngine {
                     &raw[start..],
                     &roll,
                     &cal,
-                    Some(tick),
+                    historical_tick,
                     multiplier,
                     "key_zone",
                     &cutoff,
@@ -310,7 +329,7 @@ impl ReviewEngine {
         let tx = self.db.begin().await?;
         let result=tx.execute(sql("INSERT INTO review_zone_heads(symbol,generation,raw_revision,rebuild_day,origin,tick,version)
         SELECT symbol,generation,?3,?4,origin,tick,version FROM zone_state WHERE symbol=?1 AND generation=?2 AND caught_up=1
-        AND series=(SELECT coalesce(sum(revision),0) FROM market_series_revisions WHERE symbol=?1 AND timeframe IN ('15m','rollovers'))
+        AND series=(SELECT series FROM zone_inputs WHERE symbol=?1)
         AND coalesce((SELECT revision FROM market_series_revisions WHERE symbol=?1 AND timeframe='5m'),0)=?3
         ON CONFLICT(symbol) DO UPDATE SET generation=excluded.generation,raw_revision=excluded.raw_revision,rebuild_day=excluded.rebuild_day,origin=excluded.origin,tick=excluded.tick,version=excluded.version",
         vec![symbol.clone().into(),generation.into(),raw_rev.into(),rebuild_day.into()])).await?;

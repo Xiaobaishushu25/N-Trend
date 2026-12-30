@@ -10,6 +10,18 @@ pub struct CtpTraderClient {
     base_url: String,
     expected_identity: std::sync::Arc<std::sync::RwLock<Option<(String, String)>>>,
     http: Client,
+    contracts: std::sync::Arc<
+        std::sync::RwLock<
+            std::collections::HashMap<
+                String,
+                (
+                    crate::storage::instrument_specs::Contract,
+                    bool,
+                    std::time::Instant,
+                ),
+            >,
+        >,
+    >,
 }
 
 #[cfg(test)]
@@ -104,7 +116,7 @@ mod tests {
             *instrument_id = "bu2701".into();
             *price_tick = 0.0;
         }
-        assert_eq!(zero_tick_ev.to_execution_quote().unwrap().tick, 2.0);
+        assert_eq!(zero_tick_ev.to_execution_quote().unwrap().tick, 1.0);
     }
 
     #[tokio::test]
@@ -533,12 +545,18 @@ impl CtpTraderClient {
         Self {
             base_url,
             http,
+            contracts: Default::default(),
             expected_identity: std::sync::Arc::new(std::sync::RwLock::new(None)),
         }
     }
 
     pub fn expect_identity(&self, broker: &str, user: &str) {
-        *self.expected_identity.write().unwrap() = Some((broker.into(), user.into()));
+        let mut current = self.expected_identity.write().unwrap();
+        let new = Some((broker.into(), user.into()));
+        if *current != new {
+            self.contracts.write().unwrap().clear();
+            *current = new;
+        }
     }
     fn mutation(&self, path: &str) -> reqwest::RequestBuilder {
         let mut request = self.http.post(format!("{}{}", self.base_url, path));
@@ -673,6 +691,81 @@ impl CtpTraderClient {
         Ok(res)
     }
 
+    pub async fn query_specs(
+        &self,
+        ids: &[String],
+        refresh: bool,
+    ) -> Result<crate::storage::instrument_specs::Report> {
+        Ok(self
+            .mutation("/instrument/specs")
+            .json(&serde_json::json!({"instruments":ids,"refresh":refresh}))
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?)
+    }
+    pub fn apply_specs(
+        &self,
+        report: &crate::storage::instrument_specs::Report,
+        specs: &[crate::storage::instrument_specs::Spec],
+    ) {
+        use crate::storage::instrument_specs::trading_day;
+        let day = trading_day();
+        let mut cache = self.contracts.write().unwrap();
+        cache.clear();
+        if report.day != day {
+            return;
+        }
+        for r in &report.rows {
+            if !r.valid()
+                || r.trading_day != day
+                || !(0..=3900).contains(&(chrono::Utc::now().timestamp() - r.updated_at as i64))
+            {
+                continue;
+            }
+            let id = r.instrument_id.to_ascii_uppercase();
+            let main = specs
+                .iter()
+                .find(|x| x.symbol.eq_ignore_ascii_case(&format!("{}0", r.product)));
+            let allowed = main.is_some_and(|x| {
+                x.instrument == r.key()
+                    && x.status != "conflict"
+                    && x.tick == r.price_tick
+                    && x.multiple == Some(r.volume_multiple)
+                    && x.sources.iter().any(|o| {
+                        o["source"] == "tq"
+                            && o["day"] == day
+                            && o["multiple"] == r.volume_multiple
+                            && chrono::Utc::now().timestamp() - o["at"].as_i64().unwrap_or(0) < 5400
+                    })
+            });
+            cache.insert(id, (r.clone(), allowed, std::time::Instant::now()));
+        }
+    }
+    pub(super) fn contract_multiple(&self, id: &str) -> Option<f64> {
+        self.contracts
+            .read()
+            .unwrap()
+            .get(&id.to_ascii_uppercase())
+            .map(|(r, _, _)| r.volume_multiple as f64)
+    }
+    pub(crate) fn verified_spec(
+        &self,
+        id: &str,
+        exchange: &str,
+        tick: f64,
+    ) -> Option<crate::storage::instrument_specs::Contract> {
+        self.expected_identity.read().unwrap().as_ref()?;
+        let cache = self.contracts.read().unwrap();
+        let (r, ok, at) = cache.get(&id.to_ascii_uppercase())?;
+        (*ok && r.is_trading
+            && r.exchange_id.eq_ignore_ascii_case(exchange)
+            && r.price_tick == tick
+            && at.elapsed().as_secs() < 90
+            && r.trading_day == crate::storage::instrument_specs::trading_day())
+            .then(|| r.clone())
+    }
     pub async fn insert_order(&self, req: &OrderInsertRequest) -> Result<OrderInsertResponse> {
         let url = format!("{}/order/insert", self.base_url);
         let resp = self

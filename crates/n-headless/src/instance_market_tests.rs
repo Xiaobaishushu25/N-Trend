@@ -251,12 +251,11 @@ async fn stalled_state_lock_does_not_stop_subscription_refresh_recovery_or_fifo_
     rx.recv_timeout(Duration::from_secs(3))
         .expect("entered callback under state lock");
     let start = Instant::now();
-    let mut cache = HashMap::new();
     let mut last_id = 0;
     for seq in 0..65 {
         let started = Instant::now();
         if seq % 16 == 0 {
-            let plan = collect_ctp_subscriptions(&ctx, &mut cache).await;
+            let plan = collect_ctp_subscriptions(&ctx).await;
             assert!(plan.raw_codes.contains(&"pb2701".to_string()));
         }
         handle_market_recovered(&ctx).await;

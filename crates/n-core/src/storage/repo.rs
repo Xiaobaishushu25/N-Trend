@@ -249,20 +249,6 @@ pub async fn delete_symbol_rollovers(db: &DatabaseConnection, symbol: &str) -> R
     Ok(())
 }
 
-pub async fn delete_symbol_rollover(
-    db: &impl ConnectionTrait,
-    symbol: &str,
-    ts: &str,
-) -> Result<()> {
-    rollovers::Entity::delete_many()
-        .filter(rollovers::Column::Symbol.eq(symbol))
-        .filter(rollovers::Column::Ts.eq(ts))
-        .exec(db)
-        .await
-        .context("删除单条换月记录失败")?;
-    Ok(())
-}
-
 pub async fn symbol_rollovers(
     db: &impl ConnectionTrait,
     symbol: &str,
@@ -275,38 +261,6 @@ pub async fn symbol_rollovers(
         .context("查询换月记录失败")?)
 }
 
-/// 全部换月记录：刷新结果时用来判断哪些品种有新确认的换月。
-pub async fn all_rollovers(db: &DatabaseConnection) -> Result<Vec<rollovers::Model>> {
-    Ok(rollovers::Entity::find()
-        .all(db)
-        .await
-        .context("查询全部换月记录失败")?)
-}
-
-/// 批量 upsert 换月记录：同一 symbol+ts 覆盖为最新确认结果。
-pub async fn upsert_rollovers(
-    db: &impl ConnectionTrait,
-    rows: Vec<rollovers::ActiveModel>,
-) -> Result<()> {
-    if rows.is_empty() {
-        return Ok(());
-    }
-    rollovers::Entity::insert_many(rows)
-        .on_conflict(
-            OnConflict::columns([rollovers::Column::Symbol, rollovers::Column::Ts])
-                .update_columns([
-                    rollovers::Column::FromContract,
-                    rollovers::Column::ToContract,
-                    rollovers::Column::Confirmed,
-                    rollovers::Column::UpdatedAt,
-                ])
-                .to_owned(),
-        )
-        .exec(db)
-        .await
-        .context("写入换月记录失败")?;
-    Ok(())
-}
 pub async fn latest_ts(
     db: &DatabaseConnection,
     symbol: &str,
@@ -678,7 +632,17 @@ pub async fn list_symbols(
     if only_enabled {
         q = q.filter(symbols::Column::Enabled.eq(true));
     }
-    Ok(q.all(db).await.context("查询品种失败")?)
+    let mut rows = q.all(db).await.context("查询品种失败")?;
+    // Keep raw configuration for administration. Scans use the exact contract's tick.
+    if only_enabled {
+        let ticks = super::instrument_specs::analysis_ticks(db).await?;
+        for row in &mut rows {
+            if let Some(tick) = ticks.get(&row.code) {
+                row.tick_size = *tick;
+            }
+        }
+    }
+    Ok(rows)
 }
 
 pub async fn symbol_exists(db: &DatabaseConnection, code: &str) -> Result<bool> {
@@ -3157,41 +3121,6 @@ mod tests {
         let all = all_settings(&db).await.unwrap();
         assert_eq!(all.get("a").map(String::as_str), Some("9"));
         assert_eq!(all.get("b").map(String::as_str), Some("2"));
-    }
-
-    #[tokio::test]
-    async fn rollovers_roundtrip_and_delete() {
-        let db = test_db().await;
-        let row = |from: &str, to: &str, confirmed: bool| rollovers::ActiveModel {
-            symbol: Set("BU0".to_string()),
-            ts: Set("2026-08-05 21:05:00".to_string()),
-            from_contract: Set(from.to_string()),
-            to_contract: Set(to.to_string()),
-            confirmed: Set(confirmed),
-            created_at: Set("2026-08-05 21:10:00".to_string()),
-            updated_at: Set("2026-08-05 21:10:00".to_string()),
-        };
-        upsert_rollovers(
-            &db,
-            vec![
-                row("BU2609", "BU2610", false),
-                row("BU2609", "BU2610", true),
-            ],
-        )
-        .await
-        .unwrap();
-
-        let rows = symbol_rollovers(&db, "BU0").await.unwrap();
-        assert_eq!(rows.len(), 1);
-        assert!(rows[0].confirmed);
-        assert_eq!(rows[0].from_contract, "BU2609");
-
-        let all = all_rollovers(&db).await.unwrap();
-        assert_eq!(all.len(), 1);
-        assert_eq!(all[0].symbol, "BU0");
-
-        delete_symbol_rollovers(&db, "BU0").await.unwrap();
-        assert!(symbol_rollovers(&db, "BU0").await.unwrap().is_empty());
     }
 
     #[tokio::test]

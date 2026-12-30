@@ -9,6 +9,14 @@ use std::{
     sync::{Arc, RwLock},
 };
 
+/// Strategy-owned settings retained at their original JSON keys for persisted
+/// revisions, comparison runs and older clients.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StrategyOptions {
+    #[serde(default)]
+    pub min_entry_risk_ticks: u32,
+}
+
 pub const N_STRATEGY: &str = "n_pattern";
 pub const N_VERSION: &str = "1";
 
@@ -291,6 +299,16 @@ pub trait Strategy: Send + Sync {
     ) -> EntryDecision {
         EntryDecision::Allow
     }
+    /// Final strategy decision using the exact revision saved with this order.
+    fn check_submission(
+        &self,
+        frozen: &FrozenPlan,
+        quote: &ExecutionQuote,
+        price: f64,
+        now: i64,
+    ) -> EntryDecision {
+        self.check_entry(&frozen.plan, quote, price, now)
+    }
     fn entry_constraints(&self) -> EntryConstraints {
         EntryConstraints::default()
     }
@@ -486,6 +504,15 @@ impl Strategy for SharedStrategy {
         now: i64,
     ) -> EntryDecision {
         self.0.check_portfolio(plan, portfolio, now)
+    }
+    fn check_submission(
+        &self,
+        frozen: &FrozenPlan,
+        quote: &ExecutionQuote,
+        price: f64,
+        now: i64,
+    ) -> EntryDecision {
+        self.0.check_submission(frozen, quote, price, now)
     }
     fn entry_constraints(&self) -> EntryConstraints {
         self.0.entry_constraints()
@@ -709,6 +736,24 @@ struct NPatternStrategy {
     energy_only: bool,
 }
 impl Strategy for NPatternStrategy {
+    fn check_submission(
+        &self,
+        frozen: &FrozenPlan,
+        quote: &ExecutionQuote,
+        price: f64,
+        now: i64,
+    ) -> EntryDecision {
+        if !self.energy_only {
+            let minimum = frozen.execution.strategy_options.min_entry_risk_ticks;
+            let ticks = frozen.plan.risk_per_unit / quote.tick;
+            if minimum > 0 && ticks + 1e-6 < f64::from(minimum) {
+                return EntryDecision::Wait(format!(
+                    "入场筛选：止损距离{ticks:.2} tick小于{minimum} tick，暂缓新开仓"
+                ));
+            }
+        }
+        self.check_entry(&frozen.plan, quote, price, now)
+    }
     fn signal_policy(&self) -> SignalPolicy {
         let mut p = SignalPolicy {
             require_pattern_receipt: true,

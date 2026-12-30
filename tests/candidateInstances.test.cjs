@@ -27,7 +27,7 @@ function setup({ p3V4 = false, p4V5 = false } = {}) {
       throw Error(name)
     } }
   const source = fs.readFileSync('src/components/TraderInstancesPanel.vue', 'utf8').match(/<script setup lang="ts">([\s\S]*?)<\/script>/)[1]
-  const compiled = ts.transpileModule(source + '\nexport { applyPreset, strategy, parameters, config, createPreset, contracts, create, kind, error, dialog, dialogError, formatErrorMessage, p3ExitMode, p3Budget, p3MaxLots, p3MinNetRr, onStrategyVersionChanged, isP4V3, p4MinV3Clean, p4MaxTargetAtr, p4NoFollowStopR, p4S1LockRatio, p4TrailActivateR, p4TrailDistanceR, openDelete, deleteInstance, deleteConfirmation };', { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } })
+  const compiled = ts.transpileModule(source + '\nexport { zoneWeekendExit, zoneHolidayExit, applyPreset, strategy, parameters, config, createPreset, contracts, create, kind, error, dialog, dialogError, formatErrorMessage, p3ExitMode, p3Budget, p3MaxLots, p3MinNetRr, onStrategyVersionChanged, isP4V3, p4MinV3Clean, p4MaxTargetAtr, p4NoFollowStopR, p4S1LockRatio, p4TrailActivateR, p4TrailDistanceR, openDelete, deleteInstance, deleteConfirmation };', { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } })
   vm.runInNewContext(compiled.outputText, context)
   return { ui: context.exports, trader, preset, p3Preset, calls }
 }
@@ -83,6 +83,24 @@ test('switching a P3 instance to V4 locks the exit and lots while preserving its
   assert.equal(parameters.risk_budget_yuan, 450)
 })
 
+test('zone preset clears inherited stop filters and keeps calendar exits independent', () => {
+  const { ui, trader } = setup()
+  trader.instanceCatalog.modules.presets.push({ id: 'key_zone', definition: {
+    strategy_id: 'key_zone', parameters: { flat_before_weekend: false, flat_before_holiday: false },
+  } })
+  ui.config.value = { mode: 'MonitorOnly', min_entry_risk_ticks: 10 }
+  ui.applyPreset('key_zone')
+  assert.equal(ui.config.value.min_entry_risk_ticks, 0)
+  assert.equal(ui.zoneWeekendExit.value, false)
+  ui.zoneHolidayExit.value = true
+  assert.equal(ui.zoneWeekendExit.value, false)
+  assert.equal(ui.zoneHolidayExit.value, true)
+  ui.parameters.value = 'null'
+  assert.equal(ui.zoneWeekendExit.value, true)
+  ui.zoneWeekendExit.value = false
+  assert.equal(ui.zoneHolidayExit.value, true)
+})
+
 test('P2 preset pairs its modules, preserves mode, and copies frozen parameters', () => {
   const { ui, preset } = setup()
   ui.config.value = { mode: 'MonitorOnly', slippage_ticks: 2, min_entry_risk_ticks: 0, default_large_volume: 8, default_small_volume: 4 }
@@ -90,7 +108,7 @@ test('P2 preset pairs its modules, preserves mode, and copies frozen parameters'
   assert.equal(ui.strategy.value.exit_policy, 'p2_fixed_exit_v1')
   assert.equal(ui.strategy.value.sizing_policy, 'candidate_one_lot_v1')
   assert.equal(ui.config.value.mode, 'MonitorOnly')
-  assert.equal(ui.config.value.min_entry_risk_ticks, 10)
+  assert.equal(ui.config.value.min_entry_risk_ticks, 0)
   assert.equal(ui.config.value.default_large_volume, 1)
   ui.strategy.value.parameters.fees.id = 'edited'
   assert.equal(preset.definition.parameters.fees.id, 'frozen')
@@ -109,7 +127,7 @@ test('creation sends a paired P2 definition and a conservative execution configu
   const payload = calls[0][2]
   assert.equal(payload.strategy.strategy_id, 'n_p2')
   assert.equal(payload.config.mode, 'SemiAuto')
-  assert.equal(payload.config.min_entry_risk_ticks, 10)
+  assert.equal(payload.config.min_entry_risk_ticks, 0)
   assert.equal(payload.config.entry_offset_ticks, 0)
   assert.equal(payload.config.exit_offset_ticks, 0)
   assert.equal(payload.account.config.contracts.PB2611.open_fee_per_lot, 3)

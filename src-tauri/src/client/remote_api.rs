@@ -1241,6 +1241,15 @@ impl RemoteApiClient {
         Ok(response.get("data").cloned().unwrap_or(response))
     }
 
+    pub async fn instrument_specs(&self, action: &str) -> Result<Value, ApiErrorResponse> {
+        let (method, path) = match action {
+            "refresh" => (Method::POST, "instrument-specs/refresh"),
+            "history" => (Method::GET, "instrument-specs/history"),
+            _ => (Method::GET, "instrument-specs"),
+        };
+        Self::unwrap_api_data(self.execute(self.request(method, path)).await?)
+    }
+
     pub async fn get_fee_schedule(&self) -> Result<Value, ApiErrorResponse> {
         let response: Value = self
             .execute(self.request(Method::GET, "trader/fee-schedule"))

@@ -236,7 +236,7 @@ fn changed_parameters_create_a_new_batch_and_evidence_is_immutable() {
     let now = ts("2026-10-20 10:00:00");
     let mut b = ComparisonBook::default();
     let mut cfg = ExecutionConfig::default();
-    cfg.min_entry_risk_ticks = 0;
+    cfg.strategy_options.min_entry_risk_ticks = 0;
     b.register(&signal("one", now, 10.0), &cfg, now);
     b.attach_evidence(
         "one",
@@ -246,12 +246,12 @@ fn changed_parameters_create_a_new_batch_and_evidence_is_immutable() {
         "one",
         serde_json::json!({"event_logic_version":"7","score":4.0}),
     );
-    cfg.min_entry_risk_ticks = 10;
+    cfg.strategy_options.min_entry_risk_ticks = 10;
     b.register(&signal("two", now + 1, 10.0), &cfg, now + 1);
     assert_eq!(b.runs.len(), 2);
     assert_ne!(b.runs[0].definition.id, b.runs[1].definition.id);
     assert_eq!(
-        b.runs[0].definition.execution_config.min_entry_risk_ticks,
+        b.runs[0].definition.execution_config.strategy_options.min_entry_risk_ticks,
         0
     );
     assert_eq!(
@@ -554,7 +554,7 @@ fn shadow_contracts_remain_subscribed_after_a_real_filter_would_skip_the_signal(
     let now = ts("2026-10-20 10:00:00");
     let mut b = ComparisonBook::default();
     let mut cfg = ExecutionConfig::default();
-    cfg.min_entry_risk_ticks = 10;
+    cfg.strategy_options.min_entry_risk_ticks = 10;
     b.register(&signal("one", now, 5.0), &cfg, now);
     b.advance(&quote(now, 100.0), now);
     assert!(b.contracts().contains("pb2611"));

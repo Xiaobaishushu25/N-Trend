@@ -7,11 +7,32 @@ import {
   zhCN,
   dateZhCN,
 } from 'naive-ui'
-import { onBeforeUnmount, onMounted } from 'vue'
+import { onBeforeUnmount, onMounted, watch } from 'vue'
+import { invoke } from '@tauri-apps/api/core'
+import { installSpecs, type SpecData } from './utils/multipliers'
 import AppLayout from './components/AppLayout.vue'
 import { useAppStore } from './stores/app'
 
 const appStore = useAppStore()
+watch(() => appStore.isOnline, (online, _, cleanup) => {
+  if (!online) {
+    installSpecs({items:[],defaults:{}})
+    return
+  }
+  let active=true, busy=false
+  const update=async () => {
+    if(busy) return
+    busy=true
+    try {
+      const data=await invoke<SpecData>('instrument_specs',{action:'list'})
+      if(active) installSpecs(data)
+    } catch(e){ console.warn('合约参数暂不可用', e) }
+    finally {busy=false}
+  }
+  void update()
+  const timer=window.setInterval(update, 15000)
+  cleanup(()=>{active=false;window.clearInterval(timer)})
+},{immediate:true})
 
 /** 全局禁用浏览器默认右键菜单：整个 App 内右键统一走自定义菜单，但放行输入框让原生粘贴菜单正常呼出 */
 function preventNativeContextMenu(e: MouseEvent) {

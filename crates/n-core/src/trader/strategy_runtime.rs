@@ -669,12 +669,6 @@ impl ExecutionEngine {
                 "策略撤单重试间隔必须为{wait}秒"
             );
         }
-        if constraints.terminal_rejections {
-            anyhow::ensure!(
-                cfg.min_entry_risk_ticks == 10,
-                "候选策略最小入场风险必须为10 tick"
-            );
-        }
         let mut current = self.config.write().await;
         let mut s = self.state.lock().await;
         anyhow::ensure!(
@@ -1525,12 +1519,6 @@ impl ExecutionEngine {
             anyhow::ensure!(
                 cfg.order_wait_seconds == wait,
                 "策略撤单重试间隔必须为{wait}秒"
-            );
-        }
-        if constraints.terminal_rejections {
-            anyhow::ensure!(
-                cfg.min_entry_risk_ticks == 10,
-                "候选策略最小入场风险固定为10 tick"
             );
         }
         anyhow::ensure!(

@@ -1,91 +1,40 @@
-/**
- * 国内期货品种合约乘数与点数/金额盈亏核算工具
- */
-
-export const DEFAULT_MULTIPLIERS: Record<string, number> = {
-  // 黑色系
-  RB: 10,   // 螺纹钢 10吨/手
-  HC: 10,   // 热卷 10吨/手
-  WR: 10,   // 线材 10吨/手
-  I: 100,   // 铁矿石 100吨/手
-  J: 100,   // 焦炭 100吨/手
-  JM: 60,   // 焦煤 60吨/手
-  SF: 5,    // 硅铁 5吨/手
-  SM: 5,    // 锰硅 5吨/手
-  SS: 5,    // 不锈钢 5吨/手
-
-  // 有色金属
-  CU: 5,    // 沪铜 5吨/手
-  AL: 5,    // 沪铝 5吨/手
-  ZN: 5,    // 沪锌 5吨/手
-  PB: 5,    // 沪铅 5吨/手
-  NI: 1,    // 沪镍 1吨/手
-  SN: 1,    // 沪锡 1吨/手
-  AO: 20,   // 氧化铝 20吨/手
-
-  // 贵金属
-  AU: 1000, // 沪金 1000克/手
-  AG: 15,   // 沪银 15千克/手
-
-  // 能源化工
-  SC: 1000, // 原油 1000桶/手
-  FU: 10,   // 燃油 10吨/手
-  LU: 10,   // 低硫燃油 10吨/手
-  BU: 10,   // 沥青 10吨/手
-  PG: 20,   // LPG 20吨/手
-  RU: 10,   // 橡胶 10吨/手
-  BR: 5,    // 合成橡胶 5吨/手
-  NR: 10,   // 20号胶 10吨/手
-  SP: 10,   // 纸浆 10吨/手
-  L: 5,     // 塑料 5吨/手
-  PP: 5,    // 聚丙烯 5吨/手
-  V: 5,     // PVC 5吨/手
-  EB: 5,    // 苯乙烯 5吨/手
-  EG: 10,   // 乙二醇 10吨/手
-  PF: 5,    // 短纤 5吨/手
-  TA: 5,    // PTA 5吨/手
-  PX: 5,    // 对二甲苯 5吨/手
-  SH: 30,   // 烧碱 30吨/手
-  MA: 10,   // 甲醇 10吨/手
-  FG: 20,   // 玻璃 20吨/手
-  SA: 20,   // 纯碱 20吨/手
-  UR: 20,   // 尿素 20吨/手
-
-  // 农产品
-  M: 10,    // 豆粕 10吨/手
-  Y: 10,    // 豆油 10吨/手
-  P: 10,    // 棕榈油 10吨/手
-  RM: 10,   // 菜粕 10吨/手
-  OI: 10,   // 菜油 10吨/手
-  SR: 10,   // 白糖 10吨/手
-  CF: 5,    // 棉花 5吨/手
-  CY: 5,    // 棉纱 5吨/手
-  C: 10,    // 玉米 10吨/手
-  CS: 10,   // 淀粉 10吨/手
-  JD: 5,    // 鸡蛋 5吨/手
-  LH: 16,   // 生猪 16吨/手
-  AP: 10,   // 苹果 10吨/手
-  CJ: 5,    // 红枣 5吨/手
-  PK: 5,    // 花生 5吨/手
-
-  // 新能源/集运
-  SI: 5,    // 工业硅 5吨/手
-  LC: 1,    // 碳酸锂 1吨/手
-  EC: 50,   // 集运指数 50点/手
-
-  // 金融期货
-  IF: 300,  // 沪深300 300元/点
-  IH: 300,  // 上证50 300元/点
-  IC: 200,  // 中证500 200元/点
-  IM: 200,  // 中证1000 200元/点
-
-  // 国债
-  TS: 20000,// 2年期国债
-  TF: 10000,// 5年期国债
-  T: 10000, // 10年期国债
-  TL: 10000,// 30年期国债
+import { reactive } from 'vue'
+export interface SpecRow {
+ symbol:string; instrument:string; contract:string; tick:number; multiple:number|null
+ configured:number; status:string; day:string; version:number; sources:SpecSource[]
 }
-
+export interface SpecSource { source:string; day:string; tick:number; multiple:number; at:number }
+export interface SpecData {items:SpecRow[];defaults:Record<string,{tick:number;multiple:number}>}
+export const DEFAULT_MULTIPLIERS = reactive<Record<string,number>>({})
+export const DEFAULT_TICKS = reactive<Record<string,number>>({})
+export const specRows = reactive<SpecRow[]>([])
+export function installSpecs(data:SpecData) {
+ const ticks:Record<string,number>={}, mult:Record<string,number>={}
+ for(const [code,s] of Object.entries(data.defaults)){
+   ticks[code]=s.tick
+   mult[code]=s.multiple
+ }
+ for(const r of data.items){
+   const id=r.contract.split('.')[1]?.toUpperCase()
+   if(!id || r.status==='pending') continue
+   if(r.status==='conflict'){
+     for(const key of [id,r.symbol.toUpperCase()]){
+       ticks[key]=Number.NaN
+       mult[key]=Number.NaN
+     }
+     continue
+   }
+   for(const key of [id,r.symbol.toUpperCase()]){
+     ticks[key]=r.tick
+     if(r.multiple) mult[key]=r.multiple
+   }
+ }
+ for(const key of Object.keys(DEFAULT_MULTIPLIERS)) if(!(key in mult)) delete DEFAULT_MULTIPLIERS[key]
+ for(const key of Object.keys(DEFAULT_TICKS)) if(!(key in ticks)) delete DEFAULT_TICKS[key]
+ Object.assign(DEFAULT_TICKS,ticks)
+ Object.assign(DEFAULT_MULTIPLIERS,mult)
+ specRows.splice(0,specRows.length,...data.items)
+}
 /** 提取代码前缀字母（如 CF0 -> CF, RB2501 -> RB, MA0 -> MA） */
 export function getSymbolPrefix(symbol: string): string {
   if (!symbol) return ''
@@ -94,19 +43,9 @@ export function getSymbolPrefix(symbol: string): string {
 }
 
 /** 获取合约乘数 */
-export function getSymbolMultiplier(symbol: string, variety?: string): number {
+export function getSymbolMultiplier(symbol: string, _variety?: string): number {
   const prefix = getSymbolPrefix(symbol)
-  if (DEFAULT_MULTIPLIERS[prefix] != null) {
-    return DEFAULT_MULTIPLIERS[prefix]
-  }
-  if (variety) {
-    for (const [k, v] of Object.entries(DEFAULT_MULTIPLIERS)) {
-      if (variety.toUpperCase().includes(k)) {
-        return v
-      }
-    }
-  }
-  return 10 // 未收录默认按 10
+  return DEFAULT_MULTIPLIERS[(symbol||'').toUpperCase()] ?? DEFAULT_MULTIPLIERS[prefix] ?? Number.NaN
 }
 
 export interface TradePnlResult {
@@ -188,35 +127,9 @@ export function calcTradeRecordPnlAmount(
   return (realizedPnlPts || 0) * mult * (volume || 1)
 }
 
-/**
- * 常见品种最小变动价位 (Tick Size)
- */
-export const DEFAULT_TICKS: Record<string, number> = {
-  I: 0.5,
-  AU: 0.02,
-  AG: 1,
-  SC: 0.1,
-  EC: 0.1,
-  LH: 5,
-  JD: 1,
-  PK: 2,
-  CJ: 5,
-  AP: 1,
-  SI: 5,
-  LC: 50,
-  TS: 0.005,
-  TF: 0.005,
-  T: 0.005,
-  TL: 0.01,
-  IF: 0.2,
-  IH: 0.2,
-  IC: 0.2,
-  IM: 0.2,
-}
-
 export function getSymbolTick(symbol: string): number {
   const prefix = getSymbolPrefix(symbol)
-  return DEFAULT_TICKS[prefix] ?? 1.0
+  return DEFAULT_TICKS[(symbol||'').toUpperCase()] ?? DEFAULT_TICKS[prefix] ?? Number.NaN
 }
 
 export interface SlippageInfo {
@@ -236,7 +149,8 @@ export function calcSlippage(
   const tick = getSymbolTick(instrumentIdOrSymbol)
   const adversePts = isBuy ? (fillPrice - plannedPrice) : (plannedPrice - fillPrice)
   const diffPts = Math.abs(fillPrice - plannedPrice)
-  const ticks = Math.round(diffPts / (tick > 0 ? tick : 1))
+  if (!(tick > 0)) return {diffPts, ticks:0, isAdverse:adversePts>0, label: '合约跳动待核验'}
+  const ticks = Math.round(diffPts / tick)
   const isAdverse = adversePts > 1e-4
 
   let label = ''

@@ -343,8 +343,25 @@ async fn main() -> anyhow::Result<()> {
     let close_scan_mode = ctx.services.scheduler_config().await.close_scan_mode;
     let execution_pool = runtime::ExecutionPool::new()?;
     runtime::spawn_runtime_tasks(ctx.clone(), close_scan_mode, execution_pool.handle());
+    api::instrument_specs::spawn(ctx.clone());
     #[cfg(target_os = "linux")]
     memory::spawn(&ctx);
+    {
+        let ctx = ctx.clone();
+        tokio::spawn(async move {
+            while !ctx.is_shutting_down.load(std::sync::atomic::Ordering::Relaxed) {
+                let tq = ctx.services.data_source.tq_client().await;
+                if ctx.services.data_source.tq_is_available()
+                    && n_core::fetch::MarketDataSource::is_healthy(&tq).await
+                {
+                    if let Err(e) = n_core::storage::actual::cycle(&ctx.db, &tq).await {
+                        tracing::warn!("实际合约同步失败: {e:#}");
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            }
+        });
+    }
     daily_backup::spawn(&ctx);
     // 实例级行情观测：轮询每个 CTP 桥接的 /market/health，与实例消费时间合并判定。
     market_watch::spawn_bridge_poller(ctx.clone());

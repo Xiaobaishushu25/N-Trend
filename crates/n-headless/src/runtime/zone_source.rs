@@ -2,7 +2,7 @@
 use super::*;
 use n_core::{
     storage::zone,
-    trader::signals::{SignalSource, SignalBatch, ZoneSignal, contract_matches},
+    trader::signals::{contract_matches, SignalBatch, SignalSource, ZoneSignal},
 };
 
 pub(super) fn spawn(ctx: Arc<ServerContext>) {
@@ -80,7 +80,19 @@ async fn refresh(ctx: &ServerContext) -> anyhow::Result<()> {
             } else {
                 q.underlying_symbol.rsplit('.').next().unwrap_or("")
             };
-            if !contract_matches(&symbol, contract)
+            let Some((actual, _, first)) = n_core::storage::actual::head(db, &symbol).await? else {
+                continue;
+            };
+            if (!q.underlying_symbol.is_empty()
+                && !actual.eq_ignore_ascii_case(&q.underlying_symbol))
+                || !actual
+                    .rsplit('.')
+                    .next()
+                    .unwrap_or_default()
+                    .eq_ignore_ascii_case(contract)
+                || first.is_empty()
+                || signal.warning_ts < first
+                || !contract_matches(&symbol, contract)
                 || !current(&symbol, &end, chrono::Utc::now().timestamp())
             {
                 continue;

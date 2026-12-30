@@ -10,6 +10,7 @@ use std::time::Instant;
 use tokio::sync::{Mutex, RwLock};
 
 pub struct ServerContext {
+    pub spec_refresh: tokio::sync::Notify,
     pub db: DatabaseConnection,
     pub(crate) device_activity: crate::auth::DeviceActivity,
     pub services: Arc<Services>,
@@ -140,6 +141,7 @@ impl ServerContext {
             instances: tokio::sync::OnceCell::new(),
             ctp_sidecars: Mutex::new(std::collections::HashMap::new()),
             ctp_login_control: Mutex::new(()),
+            spec_refresh: tokio::sync::Notify::new(),
             trader_snapshot: RwLock::default(),
             backup_download: Arc::new(tokio::sync::Semaphore::new(1)),
             history_cache: Default::default(),

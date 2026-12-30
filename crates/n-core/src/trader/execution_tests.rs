@@ -630,8 +630,24 @@ impl Counter {
         }
     }
     fn engine(&self, mode: ExecutionMode, volume: i32) -> ExecutionEngine {
+        // Counter quotes use an artificial 1-point PB contract.
+        use crate::storage::instrument_specs::{trading_day,Report,Spec,Contract};
+        let client=CtpTraderClient::new(self.url.clone());
+        client.expect_identity("test","test");
+        let day=trading_day();
+        let at=chrono::Utc::now().timestamp();
+        let contract=Contract{instrument_id:"pb2611".into(),exchange_id:"SHFE".into(),product:"pb".into(),delivery:202611,
+            price_tick:1.,volume_multiple:5,trading_day:day.clone(),updated_at:at as f64,is_trading:true,
+            open_date:String::new(),expire_date:String::new(),min_limit:1,max_limit:100};
+        let main=Spec{symbol:"PB0".into(),instrument:contract.key(),contract:"SHFE.pb2611".into(),
+            tick:1.,multiple:Some(5),status:"live".into(),day:day.clone(),version:1,configured:1.,
+            sources:vec![json!({"source":"tq","day":day,"multiple":5,"at":at})]};
+        let rb=Contract{instrument_id:"rb2611".into(),product:"rb".into(),volume_multiple:10,..contract.clone()};
+        let rb_main=Spec{symbol:"RB0".into(),instrument:rb.key(),contract:"SHFE.rb2611".into(),multiple:Some(10),
+            sources:vec![json!({"source":"tq","day":day,"multiple":10,"at":at})],..main.clone()};
+        client.apply_specs(&Report{day,sim:false,rows:vec![contract,rb]},&[main,rb_main]);
         ExecutionEngine::with_config_path(
-            CtpTraderClient::new(self.url.clone()),
+            client,
             ExecutionConfig {
                 mode,
                 default_large_volume: volume,
@@ -1681,7 +1697,7 @@ async fn narrow_stop_filter_changes_only_new_signals_and_freezes_old_conditions(
     let counter = Counter::new();
     let engine = counter.engine(ExecutionMode::FullAuto, 2);
     let mut cfg = engine.get_config().await;
-    cfg.min_entry_risk_ticks = 10;
+    cfg.strategy_options.min_entry_risk_ticks = 10;
     engine.update_config(cfg).await.unwrap();
     ready(&engine, vec![], vec![]).await;
     let id = register(&engine, 1000.0, 995.0).await;
@@ -1691,7 +1707,7 @@ async fn narrow_stop_filter_changes_only_new_signals_and_freezes_old_conditions(
         .note
         .contains("止损距离5.00 tick小于10 tick"));
     let mut cfg = engine.get_config().await;
-    cfg.min_entry_risk_ticks = 5;
+    cfg.strategy_options.min_entry_risk_ticks = 5;
     engine.update_config(cfg).await.unwrap();
     age(&engine).await;
     quote(&engine, 1000.0).await;
@@ -1703,7 +1719,7 @@ async fn narrow_stop_filter_changes_only_new_signals_and_freezes_old_conditions(
         .find(|c| c.id == id)
         .unwrap();
     assert_eq!(
-        old.frozen.as_ref().unwrap().execution.min_entry_risk_ticks,
+        old.frozen.as_ref().unwrap().execution.strategy_options.min_entry_risk_ticks,
         10
     );
     let new = engine
@@ -1726,15 +1742,15 @@ async fn narrow_stop_filter_changes_only_new_signals_and_freezes_old_conditions(
 }
 
 #[test]
-fn user_selected_live_entry_filter_defaults_to_ten_for_new_and_legacy_configs() {
-    assert_eq!(ExecutionConfig::default().min_entry_risk_ticks, 10);
+fn no_implicit_stop_filter_for_new_or_missing_config() {
+    assert_eq!(ExecutionConfig::default().strategy_options.min_entry_risk_ticks, 0);
     let mut legacy = serde_json::to_value(ExecutionConfig::default()).unwrap();
     legacy
         .as_object_mut()
         .unwrap()
         .remove("min_entry_risk_ticks");
     let loaded: ExecutionConfig = serde_json::from_value(legacy).unwrap();
-    assert_eq!(loaded.min_entry_risk_ticks, 10);
+    assert_eq!(loaded.strategy_options.min_entry_risk_ticks, 0);
 }
 
 #[tokio::test]
@@ -1770,7 +1786,7 @@ async fn zero_or_stale_account_funds_block_new_entries_but_never_block_stop_exit
     )
     .await;
     let mut cfg = engine.get_config().await;
-    cfg.min_entry_risk_ticks = 100;
+    cfg.strategy_options.min_entry_risk_ticks = 100;
     engine.update_config(cfg).await.unwrap();
     age(&engine).await;
     quote(&engine, 990.0).await;
@@ -1858,6 +1874,9 @@ async fn legacy_funds_rejection_is_migrated_to_wait_and_expiry_prevents_late_ree
 async fn real_filter_skips_orders_while_baseline_shadows_continue_and_archive() {
     let counter = Counter::new();
     let engine = counter.engine(ExecutionMode::FullAuto, 2);
+    let mut cfg = engine.get_config().await;
+    cfg.strategy_options.min_entry_risk_ticks = 10;
+    engine.update_config(cfg).await.unwrap();
     ready(&engine, vec![], vec![]).await;
     let id = register(&engine, 1000.0, 995.0).await;
     quote(&engine, 1000.0).await;
@@ -1896,8 +1915,8 @@ async fn comparison_archive_failure_does_not_disable_real_stop_orders() {
             .as_ref()
             .unwrap()
             .config
-            .min_entry_risk_ticks,
-        10
+            .strategy_options.min_entry_risk_ticks,
+        0
     );
     ready(
         &engine,

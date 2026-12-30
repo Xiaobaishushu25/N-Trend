@@ -176,7 +176,7 @@ fn main() -> Result<()> {
             .to_uppercase();
         let fee = guard(fees["products"].get(&prod).context("missing fee")?)?;
         let mut cfg = input.execution_config.clone();
-        cfg.min_entry_risk_ticks = 10;
+        cfg.strategy_options.min_entry_risk_ticks = 10;
         for t in &templates {
             let mut execution_event = ev.clone();
             if t.uniform_two_lot {

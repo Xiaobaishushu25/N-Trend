@@ -33,7 +33,7 @@ pub(crate) async fn load(
     let row = db
         .query_one(sql(
             "SELECT version,generation,n,fingerprint,checkpoint,
-                caught_up AND series=(SELECT COALESCE(SUM(revision),0) FROM market_series_revisions WHERE symbol=?1 AND timeframe IN ('15m','rollovers')) AS current_series
+                caught_up AND series=(SELECT series FROM zone_inputs WHERE symbol=?1) AS current_series
                 FROM zone_state WHERE symbol=?1",
             vec![symbol.into()],
         ))
@@ -64,8 +64,8 @@ pub(crate) async fn confirm(
     revision: i64,
 ) -> Result<()> {
     let updated=db.execute(sql("UPDATE zone_state SET caught_up=1,revision=?3,
-        series=(SELECT COALESCE(SUM(revision),0) FROM market_series_revisions WHERE symbol=?1 AND timeframe IN ('15m','rollovers'))
-        WHERE symbol=?1 AND generation=?2 AND COALESCE((SELECT revision FROM market_history_revisions WHERE symbol=?1),0)=?3",
+        series=(SELECT series FROM zone_inputs WHERE symbol=?1)
+        WHERE symbol=?1 AND generation=?2 AND COALESCE((SELECT revision FROM zone_inputs WHERE symbol=?1),0)=?3",
         vec![symbol.into(),generation.into(),revision.into()])).await?;
     ensure!(
         updated.rows_affected() == 1,
@@ -97,10 +97,10 @@ pub(crate) async fn commit(
     };
     let statement=sql("INSERT INTO zone_state(symbol,version,tick,generation,revision,origin,bar_end,n,fingerprint,caught_up,checkpoint,latest,series)
         SELECT ?1,?2,?3,?4+1,?5,?6,?7,?8,?9,?10,?11,?12,
-            (SELECT COALESCE(SUM(revision),0) FROM market_series_revisions WHERE symbol=?1 AND timeframe IN ('15m','rollovers'))
-        WHERE COALESCE((SELECT revision FROM market_history_revisions WHERE symbol=?1),0)=?5
+            (SELECT series FROM zone_inputs WHERE symbol=?1)
+        WHERE COALESCE((SELECT revision FROM zone_inputs WHERE symbol=?1),0)=?5
           AND COALESCE((SELECT generation FROM zone_state WHERE symbol=?1),0)=?4
-          AND EXISTS(SELECT 1 FROM symbols WHERE code=?1 AND enabled=1 AND (tick_size<=0 OR tick_size=?3))
+          AND EXISTS(SELECT 1 FROM symbols WHERE code=?1 AND enabled=1 AND EXISTS(SELECT 1 FROM zone_inputs WHERE symbol=?1 AND (tick<=0 OR tick=?3)))
         ON CONFLICT(symbol) DO UPDATE SET version=excluded.version,tick=excluded.tick,
         generation=excluded.generation,revision=excluded.revision,series=excluded.series,origin=excluded.origin,
         bar_end=excluded.bar_end,n=excluded.n,fingerprint=excluded.fingerprint,
@@ -136,8 +136,8 @@ pub async fn snapshot(
 ) -> Result<Option<serde_json::Value>> {
     let tx = db.begin().await?;
     let Some(r)=tx.query_one(sql("SELECT z.version,z.generation,z.tick,z.origin,z.bar_end,z.n,z.caught_up,z.latest,
-        z.series=(SELECT COALESCE(SUM(revision),0) FROM market_series_revisions WHERE symbol=z.symbol AND timeframe IN ('15m','rollovers')) AS current_series,
-        (s.tick_size>0 AND s.tick_size<>z.tick) AS tick_changed,
+        z.series=(SELECT series FROM zone_inputs WHERE symbol=z.symbol) AS current_series,
+        (EXISTS(SELECT 1 FROM zone_inputs WHERE symbol=z.symbol AND tick>0 AND tick<>z.tick)) AS tick_changed,
         (SELECT MAX(ts) FROM klines WHERE symbol=z.symbol AND timeframe='15m' AND ts<=
             (SELECT MAX(ts) FROM klines WHERE symbol=z.symbol AND timeframe='5m' AND source='raw')) AS visible
         FROM zone_state z JOIN symbols s ON s.code=z.symbol AND s.enabled=1 WHERE z.symbol=? AND z.version=?",
@@ -148,8 +148,33 @@ pub async fn snapshot(
     let visible: Option<String> = r.try_get("", "visible")?;
     let current =
         r.try_get::<bool>("", "current_series")? && !r.try_get::<bool>("", "tick_changed")?;
+    let actual = tx.query_one(sql("SELECT h.contract,h.first_main,(SELECT max(ts) FROM actual_bars WHERE instrument=h.instrument AND tf=15) latest FROM actual_heads h WHERE symbol=?",vec![symbol.into()])).await?;
+    // Never label the previous contract's observations with a new identity.
+    if actual.is_some() && !current {
+        tx.commit().await?;
+        return Ok(None);
+    }
+    let visible = match &actual {
+        Some(a) => a.try_get("", "latest")?,
+        None => visible,
+    };
+    let mut actual_rows = vec![];
+    if let Some(a) = actual.as_ref().filter(|_| chart && current) {
+        let first: String = a.try_get("", "first_main")?;
+        for row in tx.query_all(sql("SELECT b.* FROM actual_bars b JOIN actual_heads h ON b.instrument=h.instrument WHERE h.symbol=? AND b.tf=15 AND b.ts<=? ORDER BY b.ts",vec![symbol.into(),end.clone().into()])).await?{
+             let ts:String=row.try_get("","ts")?;
+             actual_rows.push(json!({"ts":ts,"open":row.try_get::<f64>("","open")?,"high":row.try_get::<f64>("","high")?,"low":row.try_get::<f64>("","low")?,"close":row.try_get::<f64>("","close")?,"volume":row.try_get::<f64>("","volume")?,"hold":row.try_get::<f64>("","hold")?,"rollover":ts==first}));
+         }
+    }
     let bars = if chart && current && visible.as_ref().is_some_and(|ts| ts >= &end) {
-        super::repo::klines(&tx, symbol, "15m", Some(600), Some(&end)).await?
+        super::repo::klines(
+            &tx,
+            symbol,
+            "15m",
+            if actual.is_some() { None } else { Some(600) },
+            Some(&end),
+        )
+        .await?
     } else {
         Vec::new()
     };
@@ -164,7 +189,14 @@ pub async fn snapshot(
         "bar_end":end,"latest_closed":visible,"observation_only":true,
         "caught_up":r.try_get::<bool>("","caught_up")? && current && visible.as_ref()==Some(&end),
         "latest":serde_json::from_str::<serde_json::Value>(&r.try_get::<String>("","latest")?)?,"events":events});
-    if chart {
+    if let Some(a) = actual {
+        result["contract"] = json!(a.try_get::<String>("", "contract")?);
+        result["first_main"] = json!(a.try_get::<Option<String>>("", "first_main")?);
+        if chart {
+            result["continuous"] = serde_json::to_value(bars)?;
+            result["rows"] = json!(actual_rows);
+        }
+    } else if chart {
         result["rows"] = serde_json::to_value(
             bars.into_iter()
                 .filter(|b| b.ts >= origin)
@@ -186,10 +218,10 @@ pub(crate) struct Progress {
 /// Indexed summary only. No event tails, state blobs or per-symbol requests.
 pub(crate) async fn progress(db: &DatabaseConnection) -> Result<Vec<Progress>> {
     db.query_all(sql(
-        "SELECT s.code,s.tick_size,s.variety,z.bar_end,
+        "SELECT s.code,h.tick AS tick_size,s.variety,z.bar_end,
         COALESCE(z.n,0) n, COALESCE(z.generation,0) generation,COALESCE(h.revision,0) revision
         FROM symbols s LEFT JOIN zone_state z ON z.symbol=s.code AND z.version=?
-        LEFT JOIN market_history_revisions h ON h.symbol=s.code
+        JOIN zone_inputs h ON h.symbol=s.code
         WHERE s.enabled=1 ORDER BY s.code",
         vec![VERSION.into()],
     ))
@@ -230,9 +262,9 @@ pub async fn execution_tail(
         CROSS JOIN zone_observations o ON o.symbol=z.symbol AND o.bar_end IN (
            SELECT e.bar_end FROM zone_observations e WHERE e.symbol=z.symbol
            ORDER BY e.bar_end DESC LIMIT ?2)
-        WHERE z.caught_up=1 AND z.version=?1 AND (s.tick_size<=0 OR s.tick_size=z.tick)
-          AND z.series=(SELECT coalesce(sum(revision),0) FROM market_series_revisions WHERE symbol=z.symbol AND timeframe IN ('15m','rollovers'))
-          AND o.bar_end BETWEEN z.origin AND z.bar_end
+        WHERE z.caught_up=1 AND z.version=?1 AND EXISTS(SELECT 1 FROM zone_inputs WHERE symbol=z.symbol AND (tick<=0 OR tick=z.tick))
+          AND z.series=(SELECT series FROM zone_inputs WHERE symbol=z.symbol)
+          AND o.bar_end BETWEEN coalesce((SELECT first_main FROM actual_heads WHERE symbol=z.symbol),z.origin) AND z.bar_end
           AND (json_extract(o.payload,'$.verdict.accepted')=1 OR json_extract(o.payload,'$.rc5') IS NOT NULL OR json_extract(o.payload,'$.verdict.re1') IS NOT NULL)
         ORDER BY z.symbol,o.bar_end",vec![VERSION.into(),(window+1).into()])).await?;
     let mut result = Vec::new();
@@ -283,7 +315,7 @@ pub async fn current_generations(
     db: &DatabaseConnection,
 ) -> Result<std::collections::HashMap<String, i64>> {
     db.query_all(sql("SELECT z.symbol,z.generation FROM zone_state z JOIN symbols s ON s.code=z.symbol AND s.enabled=1
-        WHERE z.caught_up=1 AND z.version=? AND (s.tick_size<=0 OR s.tick_size=z.tick)
-          AND z.series=(SELECT coalesce(sum(revision),0) FROM market_series_revisions WHERE symbol=z.symbol AND timeframe IN ('15m','rollovers'))",
+        WHERE z.caught_up=1 AND z.version=? AND EXISTS(SELECT 1 FROM zone_inputs WHERE symbol=z.symbol AND (tick<=0 OR tick=z.tick))
+          AND z.series=(SELECT series FROM zone_inputs WHERE symbol=z.symbol)",
         vec![VERSION.into()])).await?.into_iter().map(|r|Ok((r.try_get("","symbol")?,r.try_get("","generation")?))).collect()
 }

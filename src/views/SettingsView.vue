@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import InstrumentSpecs from '../components/InstrumentSpecs.vue'
 import { computed, defineComponent, h, onMounted, onUnmounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import {
@@ -1103,6 +1104,9 @@ onMounted(async () => {
       </n-tab-pane>
 
       <!-- 2. 终端偏好 -->
+      <n-tab-pane name="instrument_specs" tab="合约参数">
+        <InstrumentSpecs :admin="isAdmin" />
+      </n-tab-pane>
       <n-tab-pane name="client_prefs">
         <template #tab>
           <div class="custom-tab-label">

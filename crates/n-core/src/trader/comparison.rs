@@ -358,11 +358,11 @@ impl ComparisonBook {
             VariantTrade::new("base_flat", "原规则·收盘前清仓", 0, true),
             VariantTrade::new("filter_flat", "10 tick·收盘前清仓", FILTER_TICKS, true),
         ];
-        if factor_study && !matches!(cfg.min_entry_risk_ticks, 0 | FILTER_TICKS) {
+        if factor_study && !matches!(cfg.strategy_options.min_entry_risk_ticks, 0 | FILTER_TICKS) {
             variants.push(VariantTrade::new(
-                baseline_lane(cfg.min_entry_risk_ticks),
+                baseline_lane(cfg.strategy_options.min_entry_risk_ticks),
                 "因子实验基线·常规退出",
-                cfg.min_entry_risk_ticks,
+                cfg.strategy_options.min_entry_risk_ticks,
                 false,
             ));
         }
@@ -425,7 +425,7 @@ impl ComparisonBook {
             observed.is_none_or(|set| set.contains(&instrument_id.to_ascii_uppercase()))
         };
         for run in &mut self.runs {
-            let min_ticks = run.definition.execution_config.min_entry_risk_ticks;
+            let min_ticks = run.definition.execution_config.strategy_options.min_entry_risk_ticks;
             let factor_study =
                 run.definition.entry_factor_version.as_deref() == Some(entry_factors::VERSION);
             let stale_version = run.definition.version != COMPARISON_VERSION;
@@ -742,7 +742,7 @@ impl ComparisonBook {
             let mut pairs=if run.archive.pairs.is_empty(){pair_definitions()}else{run.archive.pairs.clone()};
             for record in run.signals.values(){for pair in &mut pairs{pair.add(record);}}
             let entry_factors = run.definition.entry_factor_version.as_ref().map(|version| {
-                let min_risk_ticks = run.definition.execution_config.min_entry_risk_ticks;
+                let min_risk_ticks = run.definition.execution_config.strategy_options.min_entry_risk_ticks;
                 let mut stats = run.archive.entry_factors.clone().unwrap_or_default();
                 for record in run.signals.values() {
                     if let Some(lane) = entry_factor_lane(&run.definition, record) {
@@ -763,7 +763,7 @@ fn entry_factor_lane<'a>(
     signal: &'a PairedSignal,
 ) -> Option<&'a VariantTrade> {
     definition.entry_factor_version.as_ref()?;
-    let id = baseline_lane(definition.execution_config.min_entry_risk_ticks);
+    let id = baseline_lane(definition.execution_config.strategy_options.min_entry_risk_ticks);
     signal.variants.iter().find(|lane| lane.id == id)
 }
 

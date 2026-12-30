@@ -359,7 +359,7 @@ pub async fn run(args: &[String], out: &Path) -> Result<()> {
                 scores = candidate_scores(&quality, &evidence, &profile).unwrap_or(Value::Null);
                 let ev = replay(&e, tick);
                 let mut config = crate::trader::ExecutionConfig::default();
-                config.min_entry_risk_ticks = 0;
+                config.strategy_options.min_entry_risk_ticks = 0;
                 for (name, policy) in [("fixed_1r", Policy::FixedOneR), ("s1", Policy::OriginalS1)]
                 {
                     for slip in [0., 1., 2.] {

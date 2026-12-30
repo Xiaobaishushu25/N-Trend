@@ -81,6 +81,17 @@ pub async fn register_execution_signals(
         } else {
             q.underlying_symbol.rsplit('.').next().unwrap_or("")
         };
+        let Ok(Some((contract, _, first))) =
+            n_core::storage::actual::head(&ctx.db, &signal.symbol).await
+        else {
+            continue;
+        };
+        if first.is_empty()
+            || signal.warning_ts < first
+            || !contract.rsplit('.').next().is_some_and(|c| c.eq_ignore_ascii_case(actual))
+        {
+            continue;
+        }
         if !n_core::trader::model::is_actual_futures_contract(actual)
             || !(0..=15).contains(&(chrono::Utc::now().timestamp() - q.timestamp))
         {

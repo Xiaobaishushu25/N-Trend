@@ -774,22 +774,12 @@ impl ReviewEngine {
             dirty_ids = Some(dirty);
         }
 
-        let mut raw_query = klines::Entity::find()
-            .filter(klines::Column::Symbol.eq(symbol))
-            .filter(klines::Column::Timeframe.eq("5m"))
-            .filter(klines::Column::Source.eq("raw"));
-        if let Some(since) = &kline_since {
-            raw_query = raw_query.filter(klines::Column::Ts.gte(since));
-        }
-        let raw_rows = raw_query.order_by_asc(klines::Column::Ts).all(&tx).await?;
-
-        let mut bars_query = klines::Entity::find()
-            .filter(klines::Column::Symbol.eq(symbol))
-            .filter(klines::Column::Timeframe.eq("15m"));
-        if let Some(since) = &kline_since {
-            bars_query = bars_query.filter(klines::Column::Ts.gte(since));
-        }
-        let bars_rows = bars_query.order_by_asc(klines::Column::Ts).all(&tx).await?;
+        use sea_orm::FromQueryResult;
+        let series = |tf: &str| klines::Model::find_by_statement(sql(
+            "SELECT * FROM review_klines WHERE symbol=? AND timeframe=? AND ts>=? AND (timeframe<>'5m' OR source='raw') ORDER BY ts",
+            vec![symbol.into(),tf.into(),kline_since.clone().unwrap_or_default().into()]));
+        let raw_rows = series("5m").all(&tx).await?;
+        let bars_rows = series("15m").all(&tx).await?;
         let roll = rollovers::Entity::find()
             .filter(rollovers::Column::Symbol.eq(symbol))
             .filter(rollovers::Column::Confirmed.eq(true))
@@ -861,9 +851,11 @@ impl ReviewEngine {
                 }
             }
         }
+        let specs = crate::storage::instrument_specs::Timeline::load(&self.db, symbol).await?;
         let origin = job.origin.clone();
         let batch = tokio::task::spawn_blocking(move || {
-            build_batch_filtered(
+            build_batch_timeline(
+                &specs,
                 events,
                 raw,
                 bars,
@@ -1351,6 +1343,24 @@ pub fn build_batch_filtered(
     origins: HashMap<i64, String>,
     only_event_ids: Option<&HashSet<i64>>,
 ) -> Result<Vec<(ReviewResultDetail, Vec<ReviewHoldingPoint>)>> {
+    build_batch_timeline(&Default::default(), events, raw, bars, roll, calendar, tick,
+                         multiplier, origin, origins, only_event_ids)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_batch_timeline(
+    specs: &crate::storage::instrument_specs::Timeline,
+    events: Vec<pattern_events::Model>,
+    raw: Vec<Kline>,
+    bars: Vec<Bar>,
+    roll: HashSet<String>,
+    calendar: CalendarInput,
+    tick: Option<f64>,
+    multiplier: Option<f64>,
+    origin: &str,
+    origins: HashMap<i64, String>,
+    only_event_ids: Option<&HashSet<i64>>,
+) -> Result<Vec<(ReviewResultDetail, Vec<ReviewHoldingPoint>)>> {
     let bar_index: HashMap<_, _> = bars
         .iter()
         .enumerate()
@@ -1401,7 +1411,7 @@ pub fn build_batch_filtered(
         *family_sizes.entry(*id).or_default() += 1;
     }
     let rules = crate::quality::Rules::default();
-    let params=blake3::hash(&serde_json::to_vec(&json!({"profile":PROFILE,"implementation":implementation_version(),"cost":COST_VERSION,"rules":rules,"candidate":crate::quality::score_scan::PROFILE,"tick":tick,"multiplier":multiplier}))?).to_hex().to_string();
+
     let calendar_version = calendar.version();
     let recorded = now();
     let mut batch = vec![];
@@ -1409,6 +1419,8 @@ pub fn build_batch_filtered(
         if only_event_ids.is_some_and(|set| !set.contains(&event.id)) {
             continue;
         }
+        let (tick,multiplier,spec_version) = specs.at(&event.symbol, &event.warning_ts, tick, multiplier);
+        let params=blake3::hash(&serde_json::to_vec(&json!({"profile":PROFILE,"implementation":implementation_version(),"cost":COST_VERSION,"rules":rules,"candidate":crate::quality::score_scan::PROFILE,"spec_version":spec_version,"tick":tick,"multiplier":multiplier}))?).to_hex().to_string();
         let origin = if origin == "historical_rebuild" {
             origin
         } else {

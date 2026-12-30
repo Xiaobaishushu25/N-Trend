@@ -18,6 +18,8 @@ pub mod outbox;
 pub mod repo;
 pub mod retracement_shadow;
 pub mod scan_jobs;
+pub mod actual;
+pub mod instrument_specs;
 pub mod zone;
 
 pub async fn connect(path: &Path) -> Result<DatabaseConnection> {
@@ -423,6 +425,8 @@ pub async fn migrate_with_path(db: &DatabaseConnection, path: Option<&Path>) -> 
     zone::ensure(db).await?;
     // Triggers capture writes from any connection; hot-path reads use in-process epochs.
     cache_revisions::ensure(db).await?;
+    actual::ensure(db).await?;
+    instrument_specs::ensure(db).await?;
     create_v2_tables(db).await?;
     crate::quality::store::ensure(db).await?;
     crate::review::store::ensure(db).await?;
