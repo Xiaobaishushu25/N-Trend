@@ -4880,3 +4880,6 @@ async fn working_exit_order_is_not_reported_as_blocked() {
     );
     assert_eq!(counter.inserts().len(), 2, "不应再补发第三笔平仓单");
 }
+
+#[path = "zone_execution_tests.rs"]
+mod zone_tests;

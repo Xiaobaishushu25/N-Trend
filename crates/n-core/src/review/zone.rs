@@ -10,7 +10,7 @@ use crate::{
     service::Services,
     storage::cache_revisions::market_series_change_start,
 };
-use anyhow::{ensure, Context, Result};
+use anyhow::{ensure, Result};
 use chrono::{Duration, Timelike, Utc};
 use n_protocol::review::*;
 use sea_orm::{ConnectionTrait, TransactionTrait};
@@ -19,42 +19,23 @@ use std::collections::{BTreeMap, HashSet};
 
 type Plans = BTreeMap<String, ReviewSummary>;
 fn collect(plans: &mut Plans, symbol: &str, ts: &str, tick: f64, event: &Value) -> Result<()> {
-    for (route, v) in [("reaction", &event["verdict"]), ("RC5", &event["rc5"])] {
-        let short = if route == "RC5" {
-            if v.is_null() {
-                continue;
-            }
-            match v["z"][0].as_i64() {
-                Some(1) => true,
-                Some(-1) => false,
-                _ => anyhow::bail!("invalid RC5 side"),
-            }
-        } else {
-            if v["accepted"] != true || event["conflict"] == true {
-                continue;
-            }
-            match v["direction"].as_str() {
-                Some("空") => true,
-                Some("多") => false,
-                _ => anyhow::bail!("invalid zone direction"),
-            }
-        };
-        let entry = v["entry"].as_i64().context("missing zone entry")? as f64 * tick;
-        let stop = v["stop"].as_i64().context("missing zone stop")? as f64 * tick;
-        let risk = (entry - stop) * if short { -1. } else { 1. };
-        ensure!(risk > 0. && risk.is_finite(), "invalid zone risk");
-        let kind = if route == "RC5" {
-            "RC5"
-        } else {
-            v["tags"][0].as_str().unwrap_or("区域")
-        };
+    for candidate in zone::candidates(symbol, ts, tick, event)? {
+        let zone::Candidate {
+            key,
+            kind,
+            entry,
+            stop,
+            short,
+            ..
+        } = candidate;
+        let risk = (entry - stop).abs();
         plans.insert(
-            format!("{symbol}/{ts}/{kind}"),
+            key,
             ReviewSummary {
                 symbol: symbol.into(),
                 warning_ts: ts.into(),
                 direction: if short { "down" } else { "up" }.into(),
-                level: kind.into(),
+                level: kind,
                 state: "pending".into(),
                 plan: ReviewPlan {
                     entry: Some(entry),

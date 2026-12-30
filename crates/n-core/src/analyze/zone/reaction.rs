@@ -886,6 +886,39 @@ impl Context<'_> {
         }
         let accepted = frame.accepted();
         let conflict = frame.conflict;
+        // RE1 probes are counterfactual only. Never mutate the scanner's live visits.
+        let mut retries = Vec::new();
+        if !accepted && !conflict && frame.results.iter().any(|x| x.blocked) {
+            let [_, _, h, l, c] = b[i];
+            for blocked in frame.results.iter().filter(|x| x.blocked) {
+                let key = blocked.key();
+                let [lo, hi] = key;
+                if !(l < lo && c > hi || h > hi && c < lo)
+                    || !prior
+                        .iter()
+                        .any(|(k, x)| *k == key && Some(x.start) == blocked.visit)
+                {
+                    continue;
+                }
+                let mut fork = prior.clone();
+                fork.retain(|(k, _)| *k != key);
+                let mut f = self.base(&mut fork.clone(), &targets, v, &fork);
+                f.stops(b, v);
+                if !f.accepted() {
+                    continue;
+                }
+                let a = &f.results[0];
+                if a.key() != key
+                    || a.valid != "R"
+                    || !(a.side == -1 && l < lo && c > hi || a.side == 1 && h > hi && c < lo)
+                {
+                    continue;
+                }
+                let band =
+                    nearest(&self.targets(false), a.side, bounds(key, a.side)[0]).map(|t| t.core);
+                retries.push(json!({"z":a.zone,"side":a.side,"visit":blocked.visit,"band":band,"entry":a.entry,"stop":a.stop}));
+            }
+        }
         let Some(mut r) = frame.results.into_iter().next() else {
             return (None, false, false);
         };
@@ -924,9 +957,17 @@ impl Context<'_> {
                 r.state = "放弃"
             }
         }
+        if !retries.is_empty() {
+            out["re1"] = json!(retries);
+        }
+        if !conflict && r.signal() {
+            out["band"] = json!(
+                nearest(&self.targets(false), r.side, bounds(r.key(), r.side)[0]).map(|t| t.core)
+            );
+        }
         out["accepted"] = json!(!conflict && r.signal());
         out["state"] = json!(r.state);
         out["reason"] = json!(r.reason);
-        (Some(out), conflict, accepted)
+        (Some(out), conflict, accepted || !retries.is_empty())
     }
 }

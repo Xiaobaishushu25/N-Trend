@@ -50,6 +50,8 @@ mod p3_stall;
 mod target_ak;
 #[path = "strategy_runtime.rs"]
 mod strategy_runtime;
+#[path = "zone_runtime.rs"]
+mod zone_runtime;
 pub use execution_trade_time::normalize_archive as normalize_execution_archive;
 #[cfg(test)]
 #[path = "execution_guard_tests.rs"]
@@ -1012,6 +1014,9 @@ struct ExecutionState {
     exit_block_alerts: HashMap<String, i64>,
     #[serde(skip)]
     entry_symbols_ready: HashSet<String>,
+    /// Renewed from a complete, current scanner window. Empty after every restart.
+    #[serde(skip)]
+    zone_checks: HashMap<String, i64>,
     #[serde(skip)]
     entry_started_conditions: HashSet<String>,
     #[serde(skip)]
@@ -1307,6 +1312,18 @@ impl ExecutionState {
             changed = true;
         }
         changed
+    }
+
+    fn source_ready(&self, c: &ConditionOrder, now: i64) -> bool {
+        c.origin.strategy_id != crate::trader::key_zone::ID
+            || (self.definition.strategy_id == crate::trader::key_zone::ID
+                && super::key_zone::cutoff(now).is_none()
+                && self.zone_checks.get(&c.origin.signal_id).is_some_and(|at| {
+                    now / 900 == *at / 900
+                        && now
+                            .checked_sub(*at)
+                            .is_some_and(|age| (0..=15).contains(&age))
+                }))
     }
 
     fn entry_stopped(&self, id: &str) -> bool {
@@ -3890,7 +3907,7 @@ impl ExecutionEngine {
                 );
                 let expires = o.frozen
                     .as_ref()
-                    .is_none_or(|f| f.definition.uses_n_entry())
+                    .is_none_or(|f| f.definition.uses_bar_expiry())
                     && waited > o.max_wait_bars;
                 if waited != o.bars_waited || expires {
                     updates.push((key.clone(), waited, expires));
@@ -4388,6 +4405,7 @@ impl ExecutionEngine {
                         .is_none_or(|t| self.now_utc().timestamp() <= t)
                 })
                 && !s.entry_stopped(&cond.id)
+                && s.source_ready(&cond, self.now_utc().timestamp())
                 && s.entry_symbols_ready.contains(&cond.symbol)
             {
                 let hit = if cond
@@ -4465,6 +4483,14 @@ impl ExecutionEngine {
                         } else {
                             opposite < give_up - 1e-6
                         };
+                        if overshot && cond.origin.strategy_id == super::key_zone::ID {
+                            s.quote_observations_dirty |= Self::set_entry_note(
+                                s,
+                                &cond.id,
+                                "盘口超入场滑点限制，暂缓报单".into(),
+                            );
+                            continue;
+                        }
                         if overshot {
                             if let Some(o) = s.conditions.get_mut(&cond.id) {
                                 if o.trigger_ts.is_none() {
@@ -4586,7 +4612,12 @@ impl ExecutionEngine {
                     && open_pos.as_ref().is_some_and(|p| {
                         p.current_stop_price.is_finite() && p.current_stop_price > 0.0
                     });
-            if entry_started && exposed && stop_hit && !managed_ak_stop {
+            if entry_started
+                && exposed
+                && stop_hit
+                && !managed_ak_stop
+                && cond.origin.strategy_id != super::key_zone::ID
+            {
                 must_persist |= Self::latch_exit(s, &cond.id, "stop", cond.stop_price, true);
             }
             let Some(mut pos) = open_pos else {
@@ -4771,6 +4802,11 @@ impl ExecutionEngine {
         if pos.current_stop_price <= 0.0 || (quote.last - pos.current_stop_price) * sign > 0.0 {
             return None;
         }
+        if pos.origin.strategy_id == super::key_zone::ID
+            && pos.current_stop_price != pos.initial_stop_price
+        {
+            return Some("trailing");
+        }
         if state.target_ak.tightened_live(&pos.id) {
             return Some(p4::AK_STOP);
         }
@@ -4938,6 +4974,24 @@ impl ExecutionEngine {
             o.phase = OrderPhase::Unknown;
             o.note = "撤单未确认，保留未知敞口与品种槽位，禁止替换报单".into();
             safety_changed = true;
+        }
+        // A working entry may outlive the scanner lease across a disconnect.
+        // Request cancellation via the normal lifecycle and retain unknown exposure.
+        if s.definition.strategy_id == super::key_zone::ID {
+            let revoked = s
+                .unsettled_orders
+                .iter()
+                .filter_map(|r| s.orders.get(r))
+                .filter(|o| {
+                    o.reason.is_none() && !o.settled() && o.reported_filled < o.request.volume
+                })
+                .filter_map(|o| s.conditions.get(&o.condition_id))
+                .filter(|c| !s.source_ready(c, now) && !s.entry_stopped(&c.id))
+                .map(|c| c.id.clone())
+                .collect::<Vec<_>>();
+            for id in revoked {
+                safety_changed |= s.abort_entry(&id, "zone_source_expired");
+            }
         }
         let timed_out = s
             .unsettled_orders
@@ -5223,6 +5277,12 @@ impl ExecutionEngine {
                             || f.plan.expires_at.is_some_and(|t| now > t)
                     })
                     || cfg.mode == ExecutionMode::MonitorOnly
+                    || !s.source_ready(&cond, now)
+                    || (cond.origin.strategy_id == super::key_zone::ID
+                        && cond
+                            .frozen
+                            .as_ref()
+                            .is_none_or(|f| f.plan.evidence["tick_size"].as_f64() != Some(q.tick)))
                     || !s.entry_symbols_ready.contains(&cond.symbol)
                     || !s.authorized_entries.contains(&cond.id)
                     || s.entry_stopped(&cond.id)

@@ -66,6 +66,17 @@ impl StrategyDefinition {
         self.strategy_id == N_STRATEGY || self.is_p4_v5()
     }
 
+    pub fn uses_bar_expiry(&self) -> bool {
+        self.uses_n_entry() || self.strategy_id == super::key_zone::ID
+    }
+    pub fn accepts_source(&self, source: &str) -> bool {
+        if self.strategy_id == super::key_zone::ID {
+            source == super::key_zone::ID
+        } else {
+            source == N_STRATEGY
+        }
+    }
+
     pub fn uses_v3_clean(&self) -> bool {
         self.strategy_id == super::candidates::p4::ID && !self.is_p4_v5()
     }
@@ -478,6 +489,7 @@ impl Default for StrategyRegistry {
         super::candidates::p3::register(&mut r);
         super::candidates::p4::register(&mut r);
         super::b5::register(&mut r);
+        super::key_zone::register(&mut r);
         r
     }
 }
@@ -582,6 +594,7 @@ impl StrategyRegistry {
         super::candidates::p3::validate_definition(d)?;
         super::candidates::p4::validate_definition(d)?;
         super::b5::validate_definition(d)?;
+        super::key_zone::validate(d)?;
         if let Ok(mut cache) = self.validated_cache.write() {
             if cache.len() >= MAX_REGISTRY_CACHE_ENTRIES {
                 cache.clear();
@@ -601,6 +614,7 @@ impl StrategyRegistry {
             .as_array()
             .cloned()
             .unwrap_or_default();
+        presets.push(super::key_zone::preset());
         presets.push(super::b5::preset());
         presets.push(super::candidates::p3::preset());
         presets.push(super::candidates::p4::preset());

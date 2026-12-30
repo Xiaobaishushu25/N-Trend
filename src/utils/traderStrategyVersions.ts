@@ -49,7 +49,7 @@ export function originRevisionKey(row?: StrategyOriginFields | null): string | u
   }
 }
 
-const names: Record<string, string> = { n_pattern: '原策略', n_p2: 'P2', n_p3_v1: 'P3', n_p4_v1: 'P4', n_b5_six: '六品种 B5' }
+const names: Record<string, string> = { key_zone: '关键区域', n_pattern: '原策略', n_p2: 'P2', n_p3_v1: 'P3', n_p4_v1: 'P4', n_b5_six: '六品种 B5' }
 const values: Record<string, string> = {
   fixed_s1: '到目标全平', hybrid_s1: '首手止盈、余仓追踪',
   p4_exit_v1: 'P4 S1锁盈 + 延迟追踪', p4_fixed_s1_ak_exit_v1: 'P4 原生 S1 全平与反向 K 保护',
@@ -92,6 +92,7 @@ export function strategyOverview(definition?: StrategyDefinition | null, executi
   if (typeof p.min_net_rr === 'number') parts.push(`最低净 RR ${p.min_net_rr.toFixed(2)}`)
   if (typeof p.min_v3_clean === 'number') parts.push(`V3-Clean >= ${p.min_v3_clean}`)
   if (typeof p.max_target_atr === 'number') parts.push(`目标 <= ${p.max_target_atr} ATR`)
+  if (definition?.strategy_id === 'key_zone') parts.push('固定一手 · T1.8.1 结构保护')
   if (definition?.strategy_id === 'n_p2') parts.push('固定一手 · 原 S1 全平')
   if (definition?.strategy_id === 'n_p4_v1' && definition.code_version === '5') {
     parts.push('高顺 B · 能化八品种 · 固定两手 · 1R 分批追踪')

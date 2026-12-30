@@ -1,4 +1,4 @@
-//! T1.8.2-eng.3 observation only. Each contract has its own one-based Q1
+//! Account-independent zone analysis. Each contract has its own one-based Q1
 //! clock. The only inputs are finalized 15m bars and the minimum price tick.
 mod native;
 mod scanner;
@@ -16,7 +16,7 @@ use std::io::{Read, Write};
 #[cfg(test)]
 use std::time::Instant;
 
-pub const VERSION: &str = "T1.8.2-eng.3";
+pub const VERSION: &str = "T1.9.0-eng.1";
 const CHUNK: usize = 128;
 const MAX_JSON: usize = 8 * 1024 * 1024;
 
@@ -143,6 +143,79 @@ pub(crate) fn review_history(
         }
     }
     Ok(())
+}
+
+/// Single conversion boundary for the monitor's integer prices. Replay and
+/// execution share the stable key, side, final veto and price units.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Candidate {
+    pub key: String,
+    pub symbol: String,
+    pub warning_ts: String,
+    pub kind: String,
+    pub entry: f64,
+    pub stop: f64,
+    pub short: bool,
+    pub tick: f64,
+    pub band: Option<[i64; 2]>,
+    pub zone: Option<[i64; 2]>,
+    pub visit: Option<usize>,
+}
+
+pub fn candidates(
+    symbol: &str,
+    ts: &str,
+    tick: f64,
+    event: &serde_json::Value,
+) -> Result<Vec<Candidate>> {
+    let mut result = Vec::new();
+    for (route, v) in [("reaction", &event["verdict"]), ("RC5", &event["rc5"])] {
+        let short = if route == "RC5" {
+            if v.is_null() {
+                continue;
+            }
+            match v["z"][0].as_i64() {
+                Some(1) => true,
+                Some(-1) => false,
+                _ => anyhow::bail!("invalid RC5 side"),
+            }
+        } else {
+            if v["accepted"] != true || event["conflict"] == true {
+                continue;
+            }
+            match v["direction"].as_str() {
+                Some("空") => true,
+                Some("多") => false,
+                _ => anyhow::bail!("invalid zone direction"),
+            }
+        };
+        let entry = v["entry"].as_i64().context("missing zone entry")? as f64 * tick;
+        let stop = v["stop"].as_i64().context("missing zone stop")? as f64 * tick;
+        let risk = (entry - stop) * if short { -1. } else { 1. };
+        ensure!(risk > 0. && risk.is_finite(), "invalid zone risk");
+        let kind = if route == "RC5" {
+            "RC5"
+        } else {
+            v["tags"][0].as_str().unwrap_or("区域")
+        };
+        result.push(Candidate {
+            key: format!("{symbol}/{ts}/{kind}"),
+            symbol: symbol.into(),
+            warning_ts: ts.into(),
+            kind: kind.into(),
+            entry,
+            stop,
+            short,
+            tick,
+            zone: v["z"][1]
+                .as_i64()
+                .zip(v["z"][2].as_i64())
+                .map(|(a, b)| [a, b]),
+            band: serde_json::from_value(v["band"].clone())?,
+            visit: v["visit"].as_u64().map(|x| x as usize),
+        });
+    }
+    Ok(result)
 }
 
 impl StrategyAnalyzer for ZoneAnalyzer {

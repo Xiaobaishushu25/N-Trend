@@ -213,3 +213,73 @@ pub(crate) async fn progress(db: &DatabaseConnection) -> Result<Vec<Progress>> {
     })
     .collect()
 }
+
+/// Only the last two observations per contract can be inside the entry window.
+/// Do not fetch checkpoints or history per account, and release the reader before quotes.
+pub async fn execution_tail(
+    db: &DatabaseConnection,
+) -> Result<Vec<(String, i64, String, crate::analyze::zone::Candidate, usize)>> {
+    let window = 1_i64;
+    let rows=db.query_all(sql(
+       "SELECT z.symbol,z.generation,z.tick,z.bar_end,z.n,o.bar_end warning,o.payload
+        FROM zone_state z JOIN symbols s ON s.code=z.symbol AND s.enabled=1
+        CROSS JOIN zone_observations o ON o.symbol=z.symbol AND o.bar_end IN (
+           SELECT e.bar_end FROM zone_observations e WHERE e.symbol=z.symbol
+           ORDER BY e.bar_end DESC LIMIT ?2)
+        WHERE z.caught_up=1 AND z.version=?1 AND (s.tick_size<=0 OR s.tick_size=z.tick)
+          AND z.series=(SELECT coalesce(sum(revision),0) FROM market_series_revisions WHERE symbol=z.symbol AND timeframe IN ('15m','rollovers'))
+          AND o.bar_end BETWEEN z.origin AND z.bar_end
+          AND (json_extract(o.payload,'$.verdict.accepted')=1 OR json_extract(o.payload,'$.rc5') IS NOT NULL OR json_extract(o.payload,'$.verdict.re1') IS NOT NULL)
+        ORDER BY z.symbol,o.bar_end",vec![VERSION.into(),(window+1).into()])).await?;
+    let mut result = Vec::new();
+    for r in rows {
+        let payload: serde_json::Value =
+            serde_json::from_str(&r.try_get::<String>("", "payload")?)?;
+        let n = r.try_get::<i64>("", "n")?;
+        let Some(age) = payload["n"]
+            .as_i64()
+            .filter(|i| *i >= 460 && *i <= n)
+            .map(|i| n - i)
+            .filter(|i| *i <= window)
+        else {
+            continue;
+        };
+        let symbol: String = r.try_get("", "symbol")?;
+        let ts: String = r.try_get("", "warning")?;
+        let tick: f64 = r.try_get("", "tick")?;
+        let mut signals = crate::analyze::zone::candidates(&symbol, &ts, tick, &payload)?;
+        if let Some(probes) = payload["verdict"]["re1"].as_array() {
+            for x in probes {
+                let mut probe = x.clone();
+                probe["direction"] = json!(if x["side"] == 1 { "空" } else { "多" });
+                probe["tags"] = json!(["RE1"]);
+                probe["accepted"] = json!(true);
+                signals.extend(crate::analyze::zone::candidates(
+                    &symbol,
+                    &ts,
+                    tick,
+                    &json!({"verdict":probe}),
+                )?);
+            }
+        }
+        for signal in signals {
+            result.push((
+                symbol.clone(),
+                r.try_get("", "generation")?,
+                r.try_get("", "bar_end")?,
+                signal,
+                age as usize,
+            ));
+        }
+    }
+    Ok(result)
+}
+
+pub async fn current_generations(
+    db: &DatabaseConnection,
+) -> Result<std::collections::HashMap<String, i64>> {
+    db.query_all(sql("SELECT z.symbol,z.generation FROM zone_state z JOIN symbols s ON s.code=z.symbol AND s.enabled=1
+        WHERE z.caught_up=1 AND z.version=? AND (s.tick_size<=0 OR s.tick_size=z.tick)
+          AND z.series=(SELECT coalesce(sum(revision),0) FROM market_series_revisions WHERE symbol=z.symbol AND timeframe IN ('15m','rollovers'))",
+        vec![VERSION.into()])).await?.into_iter().map(|r|Ok((r.try_get("","symbol")?,r.try_get("","generation")?))).collect()
+}

@@ -318,10 +318,14 @@ impl InstanceManager {
             } = &a.kind
             {
                 ensure!(*port > 0 && ports.insert(*port), "CTP端口重复或无效");
+                ensure!(
+                    broker_id.trim() == broker_id && user_id.trim() == user_id,
+                    "CTP 账户身份不能包含前后空格"
+                );
                 if !user_id.is_empty() {
                     ensure!(
                         identities.insert((broker_id.clone(), user_id.clone())),
-                        "同一实盘账户禁止重复配置"
+                        "同一 CTP 账户禁止重复配置（含 SimNow）"
                     );
                 }
                 if a.id != "default" {

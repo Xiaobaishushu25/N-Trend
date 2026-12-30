@@ -1997,12 +1997,25 @@ async fn unified_zone_restart_retractions_and_daily_rebuild() -> anyhow::Result<
     seed(&db, "RB0", 42).await;
     db.execute_unprepared("INSERT INTO klines(symbol,timeframe,ts,open,high,low,close,volume,hold,source) VALUES('RB0','15m','2026-01-05 09:45:00',95,99,94,98,1,1,'derived')").await?;
     db.execute(store::sql("INSERT INTO zone_state SELECT 'RB0',?,0.5,1,1,coalesce(sum(revision),0),'2026-01-05 09:45:00','2026-01-05 09:45:00',1,'x',1,x'','{}' FROM market_series_revisions WHERE symbol='RB0' AND timeframe IN ('15m','rollovers')",vec![crate::analyze::zone::VERSION.into()])).await?;
-    let payload = serde_json::json!({"verdict":{"accepted":true,"direction":"多","tags":["D"],"entry":200,"stop":180},"rc5":{"z":[-1,10,20],"entry":200,"stop":180}});
+    let payload = serde_json::json!({"n":460,"verdict":{"accepted":true,"direction":"多","tags":["D"],"entry":200,"stop":180},"rc5":{"z":[-1,10,20],"entry":200,"stop":180}});
     db.execute(store::sql(
         "INSERT INTO zone_observations VALUES('RB0','2026-01-05 09:45:00',?)",
         vec![payload.to_string().into()],
     ))
     .await?;
+    db.execute_unprepared("UPDATE zone_state SET n=460").await?;
+    db.execute_unprepared("UPDATE symbols SET tick_size=1 WHERE code='RB0'")
+        .await?;
+    assert!(crate::storage::zone::execution_tail(&db).await?.is_empty());
+    db.execute_unprepared("UPDATE symbols SET tick_size=0.5 WHERE code='RB0'")
+        .await?;
+    let tail = crate::storage::zone::execution_tail(&db).await?;
+    assert_eq!(tail.len(), 2);
+    assert_eq!(tail[0].3.kind, "D");
+    assert_eq!(tail[1].3.kind, "RC5");
+    db.execute_unprepared("UPDATE zone_state SET n=462").await?;
+    assert!(crate::storage::zone::execution_tail(&db).await?.is_empty());
+    db.execute_unprepared("UPDATE zone_state SET n=460").await?;
     let engine = ReviewEngine::new(db.clone());
     let mut cursor = String::new();
     assert!(

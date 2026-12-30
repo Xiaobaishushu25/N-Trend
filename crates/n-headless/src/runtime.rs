@@ -1,5 +1,6 @@
 mod outbox_dispatch;
 mod scan_queue;
+mod zone_execution;
 
 use crate::state::ServerContext;
 use chrono::{Local, Timelike};
@@ -237,7 +238,10 @@ struct SignalRegistrationTarget {
 
 impl SignalRegistrationTarget {
     fn accepts(&self, symbol: &str, score: f64) -> bool {
-        self.definition.accepts_symbol(symbol) && (score >= 2.5 || self.definition.uses_v3_clean())
+        self.definition
+            .accepts_source(n_core::trader::strategy::N_STRATEGY)
+            && self.definition.accepts_symbol(symbol)
+            && (score >= 2.5 || self.definition.uses_v3_clean())
     }
 
     fn needs(&self, id: i64, warning_ts: &str) -> bool {
@@ -296,6 +300,7 @@ pub fn spawn_runtime_tasks(ctx: Arc<ServerContext>, close_scan_mode: CloseScanMo
     }
     let scan_wake = Arc::new(tokio::sync::Notify::new());
     scan_queue::spawn(ctx.clone(), scan_wake.clone(), close_scan_mode);
+    zone_execution::spawn(ctx.clone());
     spawn_review_worker(ctx.clone());
     spawn_scheduler(ctx.clone());
     spawn_scan_maintenance(ctx.clone(), close_scan_mode);
@@ -654,7 +659,11 @@ pub async fn register_execution_signals(
             continue;
         }
         let definition = engine.definition().await;
-        let registered = registered_event_ids(engine.list_conditions().await, &definition.strategy_id);
+        if definition.strategy_id == n_core::trader::key_zone::ID {
+            continue;
+        }
+        let registered =
+            registered_event_ids(engine.list_conditions().await, &definition.strategy_id);
         targets.push(SignalRegistrationTarget {
             engine,
             definition,
@@ -784,6 +793,7 @@ pub async fn register_execution_signals(
                     );
                 }
             }
+            payload["registration_revision"] = serde_json::json!(target.definition.revision);
             payload["instrument_id"] = serde_json::json!(actual);
             payload["created_at_epoch"] = serde_json::json!(chrono::Utc::now().timestamp());
             payload["tick_size"] = serde_json::json!(q.tick);

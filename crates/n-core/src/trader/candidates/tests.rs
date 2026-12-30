@@ -169,10 +169,17 @@ fn registry_exposes_only_current_strategies_and_exit_modules() {
     };
     assert_eq!(
         ids("strategies"),
-        [N_STRATEGY, P2, crate::trader::b5::ID, p3::ID, p4::ID]
-            .into_iter()
-            .map(str::to_owned)
-            .collect()
+        [
+            N_STRATEGY,
+            P2,
+            crate::trader::b5::ID,
+            p3::ID,
+            p4::ID,
+            crate::trader::key_zone::ID
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect()
     );
     assert_eq!(
         ids("exit_policies"),
@@ -183,7 +190,8 @@ fn registry_exposes_only_current_strategies_and_exit_modules() {
             p3::EXIT,
             p4::EXIT,
             p4::AK_EXIT,
-            crate::trader::b5::EXIT
+            crate::trader::b5::EXIT,
+            "zone_structure_v1",
         ]
         .into_iter()
         .map(str::to_owned)

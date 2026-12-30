@@ -110,7 +110,7 @@ onBeforeUnmount(() => { ++sequence; window.clearInterval(timer) })
         <span>信号 <b>{{ page.total }}</b></span><span>已平仓 <b>{{ page.closed }}</b></span>
         <span v-if="continuous">占仓跳过 <b>{{ page.skipped }}</b></span>
         <span>已平仓净 R 合计 <b>{{ fmtNumber(page.net_r) }}</b></span>
-        <span class="push">{{ zone ? '仅观察 · 未接通下单，无实际成交' : '点击信号查看各账户成交' }}　·　修订 {{ page.revision }}</span>
+        <span class="push">{{ zone ? '1R 基准复盘 · 实际成交请查看交易账户' : '点击信号查看各账户成交' }}　·　修订 {{ page.revision }}</span>
       </div>
       <div v-if="!zone && instances.briefsError" class="error">{{ instances.briefsError }}</div>
       <div class="grid">
@@ -137,7 +137,7 @@ onBeforeUnmount(() => { ++sequence; window.clearInterval(timer) })
           <span>模拟入场 {{ selected.summary.entry_price ?? '—' }}　出场 {{ selected.summary.exit_price ?? '—' }}　净 R {{ fmtNumber(selected.summary.net_r) }}</span>
           <n-button size="tiny" class="push" @click="selected = undefined">收起</n-button>
         </div>
-        <p v-if="zone">关键区域未接通下单，不关联其他策略的成交。</p>
+        <p v-if="zone">此处为独立基准，未模拟 T1.8.1 结构保护及账户风控。</p>
         <p v-else-if="instances.detailLoading[selected.summary.event_id]">读取账户记录中…</p>
         <p v-else-if="!trace?.available">{{ instances.detailError || '实例对照不可用或信号已更新' }}</p>
         <p v-else-if="!trace.instances.length">暂无账户轨迹</p>

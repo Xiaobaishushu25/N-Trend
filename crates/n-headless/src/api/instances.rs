@@ -409,6 +409,7 @@ pub enum Action {
         config: ExecutionConfig,
         strategy: StrategyDefinition,
         note: Option<String>,
+        expected_revision: Option<String>,
     },
     /// 只把当前策略版本里的费用表替换为服务端最新参考费用表，其它参数不动。
     RefreshFees,
@@ -486,6 +487,7 @@ pub async fn action(
                     config,
                     strategy,
                     note,
+                    expected_revision,
                 } => {
                     // 费用表是服务端全局表：配置时一律对齐活动版本，避免套用旧预设。
                     let fees = ctx.fee_schedule.read().await.fees.clone();
@@ -494,7 +496,7 @@ pub async fn action(
                             .map(|replacement| replacement.definition)
                             .unwrap_or(strategy);
                     r.engine
-                        .configure_strategy_with_note(strategy, config, note)
+                        .configure_account(strategy, config, note, expected_revision.as_deref())
                         .await?
                 }
                 Action::Configure { config } => r.engine.update_config(config).await?,
@@ -541,7 +543,9 @@ pub async fn action(
                         n_core::trader::candidates::replace_fee_profile(&strategy, &fees)?
                             .map(|replacement| replacement.definition)
                             .unwrap_or(strategy);
-                    r.engine.set_definition(strategy).await?
+                    r.engine
+                        .configure_account(strategy, r.engine.get_config().await, None, None)
+                        .await?
                 }
                 Action::P3RunnerComparison { enabled } => {
                     r.engine.set_p3_runner_comparison(enabled).await?;

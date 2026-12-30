@@ -466,7 +466,7 @@ const localDate = (timestamp: number) => {
 const from = ref(localDate(Date.now() - 30 * 86400000))
 const to = ref(localDate(Date.now()))
 const number = (v: unknown, digits = 2) => typeof v === 'number' && Number.isFinite(v) ? v.toFixed(digits) : '—'
-const moduleLabel = (id: string) => ({ n_b5_six: '六品种 B5', b5_structural_exit_v1: 'B5 结构目标与固定止损', n_pattern: 'N 字形', n_exit_v1: '现有 N 字形退出', n_score_v1: '现有评分分档', fixed_v1: '计划手数', protect_only_v1: '保护价退出', n_p2: 'P2 · ATR / 原 S1', p2_fixed_exit_v1: 'P2 固定止损与原 S1', candidate_one_lot_v1: 'P2 固定一手', n_p3_v1: 'P3 · 金额预算', p3_exit_v1: 'P3 S1 / 分批追踪', risk_budget_v1: '含成本金额预算', n_p4_v1: 'P4', p4_exit_v1: 'P4 S1锁盈与延迟追踪', p4_fixed_s1_ak_exit_v1: 'P4 原生 S1 全平与反向 K 保护', p4_risk_budget_v1: 'P4 单手金额预算' }[id] || id)
+const moduleLabel = (id: string) => ({ key_zone: '关键区域', zone_structure_v1: 'T1.8.1 结构保护', n_b5_six: '六品种 B5', b5_structural_exit_v1: 'B5 结构目标与固定止损', n_pattern: 'N 字形', n_exit_v1: '现有 N 字形退出', n_score_v1: '现有评分分档', fixed_v1: '计划手数', protect_only_v1: '保护价退出', n_p2: 'P2 · ATR / 原 S1', p2_fixed_exit_v1: 'P2 固定止损与原 S1', candidate_one_lot_v1: 'P2 固定一手', n_p3_v1: 'P3 · 金额预算', p3_exit_v1: 'P3 S1 / 分批追踪', risk_budget_v1: '含成本金额预算', n_p4_v1: 'P4', p4_exit_v1: 'P4 S1锁盈与延迟追踪', p4_fixed_s1_ak_exit_v1: 'P4 原生 S1 全平与反向 K 保护', p4_risk_budget_v1: 'P4 单手金额预算' }[id] || id)
 
 const connectionTooltip = computed(() => {
   if (trader.errorMsg) return trader.errorMsg
@@ -489,6 +489,19 @@ function presetKey(p: { id?: string; definition: { strategy_id: string; code_ver
   return p.definition.strategy_id
 }
 
+const isZone = computed(() => strategy.value?.strategy_id === 'key_zone')
+const editing = ref({ id: '', revision: '' })
+function selectStrategy(id: string) {
+  const saved = trader.selectedInstanceId === editing.value.id
+    && [...trader.strategyRevisions].reverse().find(row => row.strategy_id === id && row.definition && row.execution)
+  if (saved && saved.definition && saved.execution) {
+    strategy.value = { ...saved.definition }
+    parameters.value = JSON.stringify(saved.definition.parameters ?? null, null, 2)
+    config.value = { ...saved.execution }
+  } else {
+    applyPreset(id)
+  }
+}
 function applyPreset(id: string) {
   const preset = presets.value.find(p => presetKey(p) === id || (id !== 'n_pattern' && p.definition.strategy_id === id))
   if (!preset) {
@@ -500,6 +513,13 @@ function applyPreset(id: string) {
   }
   strategy.value = JSON.parse(JSON.stringify(preset.definition)) as StrategyDefinition
   parameters.value = JSON.stringify(strategy.value.parameters, null, 2)
+  if (isZone.value) {
+    if (config.value) Object.assign(config.value, {
+      mode: config.value.mode === 'MonitorOnly' ? 'MonitorOnly' : 'SemiAuto',
+      default_large_volume: 1, default_small_volume: 1, filter_long_s1_wick: false,
+    })
+    return
+  }
   if (isP4V5.value) {
     const catalog = trader.instanceCatalog
     const original = catalog?.instances.find(row => row.instance.id === catalog.default_instance_id)
@@ -631,6 +651,7 @@ async function verifyCtpConnection(instanceId: string, timeoutMs = 30000): Promi
 function openConfigure() {
   strategyChangeNote.value = ''
   if (!selected.value) return
+  editing.value = { id: selected.value.instance.id, revision: selected.value.strategy.revision }
   const saved = { ...(selected.value.config ?? {}) } as ExecutionConfig & { slippage_ticks?: number }
   const exitOffset = saved.exit_offset_ticks ?? saved.slippage_ticks ?? 2
   delete saved.slippage_ticks
@@ -715,11 +736,19 @@ async function save() {
   if (busy.value || !config.value || !strategy.value) return
   busy.value = true; dialogError.value = ''
   try {
+    const verifyAccount = () => {
+      if (!selected.value || trader.selectedInstanceId !== editing.value.id || selected.value.strategy.revision !== editing.value.revision)
+        throw new Error('账户或策略版本已变化，请重新打开配置。')
+      if (strategy.value?.strategy_id !== selected.value.strategy.strategy_id && !selected.value.paused)
+        throw new Error('切换策略前请先暂停账户，处理未完成委托和持仓。')
+    }
+    verifyAccount()
     const trimmedRename = renameInstanceName.value.trim()
     if (!trimmedRename) throw new Error('实例名称不能为空')
     if (selected.value && trimmedRename !== selected.value.instance.name) {
       await trader.instanceAction({ action: 'rename', name: trimmedRename })
     }
+    verifyAccount()
     const next = {
       ...strategy.value,
       parameters: JSON.parse(parameters.value),
@@ -729,7 +758,7 @@ async function save() {
     }
     // One operation commits module selection and execution parameters together.
     await trader.instanceAction({
-      action: 'configure_strategy', strategy: next, config: config.value,
+      action: 'configure_strategy', expected_revision: editing.value.revision, strategy: next, config: config.value,
       note: strategyChangeNote.value.trim() || undefined,
     })
     dialog.value = null
@@ -1560,7 +1589,8 @@ watch(
                   <option v-for="p in presets" :key="presetKey(p)" :value="presetKey(p)">{{ p.label }}</option>
                 </select>
               </div>
-              <p v-if="createPreset === 'n_p4_v1' && presets.some(p => p.definition.strategy_id === 'n_p4_v1' && p.definition.code_version === '5')" class="field-hint">P4 V5 高顺 B 固定两手。仅能化八品种，首次触价检查 ER23 和同行方向。1R 平一手，余仓保本追踪。其余执行配置沿用默认实例。</p>
+              <p v-if="createPreset === 'key_zone'" class="field-hint">T1.8.1 固定一手，结构保护，默认半自动，最小风险 10 tick。</p>
+              <p v-else-if="createPreset === 'n_p4_v1' && presets.some(p => p.definition.strategy_id === 'n_p4_v1' && p.definition.code_version === '5')" class="field-hint">P4 V5 高顺 B 固定两手。仅能化八品种，首次触价检查 ER23 和同行方向。1R 平一手，余仓保本追踪。其余执行配置沿用默认实例。</p>
               <p v-else-if="createPreset === 'n_p4_v3' || createPreset === 'n_p4_v1'" class="field-hint">P4 V3 固定一手，默认风险预算 600 元。到原生 S1 全平，+1R 前的首根完整反向 15m K 可收紧一次止损。</p>
               <p v-else-if="createPreset === 'n_p3_v1'" class="field-hint">P3 V6 按 600 元含成本预算最多开一手。沿用 V5 准入，符合开盘快速到价条件时转入 5 分钟 AK 保护。</p>
               <p v-else-if="createPreset === 'n_p2_v2'" class="field-hint">P2 V2 准入门槛评分为 2.5（原版 P2 为 3.0），其余固定一手、10 tick 最小风险与 ATR 过滤规则保持一致。</p>
@@ -1696,7 +1726,8 @@ watch(
               <div class="form-grid">
                 <div class="form-row">
                   <label class="form-label">信号模块</label>
-                  <select v-model="strategy.strategy_id" class="form-select" @change="applyPreset(strategy.strategy_id)">
+                  <span class="field-hint">切换前请暂停账户并清理委托、条件单和持仓。切回时载入本账户上次配置，请核对运行模式后再恢复。</span>
+                  <select v-model="strategy.strategy_id" class="form-select" @change="selectStrategy(strategy.strategy_id)">
                     <option v-for="id in strategyIds" :key="id" :value="id">{{ moduleLabel(id) }}</option>
                   </select>
                 </div>
@@ -1706,7 +1737,8 @@ watch(
                   <select v-model="strategy.code_version" class="form-select" @change="onStrategyVersionChanged">
                     <option v-for="s in trader.instanceCatalog?.modules.strategies.filter(s => s.id === strategy?.strategy_id)" :key="s.version" :value="s.version">{{ s.version }}</option>
                   </select>
-                  <span v-if="isP4V5" class="field-hint">高顺 B 只接收能化八品种，评分 ≥ 2.5，首次触价检查高 ER 和同行方向。固定两手，不按评分分档。套用时复制默认实例配置，保留本实例模式和行情源。</span>
+                  <span v-if="isZone" class="field-hint">固定一手，后两根 15 分钟线有效。1R 后按结构保护，周末及节前提前平仓。保留账户风控。</span>
+                  <span v-else-if="isP4V5" class="field-hint">高顺 B 只接收能化八品种，评分 ≥ 2.5，首次触价检查高 ER 和同行方向。固定两手，不按评分分档。套用时复制默认实例配置，保留本实例模式和行情源。</span>
                   <span v-else-if="isP4V4" class="field-hint">P4 V4（开发中）：V3 基础 + ATR20/ATR60 扩张态门槛；0=仅记录，&gt;0 拦截低于门槛的信号。</span>
                   <span v-else-if="isP4V3" class="field-hint">P4 V3：原生 S1 全平与首根反向 K 保护。</span>
                   <span v-else-if="isP4" class="field-hint">P4 V2：S1 锁盈与延迟追踪。</span>
@@ -1720,24 +1752,24 @@ watch(
 
                 <div class="form-row">
                   <label class="form-label">退出模块</label>
-                  <select v-model="strategy.exit_policy" class="form-select" :disabled="isBudgeted || isP4V5">
+                  <select v-model="strategy.exit_policy" class="form-select" :disabled="isZone || isBudgeted || isP4V5">
                     <option v-for="id in trader.instanceCatalog?.modules.exit_policies" :key="id" :value="id">{{ moduleLabel(id) }}</option>
                   </select>
                 </div>
 
                 <div class="form-row">
                   <label class="form-label">仓位模块</label>
-                  <select v-model="strategy.sizing_policy" class="form-select" :disabled="isBudgeted || isP4V5">
+                  <select v-model="strategy.sizing_policy" class="form-select" :disabled="isZone || isBudgeted || isP4V5">
                     <option v-for="id in trader.instanceCatalog?.modules.sizing_policies" :key="id" :value="id">{{ moduleLabel(id) }}</option>
                   </select>
                 </div>
 
-                <div v-if="!isP4V5" class="form-row">
+                <div v-if="!isZone && !isP4V5" class="form-row">
                   <label class="form-label">大仓手数</label>
                   <input v-model.number="config.default_large_volume" type="number" min="1" class="form-input" :disabled="isBudgeted" required>
                 </div>
 
-                <div v-if="!isP4V5" class="form-row">
+                <div v-if="!isZone && !isP4V5" class="form-row">
                   <label class="form-label">小仓手数</label>
                   <input v-model.number="config.default_small_volume" type="number" min="1" class="form-input" :disabled="isBudgeted" required>
                 </div>
@@ -1854,7 +1886,7 @@ watch(
                   </div>
               </div>
 
-              <div v-if="!isP4V5" class="form-row full-width">
+              <div v-if="!isZone && !isP4V5" class="form-row full-width">
                 <label class="form-label">策略模块参数 (JSON)</label>
                 <textarea v-model="parameters" rows="4" spellcheck="false" class="form-textarea font-mono" />
               </div>

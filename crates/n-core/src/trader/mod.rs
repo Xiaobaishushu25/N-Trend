@@ -6,6 +6,7 @@ pub mod comparison;
 pub mod execution;
 pub mod fee_schedule;
 pub mod instances;
+pub mod key_zone;
 pub mod model;
 pub mod overnight;
 mod p3_comparison;
@@ -15,6 +16,7 @@ pub(crate) mod signal_trace;
 pub mod strategy;
 pub mod trade_time;
 mod trailing;
+mod zone_protection;
 
 pub use client::{
     CtpMarketBatch, CtpMarketEvent, CtpMarketEventStream, CtpMarketHealth, CtpTraderClient,

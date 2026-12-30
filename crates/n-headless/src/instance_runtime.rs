@@ -584,6 +584,11 @@ async fn apply_history(
     if engine.definition().await.revision != update.version.0 {
         return Ok(false);
     }
+    if key.1 == "15m" && engine.definition().await.strategy_id == n_core::trader::key_zone::ID {
+        engine
+            .zone_protection(&key.0, update.data.bars.clone())
+            .await?;
+    }
     let needs = update.version.2;
     if needs.raw {
         let raw = update

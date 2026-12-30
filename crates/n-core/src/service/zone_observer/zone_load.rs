@@ -133,6 +133,13 @@ async fn zone_all_symbols_concurrent() -> Result<()> {
                         )?)
                         .await?;
                     assert!(page.items.len() <= 50);
+                    if lane == 0 {
+                        let tail = zone::execution_tail(svc.chart_reader()).await?;
+                        assert!(tail.iter().all(|r| r.4 < 2));
+                        assert!(
+                            zone::current_generations(svc.chart_reader()).await?.len() <= total
+                        );
+                    }
                     let status = svc.zone_status().await?;
                     assert_eq!(status["rows"].as_array().unwrap().len(), total);
                     let sym = &symbols[(timings.len() + lane) % total];

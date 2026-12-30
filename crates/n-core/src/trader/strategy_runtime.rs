@@ -515,7 +515,7 @@ impl ExecutionEngine {
             .filter(|c| {
                 c.frozen
                     .as_ref()
-                    .is_some_and(|f| !f.definition.uses_n_entry())
+                    .is_some_and(|f| !f.definition.uses_bar_expiry())
             })
             .map(|c| c.symbol.clone())
             .collect::<Vec<_>>();
@@ -590,9 +590,32 @@ impl ExecutionEngine {
 
     pub async fn configure_strategy_with_note(
         &self,
+        d: StrategyDefinition,
+        cfg: ExecutionConfig,
+        note: Option<String>,
+    ) -> Result<()> {
+        self.commit_configuration(d, cfg, note, None, false).await
+    }
+
+    /// All admin entry points use the same transition under the execution lock.
+    pub async fn configure_account(
+        &self,
+        d: StrategyDefinition,
+        cfg: ExecutionConfig,
+        note: Option<String>,
+        expected: Option<&str>,
+    ) -> Result<()> {
+        self.commit_configuration(d, cfg, note, expected, true)
+            .await
+    }
+
+    async fn commit_configuration(
+        &self,
         mut d: StrategyDefinition,
         cfg: ExecutionConfig,
         note: Option<String>,
+        expected: Option<&str>,
+        account_change: bool,
     ) -> Result<()> {
         use super::execution_versions::{RevisionIdentity, SavedRevision};
 
@@ -620,6 +643,26 @@ impl ExecutionEngine {
         }
         let mut current = self.config.write().await;
         let mut s = self.state.lock().await;
+        anyhow::ensure!(
+            expected.is_none_or(|r| r == s.definition.revision),
+            "策略已被其他窗口修改，请刷新后重新配置"
+        );
+        let switching = d.strategy_id != s.definition.strategy_id;
+        if switching && account_change {
+            anyhow::ensure!(s.paused, "切换策略前请先暂停该账户");
+            anyhow::ensure!(
+                !Self::unfinished_locked(&s)
+                    && s.broker_positions.iter().all(|p| p.position == 0)
+                    && s.unresolved_open_observed_at.is_empty()
+                    && s.closes.is_empty()
+                    && !s.conditions.values().any(|c| Self::condition_wants_quotes(
+                        &self.registry,
+                        c,
+                        s.authorized_entries.contains(&c.id)
+                    )),
+                "仍有条件单、委托、持仓或未核对成交，请处理完毕再切换策略"
+            );
+        }
         d.revision.clone_from(&s.definition.revision);
         if d == s.definition
             && s.active_config.as_ref() == Some(&cfg)
@@ -630,8 +673,10 @@ impl ExecutionEngine {
         }
         d.revision = uuid::Uuid::new_v4().to_string();
         let mut next = s.clone();
-        let had_previous =
-            s.active_config.is_some() || !s.conditions.is_empty() || !s.history.is_empty();
+        let had_previous = (account_change && switching)
+            || s.active_config.is_some()
+            || !s.conditions.is_empty()
+            || !s.history.is_empty();
         if had_previous && next.strategy_revisions.is_empty() {
             next.strategy_revisions.push(SavedRevision {
                 definition: s.definition.clone(),
@@ -648,6 +693,10 @@ impl ExecutionEngine {
             previous: had_previous.then(|| RevisionIdentity::from(&s.definition)),
             note,
         });
+        if switching {
+            next.entry_symbols_ready.clear();
+            next.zone_checks.clear();
+        }
         next.definition = d;
         next.active_config = Some(cfg.clone());
         next.strategy_error = None;
@@ -678,6 +727,9 @@ impl ExecutionEngine {
     pub async fn pause(&self, paused: bool) -> Result<()> {
         let mut s = self.state.lock().await;
         s.paused = paused;
+        if paused {
+            s.zone_checks.clear();
+        }
         // Pause also prevents a working entry order from adding exposure.
         if paused {
             let ids = s.active_entry_condition_ids();
@@ -1363,6 +1415,9 @@ impl ExecutionEngine {
     }
     pub async fn has_unfinished(&self) -> bool {
         let s = self.state.lock().await;
+        Self::unfinished_locked(&s)
+    }
+    fn unfinished_locked(s: &ExecutionState) -> bool {
         s.positions.values().any(|p| !p.is_closed && p.volume > 0)
             || s.orders.values().any(|o| {
                 !matches!(o.phase, OrderPhase::Terminal | OrderPhase::Rejected)
@@ -1391,6 +1446,11 @@ impl ExecutionEngine {
         let identity = self.identity.read().await.clone();
         let mut guard = self.state.lock().await;
         let mut next = guard.clone();
+        anyhow::ensure!(
+            definition.strategy_id != crate::trader::key_zone::ID
+                && guard.definition.strategy_id != crate::trader::key_zone::ID,
+            "关键区域只能从已核对的分析窗口注册"
+        );
         let id = self.insert_plan(&mut next, plan, definition, cfg, identity)?;
         self.commit_state(&mut guard, next)?;
         Ok(id)
@@ -1501,11 +1561,13 @@ impl ExecutionEngine {
         let id = uuid::Uuid::new_v4().to_string();
         let score = plan.evidence["entry_score"].as_f64().unwrap_or(0.0);
         let is_n = definition.strategy_id == N_STRATEGY;
-        let uses_n_entry = definition.uses_n_entry();
+        let uses_bar_expiry = definition.uses_bar_expiry();
+        let is_zone = definition.strategy_id == crate::trader::key_zone::ID;
         let large = definition.is_p4_v5() || (is_n && score >= 3.5);
         if definition.is_p4_v5() {
             anyhow::ensure!(volume == 2, "P4 V5 高顺 B 仅允许两手计划");
         }
+
         let c = ConditionOrder {
             origin: TradeOrigin {
                 account_id,
@@ -1538,7 +1600,13 @@ impl ExecutionEngine {
             warning_bar_ts: plan.evidence["warning_ts"].as_str().unwrap_or("").into(),
             trigger_ts: None,
             bars_waited: 0,
-            max_wait_bars: if uses_n_entry { PENDING_BARS } else { usize::MAX },
+            max_wait_bars: if is_zone {
+                1
+            } else if uses_bar_expiry {
+                PENDING_BARS
+            } else {
+                usize::MAX
+            },
             state: ConditionState::Pending,
             created_at: plan.created_at,
             note: plan.reason.clone(),
@@ -1552,7 +1620,7 @@ impl ExecutionEngine {
                 .unwrap_or(&plan.evidence);
             s.comparison.attach_evidence(&id, evidence.clone());
         }
-        if !uses_n_entry {
+        if !uses_bar_expiry {
             s.entry_symbols_ready.insert(plan.symbol.clone());
         }
         s.conditions.insert(id.clone(), c);
@@ -1631,6 +1699,17 @@ impl ExecutionEngine {
             return Ok(());
         }
         let active = guard.definition.clone();
+        if let StrategyEvent::Signal { source, payload } = event {
+            if source == crate::trader::key_zone::ID
+                || source == N_STRATEGY
+                    && (!active.accepts_source(source)
+                        || payload["registration_revision"]
+                            .as_str()
+                            .is_some_and(|r| r != active.revision))
+            {
+                return Ok(());
+            }
+        }
         // Once configured, the state commit owns both the revision and its mode.
         let config = guard.active_config.as_ref().unwrap_or(fallback).clone();
         let mut versions = HashMap::from([(active.revision.clone(), (active.clone(), config))]);
@@ -1724,7 +1803,9 @@ impl ExecutionEngine {
                     !live_context || !p.is_closed || p.volume > 0
                 })
                 .filter(|p| {
-                    !matches!(event, StrategyEvent::ContractBarsClosed { .. })
+                    !(matches!(event, StrategyEvent::ContractBarsClosed { .. })
+                        || d.strategy_id == crate::trader::key_zone::ID
+                            && matches!(event, StrategyEvent::Timer { .. }))
                         || !guard.closes.contains_key(&p.id)
                 })
                 .cloned()
@@ -1896,6 +1977,11 @@ impl ExecutionEngine {
                     volume.is_none_or(|v| v > 0 && v <= p.volume),
                     "平仓数量无效"
                 );
+                if d.strategy_id == crate::trader::key_zone::ID
+                    && s.closes.contains_key(&position_id)
+                {
+                    return Ok(());
+                }
                 let reference = p.fill_price;
                 let first_exit = !s.closes.contains_key(&position_id);
                 Self::latch_exit_quantity(s, &position_id, &reason, reference, volume);
