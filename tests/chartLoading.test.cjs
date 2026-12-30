@@ -256,7 +256,8 @@ test('clock ticks reuse display rows until the partial candle actually expires',
 
 test('live-tail redraw does not rebuild static overlays or the unchanged MA', () => {
   const source = fs.readFileSync('src/components/KLineChart.vue', 'utf8')
-  const start = source.indexOf('watch(\n  () => props.rows,')
+  const start = source.search(/watch\(\s*\(\) => props\.rows,/)
+  assert.notEqual(start, -1, 'rows watcher missing')
   const code = source.slice(start, source.indexOf('watch(', start + 6))
   let handler
   const calls = []

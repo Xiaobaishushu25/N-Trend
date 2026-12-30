@@ -1,6 +1,7 @@
 """Behavioral regressions against n-core execution and a production-policy oracle."""
 from datetime import date
 import json
+import os
 from pathlib import Path
 import random
 import subprocess
@@ -466,8 +467,9 @@ class TestReviewRegressions(unittest.TestCase):
 class TestProductionPolicyOracle(unittest.TestCase):
     def test_python_exits_match_rust_production_policy(self):
         root = Path(__file__).resolve().parents[1]
-        binary = root / 'target/debug/n_exit_oracle.exe'
-        self.assertTrue(binary.exists(), 'Build cargo build --offline -p n-core --bin n_exit_oracle first')
+        target = Path(os.environ.get('CARGO_TARGET_DIR') or root / 'target')
+        binary = target / 'debug/examples' / ('n_exit_oracle.exe' if os.name == 'nt' else 'n_exit_oracle')
+        self.assertTrue(binary.exists(), 'Build cargo build --offline -p n-core --example n_exit_oracle first')
         rng = random.Random(112026)
         inputs, actuals = [], []
         for _ in range(400):
