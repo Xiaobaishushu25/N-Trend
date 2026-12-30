@@ -288,6 +288,8 @@ pub fn run() {
             commands::update_server_settings,
             commands::get_fee_schedule,
             commands::update_fee_schedule,
+            commands::get_holiday_calendar,
+            commands::update_holiday_calendar,
             commands::scheduler_status,
             commands::set_scheduler_running,
             commands::restart_server,

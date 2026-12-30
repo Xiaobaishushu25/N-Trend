@@ -266,11 +266,20 @@ pub async fn create(
                     }
                 }
             };
-            // 新实例一律跟随服务端当前活动的全局费用表，不使用可能过期的编译内置表。
+            // 新实例一律跟随服务端当前活动的全局费用表与日历（B5 保持冻结日历）。
             let fees = ctx.fee_schedule.read().await.fees.clone();
             let strategy = n_core::trader::candidates::replace_fee_profile(&strategy, &fees)?
                 .map(|replacement| replacement.definition)
                 .unwrap_or(strategy);
+            let calendar = ctx.holiday_calendar.read().await.calendar.clone();
+            let strategy = match n_core::trader::candidates::replace_calendar_profile(
+                &strategy, &calendar,
+            )? {
+                n_core::trader::candidates::CalendarProfileOutcome::Replaced(replacement) => {
+                    replacement.definition
+                }
+                _ => strategy,
+            };
             let config = match input.config {
                 Some(c) => c,
                 None => {
@@ -413,6 +422,8 @@ pub enum Action {
     },
     /// 只把当前策略版本里的费用表替换为服务端最新参考费用表，其它参数不动。
     RefreshFees,
+    /// 只把当前策略版本里的交易日历替换为服务端全局活动日历（P3 自动派生 `p3-10m-`，B5 拒绝刷新），其它参数不动。
+    RefreshCalendar,
     P3RunnerComparison {
         enabled: bool,
     },
@@ -534,6 +545,50 @@ pub async fn action(
                         "refreshed": changed,
                         "previous_fee_version": previous_fee_version,
                         "fee_version": fee_version,
+                        "strategy": r.engine.definition().await,
+                    }));
+                }
+                Action::RefreshCalendar => {
+                    let calendar = ctx.holiday_calendar.read().await.calendar.clone();
+                    let n_core::trader::candidates::CalendarProfileReplacement {
+                        definition,
+                        changed,
+                        previous_calendar_version,
+                        calendar_version,
+                    } = match n_core::trader::candidates::replace_calendar_profile(
+                        &r.engine.definition().await,
+                        &calendar,
+                    )? {
+                        n_core::trader::candidates::CalendarProfileOutcome::Replaced(r) => r,
+                        n_core::trader::candidates::CalendarProfileOutcome::Frozen {
+                            reason,
+                            ..
+                        } => return Err(anyhow::anyhow!("{reason}")),
+                        n_core::trader::candidates::CalendarProfileOutcome::Missing => {
+                            return Err(anyhow::anyhow!(
+                                "该策略未冻结交易日历，仅 P2/P3/P4 等候选策略支持刷新"
+                            ))
+                        }
+                    };
+                    if changed {
+                        r.engine
+                            .configure_strategy_with_note(
+                                definition,
+                                r.engine.get_config().await,
+                                Some(format!(
+                                    "刷新交易日历：{} → {}",
+                                    previous_calendar_version.as_deref().unwrap_or("未知"),
+                                    calendar_version
+                                )),
+                            )
+                            .await?;
+                        *r.published.write().await = Default::default();
+                    }
+                    return Ok(json!({
+                        "instance_id": id,
+                        "refreshed": changed,
+                        "previous_calendar_version": previous_calendar_version,
+                        "calendar_version": calendar_version,
                         "strategy": r.engine.definition().await,
                     }));
                 }

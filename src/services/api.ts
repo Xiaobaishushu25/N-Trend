@@ -248,6 +248,9 @@ export const api = {
   getFeeSchedule: () => invoke<import('../types').FeeScheduleView>('get_fee_schedule'),
   updateFeeSchedule: (fees: unknown, source?: string) =>
     invoke<import('../types').FeeScheduleUpdateResult>('update_fee_schedule', { fees, source }),
+  getHolidayCalendar: () => invoke<import('../types').HolidayCalendarView>('get_holiday_calendar'),
+  updateHolidayCalendar: (calendar: unknown, source?: string, apply = false) =>
+    invoke<import('../types').HolidayCalendarUpdateResult>('update_holiday_calendar', { calendar, source, apply }),
   listDevices: () => invoke<DeviceItemDto[]>('list_devices'),
   revokeDevice: (deviceId: string) => invoke<void>('revoke_device', { deviceId }),
   updateDeviceRole: (deviceId: string, role: string) => invoke<void>('update_device_role', { deviceId, role }),

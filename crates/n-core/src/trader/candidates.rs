@@ -189,6 +189,111 @@ pub fn refresh_reference_fees(definition: &StrategyDefinition) -> Result<FeeProf
     replace_fee_profile(definition, &latest)?
         .ok_or_else(|| anyhow::anyhow!("该策略未冻结费用表，仅 P2/P3/P4/B5 等候选策略支持刷新"))
 }
+
+/// 交易日历替换结果：只替换定义里的 `calendar`，其它参数保持不变。
+#[derive(Clone, Debug)]
+pub struct CalendarProfileReplacement {
+    pub definition: StrategyDefinition,
+    pub changed: bool,
+    pub previous_calendar_version: Option<String>,
+    pub calendar_version: String,
+}
+
+/// 交易日历替换判定。B5 固定使用冻结日历，必须显式拒绝或跳过。
+#[derive(Clone, Debug)]
+pub enum CalendarProfileOutcome {
+    /// 策略未冻结 `calendar` 字段。
+    Missing,
+    /// 策略显式冻结日历，不跟随全局日历刷新（如 B5）。
+    Frozen {
+        current_version: Option<String>,
+        reason: &'static str,
+    },
+    Replaced(CalendarProfileReplacement),
+}
+
+/// 校验节假日日历的版本号非空、覆盖区间有效且各窗口不重叠。
+pub fn validate_holiday_calendar(calendar: &HolidayCalendar) -> Result<()> {
+    ensure!(!calendar.id.is_empty(), "候选策略必须声明日历版本");
+    let first = parse_time(&calendar.coverage_start)?;
+    let last = parse_time(&calendar.coverage_end)?;
+    ensure!(first < last, "日历覆盖区间无效");
+    let mut end = first;
+    for h in &calendar.windows {
+        let (b, f, c, r) = (
+            parse_time(&h.block_from)?,
+            parse_time(&h.flat_at)?,
+            parse_time(&h.last_close)?,
+            parse_time(&h.reopen)?,
+        );
+        ensure!(
+            end <= b && b <= f && f < c && c < r && r <= last,
+            "长假窗口顺序或覆盖范围无效"
+        );
+        end = r;
+    }
+    Ok(())
+}
+
+/// 按策略规则派生目标日历。P3 使用 `p3-10m-` 前缀并将禁开/强平窗口提前 10 分钟。
+pub fn derive_calendar_for_strategy(strategy_id: &str, base: &HolidayCalendar) -> HolidayCalendar {
+    if strategy_id != p3::ID {
+        return base.clone();
+    }
+    let mut calendar = base.clone();
+    if !calendar.id.starts_with("p3-10m-") {
+        calendar.id = format!("p3-10m-{}", calendar.id);
+    }
+    for window in &mut calendar.windows {
+        if let Ok(close) = parse_time(&window.last_close) {
+            let cutoff = label(close - 600);
+            window.block_from = cutoff.clone();
+            window.flat_at = cutoff;
+        }
+    }
+    calendar
+}
+
+/// 仅替换策略定义中的交易日历，其它自定义参数（手数、预算、净RR等）保持不变。
+/// B5 显式冻结旧日历，返回 `CalendarProfileOutcome::Frozen`。
+pub fn replace_calendar_profile(
+    definition: &StrategyDefinition,
+    base_calendar: &HolidayCalendar,
+) -> Result<CalendarProfileOutcome> {
+    let Some(parameters) = definition.parameters.as_object() else {
+        return Ok(CalendarProfileOutcome::Missing);
+    };
+    let Some(current) = parameters.get("calendar") else {
+        return Ok(CalendarProfileOutcome::Missing);
+    };
+    let previous_calendar_version = current.get("id").and_then(Value::as_str).map(str::to_owned);
+    if definition.strategy_id == super::b5::ID {
+        return Ok(CalendarProfileOutcome::Frozen {
+            current_version: previous_calendar_version,
+            reason: "B5 策略固定使用冻结日历，不支持跟随全局日历刷新",
+        });
+    }
+    let derived = derive_calendar_for_strategy(&definition.strategy_id, base_calendar);
+    validate_holiday_calendar(&derived)?;
+    let latest_value = serde_json::to_value(&derived)?;
+    let changed = current != &latest_value;
+    let mut next = definition.clone();
+    if changed {
+        next.parameters
+            .as_object_mut()
+            .expect("parameters 已确认是对象")
+            .insert("calendar".into(), latest_value);
+    }
+    Ok(CalendarProfileOutcome::Replaced(
+        CalendarProfileReplacement {
+            definition: next,
+            changed,
+            previous_calendar_version,
+            calendar_version: derived.id,
+        },
+    ))
+}
+
 impl Parameters {
     /// Explicit UI preset, never a silently fetched or mutable broker fee schedule.
     pub fn reference_snapshot() -> Self {
@@ -210,24 +315,7 @@ impl Parameters {
             self.fees.products.values().all(Fees::valid),
             "候选策略费率无效"
         );
-        ensure!(!self.calendar.id.is_empty(), "候选策略必须声明日历版本");
-        let first = parse_time(&self.calendar.coverage_start)?;
-        let last = parse_time(&self.calendar.coverage_end)?;
-        ensure!(first < last, "日历覆盖区间无效");
-        let mut end = first;
-        for h in &self.calendar.windows {
-            let (b, f, c, r) = (
-                parse_time(&h.block_from)?,
-                parse_time(&h.flat_at)?,
-                parse_time(&h.last_close)?,
-                parse_time(&h.reopen)?,
-            );
-            ensure!(
-                end <= b && b <= f && f < c && c < r && r <= last,
-                "长假窗口顺序或覆盖范围无效"
-            );
-            end = r;
-        }
+        validate_holiday_calendar(&self.calendar)?;
         Ok(())
     }
     pub(crate) fn fee(&self, symbol: &str, instrument: &str) -> Option<&Fees> {

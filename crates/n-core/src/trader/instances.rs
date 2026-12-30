@@ -869,6 +869,108 @@ impl InstanceManager {
         results
     }
 
+    /// Apply a validated global holiday calendar to every eligible candidate
+    /// instance. Strategies without a frozen calendar and B5 (explicitly pinned
+    /// to its frozen schedule) are skipped with a clear status.
+    pub async fn apply_holiday_calendar(
+        &self,
+        calendar: &super::candidates::HolidayCalendar,
+    ) -> Vec<Value> {
+        let runtimes = {
+            self.runtimes
+                .read()
+                .await
+                .values()
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        let mut results = Vec::with_capacity(runtimes.len());
+        for r in runtimes {
+            let id = r.definition.id.clone();
+            let name = r.definition.name.clone();
+            let _control = r.control.lock().await;
+            let entry = match super::candidates::replace_calendar_profile(
+                &r.engine.definition().await,
+                calendar,
+            ) {
+                Ok(super::candidates::CalendarProfileOutcome::Missing) => json!({
+                    "instance_id": id,
+                    "name": name,
+                    "status": "skipped",
+                    "detail": "该策略未冻结交易日历",
+                }),
+                Ok(super::candidates::CalendarProfileOutcome::Frozen {
+                    current_version,
+                    reason,
+                }) => json!({
+                    "instance_id": id,
+                    "name": name,
+                    "status": "skipped",
+                    "calendar_version": current_version,
+                    "detail": reason,
+                }),
+                Ok(super::candidates::CalendarProfileOutcome::Replaced(
+                    super::candidates::CalendarProfileReplacement {
+                        changed: false,
+                        calendar_version,
+                        ..
+                    },
+                )) => json!({
+                    "instance_id": id,
+                    "name": name,
+                    "status": "unchanged",
+                    "calendar_version": calendar_version,
+                }),
+                Ok(super::candidates::CalendarProfileOutcome::Replaced(
+                    super::candidates::CalendarProfileReplacement {
+                        definition,
+                        changed: true,
+                        previous_calendar_version,
+                        calendar_version,
+                    },
+                )) => match r
+                    .engine
+                    .configure_strategy_with_note(
+                        definition,
+                        r.engine.get_config().await,
+                        Some(format!(
+                            "跟随全局交易日历：{} → {}",
+                            previous_calendar_version.as_deref().unwrap_or("未知"),
+                            calendar_version
+                        )),
+                    )
+                    .await
+                {
+                    Ok(()) => {
+                        *r.published.write().await = Default::default();
+                        json!({
+                            "instance_id": id,
+                            "name": name,
+                            "status": "updated",
+                            "previous_calendar_version": previous_calendar_version,
+                            "calendar_version": calendar_version,
+                        })
+                    }
+                    Err(error) => json!({
+                        "instance_id": id,
+                        "name": name,
+                        "status": "error",
+                        "calendar_version": calendar_version,
+                        "detail": error.to_string(),
+                    }),
+                },
+                Err(error) => json!({
+                    "instance_id": id,
+                    "name": name,
+                    "status": "error",
+                    "detail": error.to_string(),
+                }),
+            };
+            results.push(entry);
+        }
+        results
+    }
+
     pub async fn create(
         &self,
         name: String,

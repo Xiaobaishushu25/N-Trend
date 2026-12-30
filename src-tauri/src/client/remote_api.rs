@@ -1271,6 +1271,40 @@ impl RemoteApiClient {
         Self::unwrap_api_data(response)
     }
 
+    pub async fn get_holiday_calendar(&self) -> Result<Value, ApiErrorResponse> {
+        let response: Value = self
+            .execute(self.request(Method::GET, "trader/holiday-calendar"))
+            .await?;
+        Self::unwrap_api_data(response)
+    }
+
+    pub async fn update_holiday_calendar(
+        &self,
+        calendar: &Value,
+        source: Option<&str>,
+        apply: bool,
+    ) -> Result<Value, ApiErrorResponse> {
+        #[derive(Serialize)]
+        struct Body<'a> {
+            calendar: &'a Value,
+            source: Option<&'a str>,
+            apply: bool,
+        }
+        let response: Value = self
+            .execute_with_retry(
+                self.request(Method::PUT, "trader/holiday-calendar")
+                    .json(&Body {
+                        calendar,
+                        source,
+                        apply,
+                    }),
+                false,
+                None,
+            )
+            .await?;
+        Self::unwrap_api_data(response)
+    }
+
     pub async fn set_last_group(&self, group_id: Option<i64>) -> Result<(), ApiErrorResponse> {
         #[derive(Serialize)]
         struct Body {

@@ -798,3 +798,25 @@ pub mod fee_schedules {
 
     impl ActiveModelBehavior for ActiveModel {}
 }
+
+/// Immutable, versioned holiday calendars. The active version is referenced from
+/// `settings` so a calendar update never rewrites history.
+pub mod holiday_calendars {
+    use sea_orm::entity::prelude::*;
+    use serde::{Deserialize, Serialize};
+
+    #[derive(Clone, Debug, PartialEq, DeriveEntityModel, Serialize, Deserialize)]
+    #[sea_orm(table_name = "holiday_calendars")]
+    pub struct Model {
+        #[sea_orm(primary_key, auto_increment = false)]
+        pub version: String,
+        pub payload: String,
+        pub source: Option<String>,
+        pub created_at: i64,
+    }
+
+    #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
+    pub enum Relation {}
+
+    impl ActiveModelBehavior for ActiveModel {}
+}

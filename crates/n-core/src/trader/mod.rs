@@ -5,6 +5,7 @@ pub mod client;
 pub mod comparison;
 pub mod execution;
 pub mod fee_schedule;
+pub mod holiday_calendar;
 pub mod instances;
 pub mod t181;
 // Compatibility for clients compiled against the PORT-05 module name.

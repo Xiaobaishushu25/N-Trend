@@ -308,6 +308,10 @@ pub async fn migrate_with_path(db: &DatabaseConnection, path: Option<&Path>) -> 
             .create_table_from_entity(entities::fee_schedules::Entity)
             .if_not_exists()
             .to_owned(),
+        schema
+            .create_table_from_entity(entities::holiday_calendars::Entity)
+            .if_not_exists()
+            .to_owned(),
     ];
     let backend = db.get_database_backend();
     db.execute_unprepared("DROP TABLE IF EXISTS manual_box_events")

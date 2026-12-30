@@ -77,6 +77,8 @@ import type {
   SymbolRow,
   FeeScheduleInstanceResult,
   FeeScheduleView,
+  HolidayCalendarInstanceResult,
+  HolidayCalendarView,
 } from '../types'
 
 const appStore = useAppStore()
@@ -639,6 +641,80 @@ async function saveFeeSchedule() {
   }
 }
 
+// ── 3c. 全局交易日历（版本库 + 可选下发，跳过 B5） ──
+const holidayCalendar = ref<HolidayCalendarView | null>(null)
+const holidayCalendarText = ref('')
+const holidayCalendarLoading = ref(false)
+const holidayCalendarSaving = ref(false)
+const holidayCalendarResults = ref<HolidayCalendarInstanceResult[]>([])
+const holidayCalendarUpdatedAt = computed(() => {
+  const ts = holidayCalendar.value?.created_at
+  return ts ? new Date(ts * 1000).toLocaleString('zh-CN', { hour12: false }) : '—'
+})
+const holidayCalendarCoverage = computed(() => {
+  const cal = holidayCalendar.value?.calendar
+  if (!cal) return '—'
+  return `${cal.coverage_start} ~ ${cal.coverage_end}（${cal.windows?.length ?? 0} 个节假日窗口）`
+})
+
+async function loadHolidayCalendar() {
+  if (!isAdmin.value) return
+  holidayCalendarLoading.value = true
+  try {
+    const record = await api.getHolidayCalendar()
+    holidayCalendar.value = record
+    holidayCalendarText.value = JSON.stringify(record.calendar, null, 2)
+  } catch (e: any) {
+    message.error(`读取全局交易日历失败: ${e?.message || e}`)
+  } finally {
+    holidayCalendarLoading.value = false
+  }
+}
+
+function formatHolidayCalendar() {
+  try {
+    holidayCalendarText.value = JSON.stringify(JSON.parse(holidayCalendarText.value), null, 2)
+  } catch {
+    message.error('交易日历 JSON 语法错误')
+  }
+}
+
+async function saveHolidayCalendar(apply: boolean) {
+  if (holidayCalendarSaving.value) return
+  let parsed: any
+  try {
+    parsed = JSON.parse(holidayCalendarText.value)
+  } catch {
+    message.error('交易日历 JSON 语法错误，请修正后再保存')
+    return
+  }
+  const calendar = parsed && typeof parsed === 'object' && 'calendar' in parsed ? parsed.calendar : parsed
+  holidayCalendarSaving.value = true
+  try {
+    const result = await api.updateHolidayCalendar(calendar, 'settings-ui', apply)
+    holidayCalendar.value = result.record
+    holidayCalendarText.value = JSON.stringify(result.record.calendar, null, 2)
+    holidayCalendarResults.value = result.instances || []
+    if (!apply) {
+      message.success(`全局交易日历 ${result.record.version} 已保存（未下发到已有实例）`)
+    } else {
+      const updated = holidayCalendarResults.value.filter(row => row.status === 'updated').length
+      const skipped = holidayCalendarResults.value.filter(row => row.status === 'skipped').length
+      const failed = holidayCalendarResults.value.filter(row => row.status === 'error')
+      if (failed.length) {
+        message.warning(`交易日历 ${result.record.version} 已生效，${updated} 个实例更新，${skipped} 个跳过，${failed.length} 个失败：${failed.map(row => row.name).join('、')}`)
+      } else {
+        message.success(`交易日历 ${result.record.version} 已生效，${updated} 个实例已更新，${skipped} 个跳过`)
+      }
+      liveTraderStore.loadInstances().catch(() => {})
+    }
+  } catch (e: any) {
+    message.error(`保存交易日历失败: ${e?.message || e}`)
+  } finally {
+    holidayCalendarSaving.value = false
+  }
+}
+
 // ── 4. 多端设备管理 ──
 const deviceList = ref<DeviceItemDto[]>([])
 const loadingDevices = ref(false)
@@ -863,6 +939,7 @@ onMounted(async () => {
     loadServerSettings()
     loadDevices()
     loadFeeSchedule()
+    loadHolidayCalendar()
   }
 })
 </script>
@@ -1500,6 +1577,58 @@ onMounted(async () => {
                     <span class="fee-schedule-result-name">{{ row.name || row.instance_id }}</span>
                     <span class="fee-schedule-result-status" :class="`is-${row.status}`">{{ feeScheduleStatusLabel[row.status] || row.status }}</span>
                     <span class="fee-schedule-result-detail">{{ row.fee_version || row.detail || '' }}</span>
+                  </div>
+                </div>
+              </div>
+
+              <label class="section-title">全局交易日历（节假日风控）</label>
+              <div class="setting-card fee-schedule-card">
+                <div class="setting-card-row">
+                  <div class="row-label">
+                    活动版本
+                    <Tip text="交易日历按版本不可变保存；P3 刷新时会自动派生 p3-10m- 前缀并将禁开/强平提前 10 分钟；B5 始终保持冻结日历。" />
+                  </div>
+                  <div class="fee-schedule-meta">
+                    <code>{{ holidayCalendar?.version || '—' }}</code>
+                    <span>来源 {{ holidayCalendar?.source || '—' }} · 更新 {{ holidayCalendarUpdatedAt }}</span>
+                  </div>
+                </div>
+                <div class="setting-card-row">
+                  <div class="row-label">覆盖范围</div>
+                  <div class="fee-schedule-meta">
+                    <span>{{ holidayCalendarCoverage }}</span>
+                  </div>
+                </div>
+                <div class="setting-card-row fee-schedule-editor-row">
+                  <div class="row-label">日历 JSON</div>
+                  <div class="fee-schedule-actions">
+                    <n-button size="small" secondary :loading="holidayCalendarLoading" @click="loadHolidayCalendar">重新加载</n-button>
+                    <n-button size="small" secondary @click="formatHolidayCalendar">格式化</n-button>
+                  </div>
+                </div>
+                <n-input
+                  v-model:value="holidayCalendarText"
+                  type="textarea"
+                  class="fee-schedule-editor"
+                  :autosize="{ minRows: 8, maxRows: 16 }"
+                  placeholder='交易日历 JSON，例如 {"id":"holiday-windows-2026-2027-v1","coverage_start":"...","coverage_end":"...","windows":[...]}'
+                />
+                <div class="fee-schedule-foot">
+                  <span class="fee-schedule-hint">修改日历时请同时更新 JSON 里的 <code>id</code>（勿使用 <code>p3-10m-</code> 前缀）。不会在启动时静默改写已有实例；可仅保存全局版本，或显式下发到非冻结实例（自动跳过 B5）。</span>
+                  <div class="fee-schedule-actions">
+                    <n-button size="small" secondary :loading="holidayCalendarSaving" @click="saveHolidayCalendar(false)">
+                      仅保存全局版本
+                    </n-button>
+                    <n-button type="primary" size="small" :loading="holidayCalendarSaving" @click="saveHolidayCalendar(true)">
+                      保存并下发（跳过 B5）
+                    </n-button>
+                  </div>
+                </div>
+                <div v-if="holidayCalendarResults.length" class="fee-schedule-results">
+                  <div v-for="row in holidayCalendarResults" :key="row.instance_id" class="fee-schedule-result">
+                    <span class="fee-schedule-result-name">{{ row.name || row.instance_id }}</span>
+                    <span class="fee-schedule-result-status" :class="`is-${row.status}`">{{ feeScheduleStatusLabel[row.status] || row.status }}</span>
+                    <span class="fee-schedule-result-detail">{{ row.calendar_version || row.detail || '' }}</span>
                   </div>
                 </div>
               </div>

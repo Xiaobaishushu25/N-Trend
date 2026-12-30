@@ -49,16 +49,11 @@ fn default_min_net_rr() -> f64 {
 }
 impl P3Parameters {
     pub fn reference_snapshot() -> Self {
-        let mut p = Parameters::reference_snapshot();
-        p.calendar.id = format!("p3-10m-{}", p.calendar.id);
-        for window in &mut p.calendar.windows {
-            let cutoff = label(parse_time(&window.last_close).unwrap() - 600);
-            window.block_from = cutoff.clone();
-            window.flat_at = cutoff;
-        }
+        let p = Parameters::reference_snapshot();
+        let calendar = derive_calendar_for_strategy(ID, &p.calendar);
         Self {
             fees: p.fees,
-            calendar: p.calendar,
+            calendar,
             risk_budget_yuan: 600.,
             max_lots: 2,
             exit_mode: ExitMode::FixedS1,

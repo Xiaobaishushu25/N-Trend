@@ -1359,6 +1359,25 @@ pub async fn update_fee_schedule(
         .map_err(|e| e.message)
 }
 
+#[tauri::command]
+pub async fn get_holiday_calendar(state: State<'_, Arc<AppState>>) -> Result<Value, String> {
+    state.api.get_holiday_calendar().await.map_err(|e| e.message)
+}
+
+#[tauri::command]
+pub async fn update_holiday_calendar(
+    state: State<'_, Arc<AppState>>,
+    calendar: Value,
+    source: Option<String>,
+    apply: Option<bool>,
+) -> Result<Value, String> {
+    state
+        .api
+        .update_holiday_calendar(&calendar, source.as_deref(), apply.unwrap_or(false))
+        .await
+        .map_err(|e| e.message)
+}
+
 // ── Admin & Runtime Controls ──
 
 #[tauri::command]

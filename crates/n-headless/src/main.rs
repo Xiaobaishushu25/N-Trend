@@ -288,6 +288,15 @@ async fn main() -> anyhow::Result<()> {
         Err(error) => tracing::warn!("费用表加载失败，暂用内置参考: {error:#}"),
     }
 
+    // 节假日交易日历同样由服务端全局版本库管理，不在启动时静默改写已有实例。
+    match n_core::trader::holiday_calendar::load_active(&ctx.db).await {
+        Ok(record) => {
+            tracing::info!("全局交易日历已加载: {}", record.version());
+            *ctx.holiday_calendar.write().await = record;
+        }
+        Err(error) => tracing::warn!("全局交易日历加载失败，暂用内置参考: {error:#}"),
+    }
+
     n_core::trader::instances::migrate_default(&ctx.data_dir)?;
     let instances = n_core::trader::instances::InstanceManager::open(
         ctx.db.clone(),

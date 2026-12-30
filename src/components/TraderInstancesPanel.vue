@@ -4,7 +4,7 @@ import Sortable from 'sortablejs'
 import { NDropdown, NPopover, useMessage } from 'naive-ui'
 import { api } from '../services/api'
 import { useLiveTraderStore } from '../stores/liveTrader'
-import type { CtpConnectionSettings, ExecutionConfig, LiveTraderSnapshot, MarketRouteCandidate, MarketRouteSource, StrategyDefinition, TraderInstanceRow } from '../types'
+import type { CtpConnectionSettings, ExecutionConfig, FeeScheduleView, HolidayCalendarView, LiveTraderSnapshot, MarketRouteCandidate, MarketRouteSource, StrategyDefinition, TraderInstanceRow } from '../types'
 import MarketRouteStats from './MarketRouteStats.vue'
 import SimnowLoginFields from './SimnowLoginFields.vue'
 import { emptySimnowLogin, ctpConnectionLabel } from '../utils/simnow'
@@ -537,17 +537,65 @@ const hasFeeProfile = computed(() => {
   const parameters = strategy.value?.parameters as Record<string, unknown> | null | undefined
   return Boolean(parameters && typeof parameters === 'object' && 'fees' in parameters && parameters.fees)
 })
+const hasCalendarProfile = computed(() => {
+  const parameters = strategy.value?.parameters as Record<string, unknown> | null | undefined
+  return Boolean(parameters && typeof parameters === 'object' && 'calendar' in parameters && parameters.calendar)
+})
+const latestFeeSchedule = ref<FeeScheduleView | null>(null)
+const latestHolidayCalendar = ref<HolidayCalendarView | null>(null)
 const currentFeeVersion = computed(() => {
   const parameters = strategy.value?.parameters as Record<string, any> | null | undefined
   const id = parameters?.fees?.id
   return typeof id === 'string' ? id : ''
 })
+const currentCalendar = computed(() => {
+  const parameters = strategy.value?.parameters as Record<string, any> | null | undefined
+  const cal = parameters?.calendar
+  return cal && typeof cal === 'object' ? cal : null
+})
+const currentCalendarVersion = computed(() => {
+  const id = currentCalendar.value?.id
+  return typeof id === 'string' ? id : ''
+})
+const expectedCalendarVersion = computed(() => {
+  const base = latestHolidayCalendar.value?.version || ''
+  if (!base) return ''
+  if (isP3.value && !base.startsWith('p3-10m-')) return `p3-10m-${base}`
+  return base
+})
+const feeOutdated = computed(() => {
+  const latest = latestFeeSchedule.value?.version
+  return Boolean(latest && currentFeeVersion.value && latest !== currentFeeVersion.value)
+})
+const calendarOutdated = computed(() => {
+  const expected = expectedCalendarVersion.value
+  return Boolean(!isB5.value && expected && currentCalendarVersion.value && expected !== currentCalendarVersion.value)
+})
+const calendarCoverageInfo = computed(() => {
+  const endStr = currentCalendar.value?.coverage_end
+  if (typeof endStr !== 'string' || !endStr) return { text: '未声明', level: 'warn' as const }
+  const parsed = Date.parse(endStr.replace(' ', 'T') + '+08:00')
+  if (!Number.isFinite(parsed)) return { text: endStr, level: 'warn' as const }
+  const days = Math.floor((parsed - Date.now()) / 86400000)
+  if (parsed < Date.now()) return { text: `${endStr}（已过期）`, level: 'err' as const }
+  if (days <= 3) return { text: `${endStr}（剩 ${Math.max(days, 0)} 天）`, level: 'warn' as const }
+  return { text: `${endStr}（剩 ${days} 天）`, level: 'ok' as const }
+})
+
+async function loadReferenceVersions() {
+  const [feeRes, calRes] = await Promise.allSettled([
+    api.getFeeSchedule(),
+    api.getHolidayCalendar(),
+  ])
+  if (feeRes.status === 'fulfilled') latestFeeSchedule.value = feeRes.value
+  if (calRes.status === 'fulfilled') latestHolidayCalendar.value = calRes.value
+}
 
 async function refreshFees() {
   if (busy.value || !selected.value) return
   const confirmed = await confirmAction({
     title: '只刷新费用表',
-    content: '将以服务端当前策略版本为基础，只把费用表替换为最新参考费用表，并生成一个新的策略版本。手数、预算、出场等其它参数保持不变；本页未保存的修改不会带入。已有条件单与持仓继续按各自冻结的版本运行。',
+    content: '将以服务端当前策略版本为基础，只把费用表替换为服务端全局活动费用表，并生成一个新的策略版本。手数、预算、出场等其它参数保持不变；本页未保存的修改不会带入。已有条件单与持仓继续按各自冻结的版本运行。',
     positiveText: '刷新费用表',
     type: 'warning',
   })
@@ -569,6 +617,40 @@ async function refreshFees() {
       setNotice(`费用表已刷新：${result.previous_fee_version || '旧版本'} → ${result.fee_version}，已生成新的策略版本。`)
     } else {
       setNotice(`当前费用表已是最新版本（${result?.fee_version || '参考版本'}），无需生成新版本。`)
+    }
+  } catch (e) {
+    setDialogError(e)
+  } finally {
+    busy.value = false
+  }
+}
+
+async function refreshCalendar() {
+  if (busy.value || !selected.value || isB5.value) return
+  const confirmed = await confirmAction({
+    title: '只刷新交易日历',
+    content: `将以服务端当前策略版本为基础，只把交易日历替换为全局活动日历${isP3.value ? '（P3 自动派生 p3-10m- 前缀并将禁开/强平提前 10 分钟）' : ''}，并生成一个新的策略版本。手数、预算、净RR、出场等其它自定义参数保持不变；本页未保存的修改不会带入。已有条件单与持仓继续按各自冻结的版本运行。`,
+    positiveText: '刷新交易日历',
+    type: 'warning',
+  })
+  if (!confirmed) return
+  busy.value = true
+  dialogError.value = ''
+  try {
+    const result = await trader.instanceAction<{
+      refreshed: boolean
+      calendar_version: string
+      previous_calendar_version?: string | null
+      strategy?: StrategyDefinition
+    }>({ action: 'refresh_calendar' })
+    if (result?.strategy) {
+      strategy.value = result.strategy
+      parameters.value = JSON.stringify(result.strategy.parameters ?? {}, null, 2)
+    }
+    if (result?.refreshed) {
+      setNotice(`交易日历已刷新：${result.previous_calendar_version || '旧版本'} → ${result.calendar_version}，已生成新的策略版本。`)
+    } else {
+      setNotice(`当前交易日历已是最新版本（${result?.calendar_version || '参考版本'}），无需生成新版本。`)
     }
   } catch (e) {
     setDialogError(e)
@@ -672,6 +754,7 @@ function openConfigure() {
   renameInstanceName.value = selected.value.instance.name
   dialogError.value = ''
   dialog.value = 'configure'
+  loadReferenceVersions().catch(() => {})
 }
 async function create() {
   if (busy.value) return
@@ -1704,19 +1787,46 @@ watch(
                 </div>
               </div>
 
-              <!-- 只刷新费用表：服务端更新费率后无需重套模板 -->
-              <div v-if="hasFeeProfile" class="preset-load-row fee-refresh-row">
-                <span class="ctrl-label">费用表:</span>
-                <button
-                  type="button"
-                  class="btn btn-xs btn-outline"
-                  :disabled="busy"
-                  :title="`当前：${currentFeeVersion || '未知版本'}；仅刷新费用表，不重置其它策略参数`"
-                  @click="refreshFees"
-                >
-                  刷新为最新参考费用表
-                </button>
-                <span class="field-hint">仅替换冻结的费用表并生成新策略版本；手数、预算、出场等参数不变，已有条件单/持仓继续按原版本运行。</span>
+              <!-- 基础数据版本：局部刷新费用表或交易日历，不重置自定义策略参数 -->
+              <div v-if="hasFeeProfile || hasCalendarProfile" class="preset-load-row ref-data-panel">
+                <div class="ref-data-title">基础数据版本</div>
+                <div v-if="hasFeeProfile" class="ref-data-item">
+                  <span class="ctrl-label">费用表</span>
+                  <div class="ref-data-meta">
+                    <code class="ref-data-code">{{ currentFeeVersion || '未知版本' }}</code>
+                    <span v-if="feeOutdated" class="ref-badge is-warn">可更新 → {{ latestFeeSchedule?.version }}</span>
+                    <span v-else-if="latestFeeSchedule?.version" class="ref-badge is-ok">已最新</span>
+                  </div>
+                  <button
+                    type="button"
+                    class="btn btn-xs btn-outline"
+                    :disabled="busy"
+                    :title="`仅替换费用表为 ${latestFeeSchedule?.version || '服务端活动版本'}，不重置其它参数`"
+                    @click="refreshFees"
+                  >
+                    刷新费用表
+                  </button>
+                </div>
+                <div v-if="hasCalendarProfile" class="ref-data-item">
+                  <span class="ctrl-label">交易日历</span>
+                  <div class="ref-data-meta">
+                    <code class="ref-data-code">{{ currentCalendarVersion || '未知版本' }}</code>
+                    <span class="ref-badge" :class="`is-${calendarCoverageInfo.level}`">{{ calendarCoverageInfo.text }}</span>
+                    <span v-if="isB5" class="ref-badge is-frozen">B5 已冻结</span>
+                    <span v-else-if="calendarOutdated" class="ref-badge is-warn">可更新 → {{ expectedCalendarVersion }}</span>
+                    <span v-else-if="expectedCalendarVersion" class="ref-badge is-ok">已最新</span>
+                  </div>
+                  <button
+                    type="button"
+                    class="btn btn-xs btn-outline"
+                    :disabled="busy || isB5"
+                    :title="isB5 ? 'B5 策略固定使用冻结日历，不支持跟随全局日历刷新' : `仅替换交易日历为 ${expectedCalendarVersion || '服务端活动版本'}，不重置手数/预算/净RR等参数`"
+                    @click="refreshCalendar"
+                  >
+                    刷新日历
+                  </button>
+                </div>
+                <span class="field-hint">局部刷新只替换对应表并生成新策略版本，保留手数、预算、净RR、出场等自定义参数；全局版本在「设置 → 全局费用表 / 全局交易日历」维护。</span>
               </div>
 
               <div class="form-row">
@@ -3218,12 +3328,63 @@ watch(
   border-radius: 6px;
   border: 1px solid #e2e8f0;
 }
-.fee-refresh-row {
+.ref-data-panel {
   margin-top: 8px;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 6px;
+}
+.ref-data-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: #334155;
+}
+.ref-data-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
   flex-wrap: wrap;
 }
-.fee-refresh-row .field-hint {
-  flex-basis: 100%;
+.ref-data-item .ctrl-label {
+  min-width: 56px;
+}
+.ref-data-meta {
+  flex: 1;
+  min-width: 180px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.ref-data-code {
+  font-size: 11px;
+  color: #1e293b;
+  background: #e2e8f0;
+  padding: 1px 6px;
+  border-radius: 4px;
+}
+.ref-badge {
+  font-size: 11px;
+  padding: 1px 6px;
+  border-radius: 4px;
+}
+.ref-badge.is-ok {
+  color: #166534;
+  background: #dcfce7;
+}
+.ref-badge.is-warn {
+  color: #92400e;
+  background: #fef3c7;
+}
+.ref-badge.is-err {
+  color: #991b1b;
+  background: #fee2e2;
+}
+.ref-badge.is-frozen {
+  color: #475569;
+  background: #e2e8f0;
+}
+.ref-data-panel .field-hint {
   margin: 0;
 }
 .preset-buttons {

@@ -989,6 +989,42 @@ export interface FeeScheduleUpdateResult {
   instances: FeeScheduleInstanceResult[]
 }
 
+export interface HolidayWindowDto {
+  name: string
+  block_from: string
+  flat_at: string
+  last_close: string
+  reopen: string
+}
+
+export interface HolidayCalendarDto {
+  id: string
+  coverage_start: string
+  coverage_end: string
+  windows: HolidayWindowDto[]
+}
+
+export interface HolidayCalendarView {
+  version: string
+  calendar: HolidayCalendarDto
+  source?: string | null
+  created_at: number
+}
+
+export interface HolidayCalendarInstanceResult {
+  instance_id: string
+  name: string
+  status: 'updated' | 'unchanged' | 'skipped' | 'error'
+  calendar_version?: string
+  previous_calendar_version?: string | null
+  detail?: string
+}
+
+export interface HolidayCalendarUpdateResult {
+  record: HolidayCalendarView
+  instances: HolidayCalendarInstanceResult[]
+}
+
 export interface ConfigApplyResult {
   applied: string[]
   restartRequired: string[]

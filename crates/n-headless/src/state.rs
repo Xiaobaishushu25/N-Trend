@@ -35,6 +35,10 @@ pub struct ServerContext {
     /// Active server-wide fee schedule; immutable versions live in SQLite and
     /// this is the hot copy used for updates and the settings screen.
     pub fee_schedule: RwLock<n_core::trader::fee_schedule::FeeSchedule>,
+    /// Serialize global holiday-calendar updates (persist + optional fan-out).
+    pub holiday_calendar_update: Mutex<()>,
+    /// Active server-wide holiday calendar; immutable versions live in SQLite.
+    pub holiday_calendar: RwLock<n_core::trader::holiday_calendar::HolidayCalendarRecord>,
     pub instances: tokio::sync::OnceCell<Arc<n_core::trader::instances::InstanceManager>>,
     pub ctp_sidecars: Mutex<std::collections::HashMap<String, crate::ctp_sidecar::CtpSidecar>>,
     pub ctp_login_control: Mutex<()>,
@@ -129,6 +133,10 @@ impl ServerContext {
             execution_engine,
             fee_schedule_update: Mutex::new(()),
             fee_schedule: RwLock::new(n_core::trader::fee_schedule::FeeSchedule::builtin()),
+            holiday_calendar_update: Mutex::new(()),
+            holiday_calendar: RwLock::new(
+                n_core::trader::holiday_calendar::HolidayCalendarRecord::builtin(),
+            ),
             instances: tokio::sync::OnceCell::new(),
             ctp_sidecars: Mutex::new(std::collections::HashMap::new()),
             ctp_login_control: Mutex::new(()),

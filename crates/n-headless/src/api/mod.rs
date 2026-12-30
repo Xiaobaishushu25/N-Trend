@@ -3,6 +3,7 @@ pub mod admin;
 pub mod annotations;
 pub mod devices;
 pub mod fee_schedule;
+pub mod holiday_calendar;
 pub mod instances;
 pub mod integrity;
 pub mod klines;
@@ -250,6 +251,10 @@ pub fn build_router(ctx: Arc<ServerContext>) -> Router {
         .route(
             "/trader/fee-schedule",
             get(fee_schedule::get).put(fee_schedule::update),
+        )
+        .route(
+            "/trader/holiday-calendar",
+            get(holiday_calendar::get).put(holiday_calendar::update),
         )
         .route("/trader/statistics", get(trader::get_trade_statistics));
 
