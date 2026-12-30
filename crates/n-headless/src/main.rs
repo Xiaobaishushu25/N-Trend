@@ -364,6 +364,7 @@ async fn main() -> anyhow::Result<()> {
     for (_, sidecar) in ctx.ctp_sidecars.lock().await.drain() {
         sidecar.stop().await;
     }
+    ctx.quote_route.flush_stats();
     n_core::process::SidecarManager::stop();
     tracing::info!("👋 ntrend-server 已完全退出");
     tracing::info!(target: "audit", event = "shutdown", "服务退出");

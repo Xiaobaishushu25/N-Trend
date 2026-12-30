@@ -115,7 +115,7 @@ pub async fn market_health(
                     port,
                 });
             }
-            Ok(ctx.market_watch.view(metas).await)
+            Ok(ctx.market_watch.view(metas, ctx.quote_route.view()).await)
         }
         .await,
     )

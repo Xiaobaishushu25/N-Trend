@@ -114,3 +114,27 @@ export function sortCodesBySector(codes: readonly string[]): string[] {
     )
     .map((entry) => entry.code)
 }
+
+/** 按已保存顺序对齐当前品种集合：保留有效旧顺序，忽略已移除品种，新加入品种追加到末尾 */
+export function reconcileOrder(
+  currentCodes: readonly string[],
+  savedOrder?: readonly string[],
+): string[] {
+  if (!savedOrder?.length) return [...currentCodes]
+  const currentSet = new Set(currentCodes)
+  const seen = new Set<string>()
+  const result: string[] = []
+  for (const code of savedOrder) {
+    if (currentSet.has(code) && !seen.has(code)) {
+      seen.add(code)
+      result.push(code)
+    }
+  }
+  for (const code of currentCodes) {
+    if (!seen.has(code)) {
+      seen.add(code)
+      result.push(code)
+    }
+  }
+  return result
+}

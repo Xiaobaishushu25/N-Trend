@@ -2331,6 +2331,51 @@ async fn repeated_stop_and_unchanged_quotes_do_not_rewrite_large_state() {
 }
 
 #[tokio::test]
+async fn request_limit_rejection_throttles_stop_then_retries() {
+    let counter = Counter::new();
+    let now = chrono::Utc::now().timestamp();
+    let clock = Arc::new(crate::trader::execution::ReplayClock::new(now));
+    let engine = counter
+        .engine(ExecutionMode::FullAuto, 2)
+        .with_clock(clock.clone());
+    ready(&engine, vec![], vec![]).await;
+    let id = register(&engine, 1000.0, 990.0).await;
+    quote(&engine, 1000.0).await;
+    let open = counter.inserts()[0].clone();
+    let opened = order(&open, "all_traded", 2);
+    let fill = trade(&open, "open", 2, 1000.0);
+    ready(&engine, vec![opened.clone()], vec![fill.clone()]).await;
+    let mut stopped = engine.state.lock().await.quotes["PB2611"].clone();
+    stopped.timestamp = now;
+    stopped.last = 989.0;
+    stopped.bid = 988.0;
+    stopped.ask = 990.0;
+    engine
+        .on_quote_batch(vec![("PB2611".into(), stopped.clone())])
+        .await
+        .unwrap();
+    let mut rejected = order(&counter.inserts()[1], "rejected", 0);
+    rejected["status_msg"] = json!("交易所未处理请求超过许可数");
+    ready(
+        &engine,
+        vec![opened.clone(), rejected.clone()],
+        vec![fill.clone()],
+    )
+    .await;
+    for delta in [1, 2] {
+        clock.advance(now + delta).unwrap();
+        stopped.timestamp = now + delta;
+        engine
+            .on_quote_batch(vec![("PB2611".into(), stopped.clone()); 5])
+            .await
+            .unwrap();
+        assert_eq!(counter.inserts().len(), if delta == 1 { 2 } else { 3 });
+    }
+    assert_eq!(engine.state.lock().await.closes[&id].reason, "stop");
+    assert_eq!(counter.inserts()[2]["offset"], "auto");
+}
+
+#[tokio::test]
 async fn seat_rejected_exit_survives_restart_and_waits_for_new_order_sync() {
     let counter = Counter::new();
     let now = chrono::Utc::now().timestamp();

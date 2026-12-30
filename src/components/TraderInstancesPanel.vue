@@ -5,6 +5,7 @@ import { NDropdown, NPopover, useMessage } from 'naive-ui'
 import { api } from '../services/api'
 import { useLiveTraderStore } from '../stores/liveTrader'
 import type { CtpConnectionSettings, ExecutionConfig, LiveTraderSnapshot, MarketRouteCandidate, MarketRouteSource, StrategyDefinition, TraderInstanceRow } from '../types'
+import MarketRouteStats from './MarketRouteStats.vue'
 import SimnowLoginFields from './SimnowLoginFields.vue'
 import { emptySimnowLogin, ctpConnectionLabel } from '../utils/simnow'
 import { formatAge, formatClock, liveAge, marketState, marketTooltip } from '../utils/marketFeed'
@@ -1403,6 +1404,7 @@ watch(
                   <span v-if="routeNotice" class="route-dim">{{ routeNotice }}</span>
                 </div>
               </div>
+              <MarketRouteStats v-if="routeInfo?.statistics" :stats="routeInfo.statistics" />
             </div>
           </n-popover>
 
@@ -2438,6 +2440,8 @@ watch(
 }
 
 .market-route-popover {
+  max-height: 76vh;
+  overflow-y: auto;
   display: flex;
   flex-direction: column;
   gap: 6px;

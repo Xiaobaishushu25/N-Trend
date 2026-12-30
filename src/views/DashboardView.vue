@@ -46,7 +46,7 @@ import { confirmAction } from '../utils/confirm'
 import { notify } from '../utils/notify'
 import { reportPerformance } from '../utils/performanceLog'
 import { openSymbolContextMenu } from '../utils/symbolMenu'
-import { getSymbolSector, sortCodesBySector } from '../utils/sectors'
+import { getSymbolSector, reconcileOrder, sortCodesBySector } from '../utils/sectors'
 import { usePlatform } from '../utils/platform'
 import ContinuationBadge from '../components/ContinuationBadge.vue'
 import EnergyRegimeBadge from '../components/EnergyRegimeBadge.vue'
@@ -331,6 +331,7 @@ function isSectorHeader(row: TableRow): row is SectorHeaderRow {
 
 const tableRows = computed<TableRow[]>(() => {
   const list = rows.value
+  if (activeOrderMode.value !== 'sector') return list
   const out: TableRow[] = []
   let i = 0
   while (i < list.length) {
@@ -355,6 +356,7 @@ const tableRows = computed<TableRow[]>(() => {
 
 const sectorBoundaryInfo = computed(() => {
   const ends = new Set<string>()
+  if (activeOrderMode.value !== 'sector') return { ends }
   const list = rows.value
   for (let i = 0; i < list.length; i++) {
     const code = list[i].symbol.code
@@ -375,20 +377,24 @@ function rowProps(row: TableRow): Record<string, unknown> {
     }
   }
   const code = row.symbol.code
+  const inSector = activeOrderMode.value === 'sector'
   const sector = getSymbolSector(code)
   const { ends } = sectorBoundaryInfo.value
   return {
-    style: `cursor: ${!tableReorderEnabled.value ? 'pointer' : listDragging.value ? 'grabbing' : 'grab'}; --sector-color: ${sector.color};`,
+    style: inSector
+      ? `cursor: ${!tableReorderEnabled.value ? 'pointer' : listDragging.value ? 'grabbing' : 'grab'}; --sector-color: ${sector.color};`
+      : `cursor: ${!tableReorderEnabled.value ? 'pointer' : listDragging.value ? 'grabbing' : 'grab'};`,
     class: [
       row.flash ? (row.flash === 'up' ? 'row-flash-up' : 'row-flash-down') : '',
       row.symbol.is_followed ? 'row-followed' : '',
       {
         'insert-before': listDragging.value && insertBeforeCode.value === code,
-        'sector-block-end': ends.has(code),
+        'in-sector-mode': inSector,
+        'sector-block-end': inSector && ends.has(code),
       },
     ],
     'data-code': code,
-    'data-sector': sector.label,
+    'data-sector': inSector ? sector.label : undefined,
     onClick: () => {
       // 移动端/手机仿真模式：非拖拽模式下单触直接进K线图；拖拽开启时禁止跳转避免误触
       if (isMobile.value) {
@@ -529,6 +535,7 @@ async function persistTableOrder() {
     } else {
       await api.reorderSymbols(codes)
     }
+    recordCurrentModeOrder(codes)
     groupsStore.bumpRevision()
   } catch (err) {
     notify.error(String(err))
@@ -536,36 +543,76 @@ async function persistTableOrder() {
   }
 }
 
-const SECTOR_UNDO_KEY = 'ntrend_sector_sort_undo_v1'
-function loadSectorUndoMap(): Record<string, string[]> {
+type OrderMode = 'custom' | 'sector'
+interface ScopeOrderState {
+  mode: OrderMode
+  customOrder?: string[]
+  sectorOrder?: string[]
+}
+
+const ORDER_MODES_KEY = 'ntrend_dashboard_order_modes_v1'
+const LEGACY_SECTOR_UNDO_KEY = 'ntrend_sector_sort_undo_v1'
+
+function loadOrderModesMap(): Record<string, ScopeOrderState> {
   try {
-    const raw = localStorage.getItem(SECTOR_UNDO_KEY)
-    if (!raw) return {}
-    const parsed = JSON.parse(raw)
-    return parsed && typeof parsed === 'object' ? parsed : {}
+    const raw = localStorage.getItem(ORDER_MODES_KEY)
+    if (raw) {
+      const parsed = JSON.parse(raw)
+      if (parsed && typeof parsed === 'object') return parsed
+    }
+    // 兼容迁移：如果之前点过「按板块整理」，自动把原序迁为自由模式顺序
+    const legacyRaw = localStorage.getItem(LEGACY_SECTOR_UNDO_KEY)
+    if (legacyRaw) {
+      const legacy = JSON.parse(legacyRaw)
+      if (legacy && typeof legacy === 'object') {
+        const migrated: Record<string, ScopeOrderState> = {}
+        for (const [scope, codes] of Object.entries(legacy)) {
+          if (Array.isArray(codes) && codes.length) {
+            migrated[scope] = { mode: 'sector', customOrder: codes.map(String) }
+          }
+        }
+        return migrated
+      }
+    }
+    return {}
   } catch {
     return {}
   }
 }
-function saveSectorUndoMap(map: Record<string, string[]>) {
+
+function saveOrderModesMap(map: Record<string, ScopeOrderState>) {
   try {
-    localStorage.setItem(SECTOR_UNDO_KEY, JSON.stringify(map))
+    localStorage.setItem(ORDER_MODES_KEY, JSON.stringify(map))
   } catch {
     // 忽略受限环境写入失败
   }
 }
 
-const sectorUndoMap = ref<Record<string, string[]>>(loadSectorUndoMap())
+const orderModesMap = ref<Record<string, ScopeOrderState>>(loadOrderModesMap())
 const sectorSorting = ref(false)
-const sectorOrderScope = computed(() =>
+const orderScope = computed(() =>
   groupsStore.selectedId == null ? 'all' : `group:${groupsStore.selectedId}`,
 )
-const canUndoSectorSort = computed(() => {
-  const saved = sectorUndoMap.value[sectorOrderScope.value]
-  if (!saved || saved.length !== rows.value.length || saved.length < 2) return false
-  const currentSet = new Set(rows.value.map((r) => r.symbol.code))
-  return saved.every((c) => currentSet.has(c))
-})
+const activeOrderMode = computed<OrderMode>(
+  () => orderModesMap.value[orderScope.value]?.mode ?? 'custom',
+)
+
+function updateScopeOrderState(scope: string, patch: Partial<ScopeOrderState>) {
+  const prev = orderModesMap.value[scope] ?? { mode: 'custom' }
+  const nextMap = { ...orderModesMap.value, [scope]: { ...prev, ...patch } }
+  orderModesMap.value = nextMap
+  saveOrderModesMap(nextMap)
+}
+
+function recordCurrentModeOrder(codes: string[]) {
+  const scope = orderScope.value
+  const mode = orderModesMap.value[scope]?.mode ?? 'custom'
+  if (mode === 'sector') {
+    updateScopeOrderState(scope, { sectorOrder: [...codes] })
+  } else {
+    updateScopeOrderState(scope, { customOrder: [...codes] })
+  }
+}
 
 async function persistRowOrder(codes: string[]): Promise<boolean> {
   const byCode = new Map(rows.value.map((r) => [r.symbol.code, r]))
@@ -588,50 +635,75 @@ async function persistRowOrder(codes: string[]): Promise<boolean> {
   }
 }
 
-async function applySectorSort() {
-  if (sectorSorting.value || rows.value.length < 2) return
+async function switchOrderMode(target: OrderMode) {
+  if (sectorSorting.value) return
+  const scope = orderScope.value
   const currentCodes = rows.value.map((r) => r.symbol.code)
-  const sortedCodes = sortCodesBySector(currentCodes)
-  if (sortedCodes.every((c, i) => c === currentCodes[i])) {
-    message?.info?.('当前已按板块顺序排列')
+  const state = orderModesMap.value[scope] ?? { mode: 'custom' }
+  if (state.mode === target) return
+
+  // 切走前先把当前模式正在使用的顺序固化下来
+  const updatedState: ScopeOrderState = { ...state }
+  if (state.mode === 'custom') {
+    updatedState.customOrder = [...currentCodes]
+  } else {
+    updatedState.sectorOrder = [...currentCodes]
+  }
+
+  const nextCodes = target === 'sector'
+    ? (updatedState.sectorOrder?.length
+        ? reconcileOrder(currentCodes, updatedState.sectorOrder)
+        : sortCodesBySector(currentCodes))
+    : reconcileOrder(currentCodes, updatedState.customOrder)
+
+  if (target === 'sector') {
+    updatedState.sectorOrder = [...nextCodes]
+  } else {
+    updatedState.customOrder = [...nextCodes]
+  }
+  updatedState.mode = target
+
+  const prevMap = orderModesMap.value
+  const nextMap = { ...prevMap, [scope]: updatedState }
+  orderModesMap.value = nextMap
+  saveOrderModesMap(nextMap)
+
+  if (currentCodes.length < 2 || nextCodes.every((c, i) => c === currentCodes[i])) {
     return
   }
-  const scope = sectorOrderScope.value
-  const prevSnapshot = sectorUndoMap.value[scope]
-  const nextMap = { ...sectorUndoMap.value, [scope]: currentCodes }
-  sectorUndoMap.value = nextMap
-  saveSectorUndoMap(nextMap)
   sectorSorting.value = true
   try {
-    const ok = await persistRowOrder(sortedCodes)
+    const ok = await persistRowOrder(nextCodes)
     if (!ok) {
-      const rollback = { ...sectorUndoMap.value }
-      if (prevSnapshot) rollback[scope] = prevSnapshot
-      else delete rollback[scope]
-      sectorUndoMap.value = rollback
-      saveSectorUndoMap(rollback)
-      return
+      orderModesMap.value = prevMap
+      saveOrderModesMap(prevMap)
     }
-    message?.success?.('已按板块整理，可继续自由拖拽或点击「撤销整理」恢复')
   } finally {
     sectorSorting.value = false
   }
 }
 
-async function undoSectorSort() {
-  if (sectorSorting.value || !canUndoSectorSort.value) return
-  const scope = sectorOrderScope.value
-  const savedCodes = sectorUndoMap.value[scope]
-  if (!savedCodes) return
+async function resetSectorOrder() {
+  if (sectorSorting.value || rows.value.length < 2) return
+  const scope = orderScope.value
+  const currentCodes = rows.value.map((r) => r.symbol.code)
+  const defaultCodes = sortCodesBySector(currentCodes)
+  const prev = orderModesMap.value[scope]
+  updateScopeOrderState(scope, { mode: 'sector', sectorOrder: [...defaultCodes] })
+  if (defaultCodes.every((c, i) => c === currentCodes[i])) {
+    message?.info?.('当前已是默认板块顺序')
+    return
+  }
   sectorSorting.value = true
   try {
-    const ok = await persistRowOrder([...savedCodes])
-    if (!ok) return
-    const nextMap = { ...sectorUndoMap.value }
-    delete nextMap[scope]
-    sectorUndoMap.value = nextMap
-    saveSectorUndoMap(nextMap)
-    message?.success?.('已恢复整理前的顺序')
+    const ok = await persistRowOrder(defaultCodes)
+    if (!ok && prev) {
+      const rollback = { ...orderModesMap.value, [scope]: prev }
+      orderModesMap.value = rollback
+      saveOrderModesMap(rollback)
+      return
+    }
+    message?.success?.('已重置为默认 7 板块顺序（自由模式顺序不受影响）')
   } finally {
     sectorSorting.value = false
   }
@@ -1107,7 +1179,7 @@ const columns: DataTableColumns<WatchRow> = [
   {
     title: '名称',
     key: 'name',
-    width: 170,
+    width: 112,
     ellipsis: { tooltip: true },
     render: (r) =>
       h(
@@ -1219,18 +1291,24 @@ const columns: DataTableColumns<WatchRow> = [
   {
     title: '评分',
     key: 'score',
-    width: 114,
+    width: 132,
     align: 'right',
-    render: (r) =>
-      r.signal
-        ? h('span', { class: 'cell-score' }, [
-            `${r.signal.entry_score.toFixed(2)} · `,
-            h('span', {
-              class: { 'v3-mid-favorable': isV3MidFavorable(r.signal.quality) },
-            }, `V3 ${qualityText(r.signal.quality?.v3?.v3_clean)}`),
-          ])
-        : h('span', { class:'cell-empty' }, '—')
-      // placeholder,
+    render: (r) => {
+      if (!r.signal) return h('span', { class: 'cell-empty' }, '—')
+      const favorable = isV3MidFavorable(r.signal.quality)
+      const v3Text = qualityText(r.signal.quality?.v3?.v3_clean)
+      return h('div', { class: 'cell-score-wrap' }, [
+        h('span', { class: 'cell-score-main' }, r.signal.entry_score.toFixed(2)),
+        h(
+          'span',
+          {
+            class: ['cell-score-v3', { 'v3-mid-favorable': favorable }],
+            title: `V3 质量分：${v3Text}${favorable ? '（偏优区间）' : ''}`,
+          },
+          [h('span', { class: 'cell-score-v3-lbl' }, 'V3'), v3Text],
+        ),
+      ])
+    },
   },
   energyLegacyColumn,
   energyErColumn,
@@ -1808,32 +1886,39 @@ const displayColumns = computed<DataTableColumns<TableRow>>(() => {
             v-model="tableReorderEnabled"
             title="拖拽排序开关；开启后可拖动表格行排序"
           />
-          <n-button
-            size="small"
-            class="gb-btn"
-            :loading="sectorSorting"
-            :disabled="rows.length < 2"
-            title="按板块将当前视图排整齐（自动保留原序可撤销），整理后仍可自由拖拽"
-            @click="applySectorSort"
+          <div class="order-seg" role="group" aria-label="排序模式">
+            <button
+              type="button"
+              class="order-seg-btn"
+              :class="{ 'is-active': activeOrderMode === 'custom' }"
+              :disabled="sectorSorting"
+              title="自由排序模式：独立记忆拖拽顺序，平铺展示"
+              @click="switchOrderMode('custom')"
+            >
+              自由
+            </button>
+            <button
+              type="button"
+              class="order-seg-btn"
+              :class="{ 'is-active': activeOrderMode === 'sector' }"
+              :disabled="sectorSorting"
+              title="板块排序模式：分块展示且左侧带色带，仍可自由拖拽并独立记忆顺序"
+              @click="switchOrderMode('sector')"
+            >
+              板块
+            </button>
+          </div>
+          <button
+            v-if="activeOrderMode === 'sector'"
+            type="button"
+            class="order-reset-btn"
+            :disabled="sectorSorting || rows.length < 2"
+            title="重置为默认 7 板块顺序（不影响自由模式）"
+            @click="resetSectorOrder"
           >
-            <template #icon>
-              <n-icon :component="List" :size="14" />
-            </template>
-            按板块整理
-          </n-button>
-          <n-button
-            v-if="canUndoSectorSort"
-            size="small"
-            class="gb-btn gb-btn-muted"
-            :loading="sectorSorting"
-            title="恢复最近一次「按板块整理」前的顺序"
-            @click="undoSectorSort"
-          >
-            <template #icon>
-              <n-icon :component="RotateClockwise" :size="14" />
-            </template>
-            撤销整理
-          </n-button>
+            <n-icon :component="RotateClockwise" :size="13" />
+            <span>重置</span>
+          </button>
         </div>
         <span class="group-divider" />
         <div class="group-btn-cluster">
@@ -1867,23 +1952,24 @@ const displayColumns = computed<DataTableColumns<TableRow>>(() => {
           circle
           :loading="sectorSorting"
           :disabled="rows.length < 2"
-          title="按板块整理当前视图"
+          :title="activeOrderMode === 'sector' ? '切回自由模式' : '切到板块模式'"
           class="mobile-grp-btn"
-          @click="applySectorSort"
+          :class="{ 'is-active-mode': activeOrderMode === 'sector' }"
+          @click="switchOrderMode(activeOrderMode === 'sector' ? 'custom' : 'sector')"
         >
           <template #icon>
             <n-icon :component="List" size="16" />
           </template>
         </n-button>
         <n-button
-          v-if="canUndoSectorSort"
+          v-if="activeOrderMode === 'sector'"
           size="tiny"
           quaternary
           circle
           :loading="sectorSorting"
-          title="撤销整理，恢复原序"
+          title="重置为默认 7 板块顺序"
           class="mobile-grp-btn"
-          @click="undoSectorSort"
+          @click="resetSectorOrder"
         >
           <template #icon>
             <n-icon :component="RotateClockwise" size="16" />
@@ -2369,6 +2455,72 @@ const displayColumns = computed<DataTableColumns<TableRow>>(() => {
   background: #e2e8f0;
   flex-shrink: 0;
 }
+.order-seg {
+  display: inline-flex;
+  align-items: center;
+  height: 28px;
+  padding: 2px;
+  border: 1px solid #e2e8f0;
+  border-radius: 7px;
+  background: #f1f5f9;
+  flex-shrink: 0;
+}
+.order-seg-btn {
+  height: 22px;
+  padding: 0 10px;
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  color: #64748b;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.15s, color 0.15s, box-shadow 0.15s;
+}
+.order-seg-btn:hover:not(:disabled):not(.is-active) {
+  color: #0f172a;
+}
+.order-seg-btn.is-active {
+  background: #fff;
+  color: #1677ff;
+  font-weight: 600;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08);
+}
+.order-seg-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+.order-reset-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 28px;
+  padding: 0 8px;
+  border: 1px solid #e2e8f0;
+  border-radius: 6px;
+  background: #fff;
+  color: #64748b;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: all 0.15s;
+}
+.order-reset-btn:hover:not(:disabled) {
+  color: #1677ff;
+  border-color: #93c5fd;
+  background: #f0f7ff;
+}
+.order-reset-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+.mobile-grp-btn.is-active-mode {
+  color: #1677ff !important;
+  background: rgba(22, 119, 255, 0.1) !important;
+}
 .group-bar :deep(.gb-btn) {
   height: 28px;
   padding: 0 10px;
@@ -2377,33 +2529,37 @@ const displayColumns = computed<DataTableColumns<TableRow>>(() => {
   font-weight: 500;
   color: #334155;
   background: #fff;
-  --n-border: 1px solid #e2e8f0;
-  --n-border-hover: 1px solid #cbd5e1;
-  --n-border-pressed: 1px solid #94a3b8;
-  --n-border-focus: 1px solid #93c5fd;
-  --n-color-hover: #f8fafc;
-  --n-color-pressed: #f1f5f9;
-  --n-text-color-hover: #0f172a;
-  --n-text-color-pressed: #0f172a;
   box-shadow: 0 1px 2px rgba(15, 23, 42, 0.03);
 }
-.group-bar :deep(.gb-btn-muted) {
-  color: #64748b;
-  --n-border-hover: 1px solid #93c5fd;
-  --n-color-hover: #f0f7ff;
-  --n-text-color-hover: #1677ff;
+.group-bar :deep(.gb-btn .n-button__border),
+.group-bar :deep(.gb-btn .n-button__state-border) {
+  border-color: #e2e8f0 !important;
+}
+.group-bar :deep(.gb-btn:hover:not(.n-button--disabled)) {
+  color: #0f172a;
+  background: #f8fafc;
+}
+.group-bar :deep(.gb-btn:hover:not(.n-button--disabled) .n-button__state-border) {
+  border-color: #cbd5e1 !important;
+}
+.group-bar :deep(.gb-btn:focus-visible .n-button__state-border) {
+  border-color: #93c5fd !important;
 }
 .group-bar :deep(.gb-btn-primary) {
   color: #1677ff;
   background: #f0f7ff;
-  --n-border: 1px solid rgba(22, 119, 255, 0.32);
-  --n-border-hover: 1px solid rgba(22, 119, 255, 0.6);
-  --n-border-pressed: 1px solid #1677ff;
-  --n-border-focus: 1px solid #1677ff;
-  --n-color-hover: #e0efff;
-  --n-color-pressed: #d0e7ff;
-  --n-text-color-hover: #0958d9;
-  --n-text-color-pressed: #0958d9;
+}
+.group-bar :deep(.gb-btn-primary .n-button__border),
+.group-bar :deep(.gb-btn-primary .n-button__state-border) {
+  border-color: rgba(22, 119, 255, 0.32) !important;
+}
+.group-bar :deep(.gb-btn-primary:hover:not(.n-button--disabled)) {
+  color: #0958d9;
+  background: #e0efff;
+}
+.group-bar :deep(.gb-btn-primary:hover:not(.n-button--disabled) .n-button__state-border),
+.group-bar :deep(.gb-btn-primary:focus-visible .n-button__state-border) {
+  border-color: rgba(22, 119, 255, 0.65) !important;
 }
 .group-bar :deep(.gb-btn.n-button--disabled) {
   opacity: 0.45;
@@ -2585,12 +2741,12 @@ const displayColumns = computed<DataTableColumns<TableRow>>(() => {
   border-top: none;
 }
 .watch-table :deep(tbody tr.sector-header-row td:first-child),
-.watch-table :deep(tbody tr[data-code] td:first-child) {
+.watch-table :deep(tbody tr.in-sector-mode td:first-child) {
   position: relative;
   padding-left: 16px;
 }
 .watch-table :deep(tbody tr.sector-header-row td:first-child::before),
-.watch-table :deep(tbody tr[data-code] td:first-child::before) {
+.watch-table :deep(tbody tr.in-sector-mode td:first-child::before) {
   content: '';
   position: absolute;
   left: 0;
@@ -2697,7 +2853,7 @@ const displayColumns = computed<DataTableColumns<TableRow>>(() => {
   padding-left: 6px;
 }
 .is-mobile-layout .watch-table :deep(tbody tr.sector-header-row td:first-child),
-.is-mobile-layout .watch-table :deep(tbody tr[data-code] td:first-child) {
+.is-mobile-layout .watch-table :deep(tbody tr.in-sector-mode td:first-child) {
   padding-left: 10px;
 }
 .is-mobile-layout .watch-table :deep(.n-data-table-th:last-child),
@@ -2873,16 +3029,39 @@ const displayColumns = computed<DataTableColumns<TableRow>>(() => {
   color: #334155;
   font-variant-numeric: tabular-nums;
 }
-.watch-table .cell-score {
-  color: #7c5cff;
-  font-weight: 600;
+.watch-table .cell-score-wrap {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+  white-space: nowrap;
   font-variant-numeric: tabular-nums;
 }
-.watch-table .v3-mid-favorable {
+.watch-table .cell-score-main {
+  color: #5b4cf0;
+  font-weight: 700;
+  font-size: 13.5px;
+  letter-spacing: 0.1px;
+}
+.watch-table .cell-score-v3 {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  font-size: 11px;
+  font-weight: 600;
+  color: #64748b;
+  background: #f1f5f9;
+  line-height: 1.4;
+}
+.watch-table .cell-score-v3-lbl {
+  font-weight: 500;
+  opacity: 0.72;
+}
+.watch-table .cell-score-v3.v3-mid-favorable {
   color: #7c3aed;
   background: #f3e8ff;
-  border-radius: 4px;
-  padding: 0 3px;
 }
 .watch-table .cell-empty {
   color: #c2c9d4;
