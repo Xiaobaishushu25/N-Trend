@@ -196,7 +196,7 @@ impl Parameters {
             fees: serde_json::from_str(include_str!("candidates/reference-fees-20261201.json"))
                 .unwrap(),
             calendar: serde_json::from_str(include_str!(
-                "candidates/reference-holidays-2026-jul-dec-v2.json"
+                "candidates/reference-holidays-2026-2027-v1.json"
             ))
             .unwrap(),
         }

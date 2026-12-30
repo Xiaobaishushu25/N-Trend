@@ -35,11 +35,11 @@ fn calendar_expiry_blocks_new_entries_and_flattens_existing_positions() {
     let cut = parse_time(&p.calendar.coverage_end).unwrap() - 600;
     let strategy = P3Strategy::new(p).unwrap();
     assert_eq!(
-        strategy.contract_block("pb2703", cut),
+        strategy.contract_block("pb2803", cut),
         Some("calendar_coverage_ending")
     );
     let mut pos = position(false);
-    pos.instrument_id = "pb2703".into();
+    pos.instrument_id = "pb2803".into();
     let actions = run(
         &strategy,
         StrategyEvent::Timer { timestamp: cut },

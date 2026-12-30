@@ -1276,7 +1276,6 @@ impl RouteEvaluator {
             .collect();
     }
 
-    #[cfg(test)]
     pub fn mode(&self) -> QuoteRouteMode {
         self.mode
     }
