@@ -18,6 +18,9 @@
 //! 7. [`SubscriptionLease`]：只退订差集，绝不退订正在供数的合约。
 //! 8. [`RouteEvaluator`]：状态机 + 冷却 + 封禁 + route history。
 
+mod opening;
+pub(crate) mod stats;
+
 use chrono::{DateTime, Local};
 use n_core::config::{QuoteRouteConfig, QuoteRouteMode};
 use n_core::trader::client::{Capability, CtpMarketHealth, InstrumentHealth};
@@ -76,7 +79,7 @@ pub struct PortCandidate {
     pub enabled: bool,
 }
 
-/// SimNow 的柜台标识；只在 `allow_simnow=false` 时参与过滤。
+/// SimNow 的柜台标识，用于配置过滤及实盘质量比较。
 const SIMNOW_BROKER_ID: &str = "9999";
 /// 没有任何账户配置时的默认桥接端口，保持旧行为。
 const DEFAULT_BRIDGE_PORT: u16 = 8766;
@@ -350,6 +353,8 @@ pub struct Coverage {
     pub silent_guard: BTreeSet<String>,
     /// 天勤回切：首选 CTP 的在交易哨兵连续有效采样数。
     pub tianqin_failback_streak: u32,
+    pub verified_live: Option<SourceId>,
+    pub active_simnow: bool,
 }
 
 impl Coverage {
@@ -1497,6 +1502,31 @@ impl RouteEvaluator {
             return decision;
         }
 
+        // 质量迁移只在健康时进行，故障路径仍要求原有的逐合约反证。
+        if !degraded
+            && coverage.active_simnow
+            && !current_down
+            && self.cfg.forced_kind().is_none()
+            && self.cfg.forced_port().is_none()
+        {
+            if let Some(target) = coverage.verified_live.filter(|target| {
+                Some(*target) != self.active
+                    && candidates.iter().any(|c| c.source == *target && c.eligible)
+                    && self.can_switch(*target, now, false).is_ok()
+            }) {
+                decision.reason = "verified_live_preferred".into();
+                decision.shadow_target = Some(target);
+                if self.mode == QuoteRouteMode::Auto {
+                    decision.switch_to = Some(target);
+                    self.state = RouteState::Switching;
+                } else {
+                    self.state = RouteState::Active;
+                }
+                decision.state = self.state;
+                return decision;
+            }
+        }
+
         if !degraded {
             // 恢复健康即回到 Active：未提交的 Switching/Degraded 一律作废，
             // 真正的切换提交由 runtime 在拿到首条有效 tick 后调用 `commit`。
@@ -1580,13 +1610,21 @@ impl RouteEvaluator {
             .iter()
             .find(|candidate| candidate.eligible && Some(candidate.source) != self.active)
             .map(|candidate| candidate.source.to_json());
-        let primary_source = self
+        let configured_primary = self
             .cfg
             .preferred_ports
             .iter()
             .copied()
             .find(|port| !self.cfg.market_port_disabled(*port))
             .map(SourceId::Ctp);
+        let primary_source = if self.mode == QuoteRouteMode::Auto
+            && self.cfg.forced_kind().is_none()
+            && self.cfg.forced_port().is_none()
+        {
+            coverage.verified_live.or(configured_primary)
+        } else {
+            configured_primary
+        };
         let using_backup =
             self.active.is_some() && primary_source.is_some() && self.active != primary_source;
         serde_json::json!({
@@ -1603,6 +1641,7 @@ impl RouteEvaluator {
             "disabled_ctp_market_ports": self.cfg.disabled_ctp_market_ports,
             "next_candidate": next_candidate,
             "primary_source": primary_source.map(SourceId::to_json),
+            "verified_live": coverage.verified_live.map(SourceId::to_json),
             "using_backup": using_backup,
             "state": decision.state.as_str(),
             "reason": decision.reason,
@@ -1647,16 +1686,21 @@ pub fn exchange_of_contract(contract: &str) -> &'static str {
 
 // ─────────────────── 7. 运行时：配置快照 + 单向推送 ───────────────────
 
-/// 运行时与观测两侧共享的路由状态。
-///
-/// 数据流严格单向：
-/// - runtime（供数侧）只写"我现在连的是谁 / 现在断没断"；
-/// - watch（判定侧）只写"状态机结论 / 阻断集合 / 切换指令"。
-///
-/// 两侧都不持有对方的锁，避免在行情热路径上出现锁等待。
+/// 每次排队生成独立编号，防止同一目标的旧响应提交到新请求。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SwitchAttempt {
+    pub target: SourceId,
+    pub deadline: Instant,
+    started: Instant,
+    generation: u64,
+}
+
+/// 供数、健康采样与监控共用同一份路由状态。
 pub struct RouteRuntime {
+    pub(crate) wake: tokio::sync::Notify,
     inner: std::sync::Mutex<RuntimeInner>,
     snapshot_path: Option<std::path::PathBuf>,
+    stats_writer: std::sync::Mutex<()>,
 }
 
 impl Default for RouteRuntime {
@@ -1666,6 +1710,7 @@ impl Default for RouteRuntime {
 }
 
 struct RuntimeInner {
+    stats: stats::Book,
     cfg: QuoteRouteConfig,
     evaluator: RouteEvaluator,
     coverage: Coverage,
@@ -1677,7 +1722,8 @@ struct RuntimeInner {
     /// 当前源断流（连接/登录/事件流中断）。
     down: bool,
     /// watch 已经预检通过、等 runtime 提交的目标。
-    pending: Option<SourceId>,
+    pending: Option<SwitchAttempt>,
+    generation: u64,
     pending_reason: String,
     pending_emergency: bool,
     /// 预检留下的订阅租约：提交后只退订差集。
@@ -1691,14 +1737,57 @@ struct RuntimeInner {
     committed_at: Option<Instant>,
     /// 当前执行源最后一次真正放行有效 tick 的单调时刻。
     last_progress_at: Option<Instant>,
-    /// 开盘就绪检查的去重键（交易日-节次）。同一节只检查一次，
-    /// 避免 2 秒采样把同一条告警刷成满屏。
-    open_check_key: Option<String>,
+    preopen: Option<serde_json::Value>,
     /// 最近一次开盘就绪结论，供界面/接口读取。
     open_check: Option<serde_json::Value>,
 }
 
 impl RuntimeInner {
+    fn queue(&mut self, target: SourceId, reason: &str, emergency: bool, started: Instant) {
+        self.generation += 1;
+        self.pending = Some(SwitchAttempt {
+            target,
+            generation: self.generation,
+            started,
+            deadline: Instant::now() + self.cfg.commit_timeout(),
+        });
+        self.pending_reason = reason.into();
+        self.pending_emergency = emergency;
+    }
+
+    fn clear_pending(&mut self) {
+        self.pending = None;
+        self.pending_reason.clear();
+        self.pending_emergency = false;
+    }
+
+    fn fail(&mut self, attempt: SwitchAttempt, now: Instant, reason: &str) {
+        if self.pending != Some(attempt) {
+            return;
+        }
+        let target = attempt.target;
+        self.stats.switched(attempt, now, Some(reason));
+        tracing::warn!(%target, reason, active = ?self.active, "行情源切换失败，保留原源");
+        self.clear_pending();
+        for lease in &mut self.leases {
+            if lease.source == target {
+                lease.expires_at = now;
+            }
+        }
+        self.evaluator.abandon(target, now);
+        self.decision = RouteDecision {
+            state: RouteState::Degraded,
+            reason: reason.into(),
+            ..RouteDecision::idle()
+        };
+    }
+
+    fn expire(&mut self, now: Instant) {
+        if let Some(attempt) = self.pending.filter(|p| now >= p.deadline) {
+            self.fail(attempt, now, "commit_timeout");
+        }
+    }
+
     fn fresh(cfg: QuoteRouteConfig, active: Option<SourceId>) -> Self {
         let mut evaluator = RouteEvaluator::new(cfg.clone());
         evaluator.bind(active);
@@ -1711,7 +1800,9 @@ impl RuntimeInner {
             active,
             stream_id: String::new(),
             down: false,
+            stats: Default::default(),
             pending: None,
+            generation: 0,
             pending_reason: String::new(),
             pending_emergency: false,
             leases: Vec::new(),
@@ -1721,7 +1812,7 @@ impl RuntimeInner {
             probe: None,
             committed_at: None,
             last_progress_at: active.map(|_| Instant::now()),
-            open_check_key: None,
+            preopen: None,
             open_check: None,
         }
     }
@@ -1732,6 +1823,7 @@ impl RouteRuntime {
         let snapshot_path = data_dir.map(|dir| dir.join("quote_route.json"));
         let mut inner = RuntimeInner::fresh(QuoteRouteConfig::default(), None);
         if let Some(path) = snapshot_path.as_deref() {
+            inner.stats = stats::Book::load(&path.with_file_name("quote_route_stats.json"));
             if let Some((active, epoch, history)) = load_route_snapshot(path) {
                 inner.active = active;
                 inner.evaluator.bind(active);
@@ -1739,15 +1831,20 @@ impl RouteRuntime {
             }
         }
         Self {
+            stats_writer: Default::default(),
+            wake: Default::default(),
             inner: std::sync::Mutex::new(inner),
             snapshot_path,
         }
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, RuntimeInner> {
-        self.inner
+        let mut inner = self
+            .inner
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        inner.expire(Instant::now());
+        inner
     }
 
     // ── runtime 侧 ──
@@ -1762,6 +1859,49 @@ impl RouteRuntime {
         }
     }
 
+    /// 自动模式下，回切由 evaluator 决定。磁盘恢复的源必须先重新连通。
+    pub fn auto_source(&self) -> Option<SourceId> {
+        let inner = self.lock();
+        if inner.evaluator.mode() != QuoteRouteMode::Auto
+            || inner.stream_id.is_empty()
+            || inner.cfg.forced_kind().is_some()
+            || inner.cfg.forced_port().is_some()
+        {
+            return None;
+        }
+        inner.active.filter(|source| match source {
+            SourceId::Tianqin => inner.cfg.allow_tianqin,
+            SourceId::Ctp(port) => !inner.cfg.market_port_disabled(*port),
+        })
+    }
+
+    /// 手动钉源失败后保留原供数源。封禁结束再走正常提交检查。
+    pub fn forced_target(&self, cfg: &QuoteRouteConfig) -> Option<SourceId> {
+        let inner = self.lock();
+        let target = if cfg.forced_kind() == Some("tianqin") {
+            SourceId::Tianqin
+        } else {
+            SourceId::Ctp(cfg.forced_port()?)
+        };
+        if inner.evaluator.is_blacklisted(target, Instant::now()) {
+            return inner.active.filter(|s| match s {
+                SourceId::Ctp(port) => !cfg.market_port_disabled(*port),
+                SourceId::Tianqin => cfg.allow_tianqin,
+            });
+        }
+        Some(target)
+    }
+
+    pub fn queue_forced(&self, target: SourceId) {
+        let mut inner = self.lock();
+        if inner.pending.is_none()
+            && inner.active.is_some_and(|active| active != target)
+            && !inner.evaluator.is_blacklisted(target, Instant::now())
+        {
+            inner.queue(target, "forced_source", false, Instant::now());
+        }
+    }
+
     /// 当前生效的 CTP 端口；用于"空 preferred_ports 时沿用当前源"。
     pub fn current_port(&self) -> Option<u16> {
         self.lock().active.and_then(SourceId::ctp_port)
@@ -1769,12 +1909,16 @@ impl RouteRuntime {
 
     /// 待提交的切换目标（含强制源以外的 auto 指令）。
     pub fn pending_target(&self) -> Option<SourceId> {
+        self.attempt().map(|p| p.target)
+    }
+
+    pub fn attempt(&self) -> Option<SwitchAttempt> {
         self.lock().pending
     }
 
     pub fn pending_contract(&self, target: SourceId) -> Option<String> {
         let inner = self.lock();
-        (inner.pending == Some(target))
+        (inner.pending.map(|p| p.target) == Some(target))
             .then(|| contract_fault(&inner.pending_reason))
             .flatten()
             .map(|(_, contract)| contract.to_owned())
@@ -1788,31 +1932,47 @@ impl RouteRuntime {
     pub fn request_manual_switch(&self, target: SourceId, reason: &str) -> bool {
         let mut inner = self.lock();
         if inner.active == Some(target) {
+            inner.clear_pending();
+            self.wake.notify_one();
             return false;
         }
-        inner.pending = Some(target);
-        inner.pending_reason = reason.to_string();
-        inner.pending_emergency = false;
+        inner.queue(target, reason, false, Instant::now());
+        self.wake.notify_one();
         true
     }
 
-    /// 流连上后回报：返回 `true` 表示源发生了变化（调用方应重置 TickGate 水位）。
-    pub fn note_active(&self, source: SourceId, stream_id: &str) -> bool {
+    // None 表示响应已过期或被替换，调用方必须丢弃，不能更新游标水位或分发。
+    pub fn commit_stream(
+        &self,
+        source: SourceId,
+        stream_id: &str,
+        attempt: Option<SwitchAttempt>,
+    ) -> Option<bool> {
         let mut inner = self.lock();
-        inner.stream_id = stream_id.to_string();
+        if inner.pending != attempt || attempt.is_some_and(|p| p.target != source) {
+            return None;
+        }
+        if inner.stream_id != stream_id {
+            stream_id.clone_into(&mut inner.stream_id);
+        }
         inner.down = false;
         if inner.active == Some(source) {
-            inner.pending = None;
-            return false;
+            inner.clear_pending();
+            return Some(false);
         }
-        let reason = if inner.pending == Some(source) {
+        let reason = if let Some(p) = attempt {
+            inner.stats.switched(p, Instant::now(), None);
             std::mem::take(&mut inner.pending_reason)
         } else {
             "source_reconnect".to_string()
         };
-        let emergency = inner.pending_emergency && inner.pending == Some(source);
-        inner.pending = None;
-        inner.pending_emergency = false;
+        let emergency = inner.pending_emergency;
+        inner.clear_pending();
+        inner.decision = RouteDecision {
+            state: RouteState::Active,
+            reason: reason.clone(),
+            ..RouteDecision::idle()
+        };
         inner.active = Some(source);
         inner
             .evaluator
@@ -1826,18 +1986,30 @@ impl RouteRuntime {
             inner.evaluator.epoch(),
             inner.evaluator.history(),
         );
-        true
+        Some(true)
+    }
+
+    pub fn note_gap(&self) {
+        let mut inner = self.lock();
+        if let Some(source) = inner.active {
+            inner.stats.interrupt(source);
+        }
     }
 
     /// 事件流/连接状态变化。
     pub fn note_current_down(&self, down: bool) {
-        self.lock().down = down;
+        let mut inner = self.lock();
+        if let Some(source) = inner.active.filter(|_| down) {
+            inner.stats.interrupt(source);
+        }
+        inner.down = down;
     }
 
     /// 行情热路径在至少一条有效、去重后的 tick 放行后调用。
     pub fn note_progress(&self, source: SourceId) {
         let mut inner = self.lock();
         if inner.active == Some(source) {
+            inner.stats.recovered(source);
             inner.last_progress_at = Some(Instant::now());
             inner.down = false;
         }
@@ -1867,20 +2039,8 @@ impl RouteRuntime {
 
     /// 切换目标在 `commit_timeout_ms` 内没有新行情：放弃候选、清掉待提交状态，
     /// 并让它的预检租约立即到期（下一次外层循环按差集退订）。
-    pub fn abandon_target(&self, target: SourceId) {
-        let mut inner = self.lock();
-        if inner.pending == Some(target) {
-            inner.pending = None;
-            inner.pending_reason.clear();
-            inner.pending_emergency = false;
-        }
-        let now = Instant::now();
-        for lease in inner.leases.iter_mut() {
-            if lease.source == target {
-                lease.expires_at = now;
-            }
-        }
-        inner.evaluator.abandon(target, now);
+    pub fn abandon_target(&self, attempt: SwitchAttempt) {
+        self.lock().fail(attempt, Instant::now(), "commit_failed");
     }
 
     /// 当前应阻断新增开仓的合约集合（由 watch 计算）。
@@ -1893,12 +2053,16 @@ impl RouteRuntime {
     /// 一次采样：推进状态机、重算阻断集合与观测对象。
     pub fn apply_sample(
         &self,
+        sampled_active: Option<SourceId>,
         cfg: QuoteRouteConfig,
         coverage: Coverage,
         candidates: Vec<Candidate>,
         now: Instant,
     ) -> RouteDecision {
         let mut inner = self.lock();
+        if inner.active != sampled_active {
+            return RouteDecision::idle();
+        }
         inner.cfg = cfg.clone();
         inner.evaluator.set_config(cfg.clone());
         let active = inner.active;
@@ -1908,7 +2072,10 @@ impl RouteRuntime {
         inner.coverage = coverage.clone();
         inner.candidates = candidates.clone();
         let down = inner.down;
-        let decision = inner.evaluator.observe(&coverage, &candidates, down, now);
+        let mut decision = inner.evaluator.observe(&coverage, &candidates, down, now);
+        if cfg.forced_kind().is_some() || cfg.forced_port().is_some() {
+            decision.switch_to = None;
+        }
         if decision.reason.starts_with("tianqin_failback_to_ctp") {
             match decision.switch_to {
                 Some(target) => tracing::info!(
@@ -1942,9 +2109,18 @@ impl RouteRuntime {
         let mut inner = self.lock();
         inner.probe = Some(probe);
         if passed {
-            inner.pending = Some(target);
-            inner.pending_reason = reason.to_string();
-            inner.pending_emergency = emergency;
+            if inner.pending.is_some()
+                || inner.active == Some(target)
+                || inner.decision.switch_to != Some(target)
+            {
+                if let Some(mut lease) = lease {
+                    lease.expires_at = Instant::now();
+                    inner.leases.push(lease);
+                }
+                return;
+            }
+            inner.queue(target, reason, emergency, now);
+            self.wake.notify_one();
             if let Some(lease) = lease {
                 inner.leases.push(lease);
             }
@@ -1956,18 +2132,6 @@ impl RouteRuntime {
         } else {
             inner.evaluator.abandon(target, now);
         }
-    }
-
-    /// 记录一次开盘就绪检查。`key` 相同即视为同一节次，只有首次返回 `true`，
-    /// 调用方据此决定是否发告警（邮件），避免 2 秒采样重复推送。
-    pub fn note_open_check(&self, key: &str, value: serde_json::Value) -> bool {
-        let mut inner = self.lock();
-        if inner.open_check_key.as_deref() == Some(key) {
-            return false;
-        }
-        inner.open_check_key = Some(key.to_string());
-        inner.open_check = Some(value);
-        true
     }
 
     /// 提交后清理预检租约：只退订差集，绝不退订正在供数的合约。
@@ -2005,13 +2169,17 @@ impl RouteRuntime {
         );
         view["blocked_contracts"] =
             serde_json::json!(inner.blocks.iter().cloned().collect::<Vec<_>>());
-        view["pending_target"] = serde_json::json!(inner.pending.map(SourceId::label));
+        view["pending_target"] = serde_json::json!(inner.pending.map(|p| p.target.label()));
         view["down"] = serde_json::json!(inner.down);
+        view["statistics"] = inner.stats.windows(Local::now().date_naive());
         if let Some(probe) = &inner.probe {
             view["probe"] = probe.clone();
         }
         view["committed_at"] =
             serde_json::json!(inner.committed_at.map(|at| at.elapsed().as_secs()));
+        if let Some(check) = &inner.preopen {
+            view["preopen"] = check.clone();
+        }
         if let Some(check) = &inner.open_check {
             view["open_check"] = check.clone();
         }
@@ -2141,6 +2309,16 @@ fn route_sample_interval() -> Duration {
 
 /// 周期性判定路由健康并单向推送结论。
 pub fn spawn_route_watch(ctx: std::sync::Arc<crate::state::ServerContext>) {
+    let writer = ctx.clone();
+    tokio::spawn(async move {
+        while !writer.is_shutting_down.load(std::sync::atomic::Ordering::Relaxed) {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            let ctx = writer.clone();
+            if let Err(error) = tokio::task::spawn_blocking(move || ctx.quote_route.flush_stats()).await {
+                tracing::error!(%error, "行情长期统计写入任务异常");
+            }
+        }
+    });
     tokio::spawn(async move {
         let mut clients: HashMap<u16, n_core::trader::CtpTraderClient> = HashMap::new();
         let mut watch = RouteWatchState::default();
@@ -2161,6 +2339,9 @@ pub fn spawn_route_watch(ctx: std::sync::Arc<crate::state::ServerContext>) {
 
 #[derive(Default)]
 struct RouteWatchState {
+    opening: opening::OpeningWatch,
+    stats: stats::Observer,
+    live_quality: opening::LiveQuality,
     telemetry: HashMap<SourceId, SourceTelemetry>,
     open_quotes: OpenQuotes,
     active: Option<SourceId>,
@@ -2618,7 +2799,7 @@ async fn collect_expected(
 /// 不查交易日历——这两个分钟点在没有夜盘/非交易日时 `is_trading_time` 已过滤。
 fn open_check_window(local: &DateTime<Local>) -> Option<(&'static str, f64)> {
     let (session, open_ts) = open_session_bounds(local)?;
-    // 告警只发一次，窗口落在开盘后 5–59 秒。
+    // 首次发现窗口。已经发现的故障继续跟踪到恢复或节次结束。
     if !(5..=59).contains(&(local.timestamp() - open_ts as i64)) {
         return None;
     }
@@ -2662,21 +2843,20 @@ fn in_close_boundary_minute(local: &DateTime<Local>) -> bool {
 /// 这段时间判故障只会每天误切一次源。
 const SILENT_GRACE_SECS: u64 = 20;
 
-/// 当前是否处在某个开盘节次的前几分钟，并给出开盘时刻的本机 epoch。
-///
-/// 一天三个开盘：09:00 / 13:30 / 21:00。`session` 必须各自独立命名——
-/// `note_open_check` 按 `{YYYYMMDD}-{session}` 去重，下午盘若沿用 `"day"`
-/// 会被 09:00 那条判成"已发送"而跳过。
+/// 日盘、下午盘、跨午夜的夜盘分别跟踪，过了首分钟仍可报告恢复。
 fn open_session_bounds(local: &DateTime<Local>) -> Option<(&'static str, f64)> {
-    use chrono::{Datelike, TimeZone, Timelike};
-    let (hour, minute, session) = match (local.hour(), local.minute()) {
-        (21, _) => (21, 0, "night"),
-        (9, _) => (9, 0, "day"),
-        (13, m) if m >= 30 => (13, 30, "afternoon"),
+    use chrono::Timelike;
+    let date = local.date_naive();
+    let (date, hour, minute, session) = match (local.hour(), local.minute()) {
+        (21..=23, _) => (date, 21, 0, "night"),
+        (0..=1, _) | (2, 0..=30) => (date.pred_opt()?, 21, 0, "night"),
+        (9..=10, _) | (11, 0..=30) => (date, 9, 0, "day"),
+        (13, 30..=59) | (14, _) | (15, 0) => (date, 13, 30, "afternoon"),
         _ => return None,
     };
-    let open = Local
-        .with_ymd_and_hms(local.year(), local.month(), local.day(), hour, minute, 0)
+    let open = date
+        .and_hms_opt(hour, minute, 0)?
+        .and_local_timezone(Local)
         .single()?;
     Some((session, open.timestamp() as f64))
 }
@@ -2798,131 +2978,6 @@ fn contract_fault_samples(
             }))
         })
         .collect()
-}
-
-/// 复用本轮采样的开盘就绪检查（方案 §3.2.1）。
-///
-/// 判据全部基于"交易所时间前进"（`TickVerdict::Valid`），不使用裸 `recv_at`：
-/// CTP 重连会重放几小时前的收盘快照，本地接收时间新、交易所时间旧。
-async fn check_open_readiness(
-    ctx: &std::sync::Arc<crate::state::ServerContext>,
-    email: &n_core::notify::email::EmailSettings,
-    active: Option<SourceId>,
-    expected: &[ContractExpectation],
-    active_verdicts: &BTreeMap<String, TickVerdict>,
-    open_quotes: &OpenQuotes,
-    local: &DateTime<Local>,
-) {
-    // 竞价前静默只做诊断：20:55–20:59 本就没有新 tick，告警全是噪音。
-    if chrono::Timelike::hour(local) == 20 && (55..59).contains(&chrono::Timelike::minute(local)) {
-        let silent = expected
-            .iter()
-            .filter(|row| row.key)
-            .filter(|row| active_verdicts.get(&row.contract) != Some(&TickVerdict::Valid))
-            .count();
-        if silent > 0 {
-            tracing::debug!(silent, "md_silent_preopen");
-        }
-    }
-    let Some((session, _)) = open_check_window(local) else {
-        return;
-    };
-    // 只有 CTP 有逐合约遥测。天勤（兜底源）没有 `verdicts`，按这套判据会把
-    // 每个关键合约都判成"未就绪"，开盘第 5 秒必发一封假告警。
-    let Some(active @ SourceId::Ctp(_)) = active else {
-        return;
-    };
-    let key = format!("{}-{session}", local.format("%Y%m%d"));
-    let mut checked = 0usize;
-    let mut not_ready: Vec<String> = Vec::new();
-    for row in expected.iter().filter(|row| row.key) {
-        if !n_core::scheduler::is_symbol_trading_time(&row.contract, local) {
-            continue;
-        }
-        checked += 1;
-        if !open_quotes.contains(active, &row.contract) {
-            not_ready.push(row.contract.clone());
-        }
-    }
-    // 全部在交易关键合约一起哑，说明是整条通道停了，不是某几个品种的问题。
-    // 这两种形态的处置完全不同，文案必须分开——罗列品种名只会误导人。
-    let whole_source_silent = checked > 0 && not_ready.len() == checked;
-    let report = serde_json::json!({
-        "at": now_secs(),
-        "session": session,
-        "source": active.label(),
-        "ready": not_ready.is_empty(),
-        "not_ready": not_ready,
-        "checked": checked,
-        "source_silent": whole_source_silent,
-        "mode": ctx.quote_route.view()["mode"].clone(),
-    });
-    if !ctx.quote_route.note_open_check(&key, report.clone()) {
-        return;
-    }
-    let Some(contracts) = report["not_ready"]
-        .as_array()
-        .filter(|rows| !rows.is_empty())
-    else {
-        tracing::info!(session, "开盘行情就绪检查通过");
-        return;
-    };
-    let list = contracts
-        .iter()
-        .filter_map(|row| row.as_str())
-        .collect::<Vec<_>>()
-        .join("、");
-    let headline = if whole_source_silent {
-        format!("开盘整源静默：{checked} 个在交易关键合约全部没有新 tick")
-    } else {
-        format!(
-            "开盘部分合约未就绪：{}/{} 个关键合约缺 tick",
-            contracts.len(),
-            checked
-        )
-    };
-    if whole_source_silent {
-        tracing::error!(session, source = active.label(), checked, "{}", headline);
-    } else {
-        tracing::error!(
-            session,
-            source = active.label(),
-            not_ready = %list,
-            contracts = contracts.len(),
-            checked,
-            "{}：{}",
-            headline,
-            list
-        );
-    }
-    // 告警同时走邮件：这条故障的代价是"止损静默失效"，不能只躺在日志里。
-    let email = email.clone();
-    let session_label = match session {
-        "night" => "夜盘",
-        "afternoon" => "下午盘",
-        _ => "日盘",
-    };
-    let body = format!(
-        "会话：{}\n生效源：{}\n路由模式：{}\n{}\n\n\
-         处置建议：确认该源是否开盘后未推 tick；若已开启 auto + hot_standby，\
-         路由会在下一轮采样自动重估并切换到备源。",
-        session_label,
-        active.label(),
-        report["mode"].as_str().unwrap_or("-"),
-        if whole_source_silent {
-            format!("{headline}。\n提示：整源静默通常意味着前置断供或合约写法不匹配，不是个别品种冷门。")
-        } else {
-            format!("{headline}：{list}")
-        },
-    );
-    tokio::task::spawn_blocking(move || {
-        let subject = if whole_source_silent {
-            "【N-Trend】开盘整源静默"
-        } else {
-            "【N-Trend】开盘行情未就绪"
-        };
-        let _ = n_core::notify::email::send_summary(subject, &body, &email);
-    });
 }
 
 async fn route_tick(
@@ -3067,21 +3122,24 @@ async fn route_tick(
         .cloned()
         .unwrap_or_default();
     let open_window = open_fault_window(&local);
-    if let Some((_, open_ts)) = open_window {
-        watch.open_quotes.observe(open_ts, &health_by_port);
-    }
-    // 开盘就绪检查：复用本轮采样，零新增 HTTP。2026-12-08 夜盘整整 2 分 21 秒
-    // 没有 fu2701 的新 tick，但没人被告知——这个检查就是为了几秒内叫出来。
-    check_open_readiness(
-        ctx,
-        &app_cfg.email,
+    let sample = opening::Sample {
+        local: &local,
         active,
-        &expected,
-        &active_verdicts,
-        &watch.open_quotes,
-        &local,
-    )
-    .await;
+        expected: &expected,
+        health: &health_by_port,
+        verdicts: &verdicts_by_source,
+    };
+    watch.opening.observe(
+        &ctx.quote_route,
+        &app_cfg.email,
+        &cfg,
+        &sample,
+        &candidates,
+        &mut watch.open_quotes,
+    );
+    watch
+        .live_quality
+        .rank(&sample, &ports, &mut candidates, &mut coverage);
     let eligible_verdicts: BTreeMap<SourceId, BTreeMap<String, TickVerdict>> = candidates
         .iter()
         .filter(|candidate| candidate.eligible)
@@ -3204,11 +3262,18 @@ async fn route_tick(
         }
     }
 
+    watch.stats.observe(
+        &ctx.quote_route, &sample, &candidates, &cfg, &coverage, Instant::now(),
+    );
     let confirmed_fault = coverage.confirmed_fault.clone();
     let witnesses = coverage.contract_witnesses.clone();
-    let decision =
-        ctx.quote_route
-            .apply_sample(cfg.clone(), coverage, candidates.clone(), Instant::now());
+    let decision = ctx.quote_route.apply_sample(
+        active,
+        cfg.clone(),
+        coverage,
+        candidates.clone(),
+        Instant::now(),
+    );
 
     // auto：预检并排队切换指令；observe 只输出影子决策。
     // 已有待提交目标时不重复预检，避免每 2s 订阅/退订同一个候选。
@@ -3265,12 +3330,12 @@ async fn route_tick(
         )
         .await;
         if !passed {
+            ctx.quote_route.lock().stats.probe_failed(target);
             tracing::warn!(target = %target, reason = %decision.reason, "候选源未通过本轮预检");
         }
     }
 
-    // 单向推送：观测对象 + 入场阻断集合。
-    ctx.market_watch.set_route(ctx.quote_route.view()).await;
+    // 监控直接读取路由，这里只推送入场阻断集合。
     let blocks = ctx.quote_route.blocks();
     let mut engines = vec![ctx.execution_engine.clone()];
     if let Some(manager) = ctx.instances.get() {
@@ -3707,7 +3772,7 @@ mod tests {
     }
 
     /// 下午盘 13:30 也要进入开盘窗口，且 session 名必须与 09:00 区分开，
-    /// 否则 `note_open_check` 会按 `{日期}-{session}` 去重把告警吞掉。
+    /// 否则开盘检查会按 `{日期}-{session}` 去重把告警吞掉。
     #[test]
     fn afternoon_open_is_checked_and_named_distinctly() {
         let local = local_dt(2026, 12, 9, 13, 31);
@@ -4540,6 +4605,119 @@ mod tests {
         evaluate_coverage(&cfg, &expected, &verdicts, None, 1_000.0, &local)
     }
 
+    #[test]
+    fn only_consistently_fresh_live_stream_can_replace_healthy_simnow() {
+        let local = local_dt(2026, 12, 8, 9, 5);
+        let ts = local.timestamp() as f64;
+        let active = SourceId::Ctp(8766);
+        let live = SourceId::Ctp(8770);
+        let ports = [
+            PortCandidate {
+                port: 8766,
+                broker_id: "9999".into(),
+                enabled: true,
+            },
+            PortCandidate {
+                port: 8770,
+                broker_id: "live".into(),
+                enabled: true,
+            },
+        ];
+        let expected = [expectation("BU2701", true, true)];
+        let healths =
+            BTreeMap::from([(8770, health(vec![instrument("BU2701", 3, 3, ts, ts, 50.)]))]);
+        let mut quality = opening::LiveQuality::default();
+        let mut coverage = healthy_coverage();
+        let mut candidates = eligible_candidates();
+        let mut evaluator = RouteEvaluator::new(auto_cfg());
+        evaluator.bind(Some(active));
+        for (verdict, want) in [
+            (TickVerdict::Valid, None),
+            (TickVerdict::Silent, None),
+            (TickVerdict::Valid, None),
+            (TickVerdict::Valid, None),
+            (TickVerdict::Valid, Some(live)),
+        ] {
+            let verdicts =
+                BTreeMap::from([(live, BTreeMap::from([("BU2701".to_owned(), verdict)]))]);
+            let sample = opening::Sample {
+                local: &local,
+                active: Some(active),
+                expected: &expected,
+                health: &healths,
+                verdicts: &verdicts,
+            };
+            quality.rank(&sample, &ports, &mut candidates, &mut coverage);
+            let decision = evaluator.observe(&coverage, &candidates, false, Instant::now());
+            assert_eq!(decision.switch_to, want);
+            assert!(!decision.emergency);
+        }
+        let mut forced = auto_cfg();
+        forced.forced_ctp_port = 8766;
+        evaluator.set_config(forced);
+        assert_eq!(
+            evaluator
+                .observe(&coverage, &candidates, false, Instant::now())
+                .switch_to,
+            None
+        );
+        evaluator.set_config(base_cfg());
+        assert_eq!(
+            evaluator
+                .observe(&coverage, &candidates, false, Instant::now())
+                .switch_to,
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn opening_watch_keeps_r1_and_tracks_recovery_beyond_first_minute() {
+        let open = local_dt(2026, 12, 8, 9, 0);
+        let route = RouteRuntime::new(None);
+        let active = SourceId::Ctp(8766);
+        route.commit_stream(active, "s1", None);
+        let mut watch = opening::OpeningWatch::default();
+        let mut quotes = OpenQuotes::default();
+        let expected = [expectation("BU2701", true, true)];
+        let email = n_core::notify::email::EmailSettings {
+            enabled: false,
+            ..Default::default()
+        };
+        for (elapsed, phase) in [
+            (6, "delayed"),
+            (20, "persistent"),
+            (61, "persistent"),
+            (185, "recovered"),
+        ] {
+            let local = open + chrono::Duration::seconds(elapsed);
+            let now = local.timestamp() as f64;
+            let ts = if elapsed == 185 {
+                now
+            } else {
+                open.timestamp() as f64 - 1.
+            };
+            let healths = BTreeMap::from([
+                (8766, health(vec![instrument("BU2701", 1, 1, ts, ts, 10.)])),
+                (
+                    8770,
+                    health(vec![instrument("BU2701", 1, 1, now, now, 10.)]),
+                ),
+            ]);
+            let sample = opening::Sample {
+                local: &local,
+                active: Some(active),
+                expected: &expected,
+                health: &healths,
+                verdicts: &BTreeMap::new(),
+            };
+            watch.observe(&route, &email, &auto_cfg(), &sample, &[], &mut quotes);
+            let report = &route.view()["open_check"];
+            assert_eq!(report["phase"], phase);
+            assert_eq!(report["elapsed_secs"], elapsed);
+            assert!(quotes.contains(SourceId::Ctp(8770), "BU2701"));
+        }
+    }
+
     fn confirmed_failed_coverage() -> Coverage {
         let mut coverage = failed_coverage();
         coverage.confirmed_fault = Some("global_sequence_stalled_confirmed".into());
@@ -4889,16 +5067,101 @@ mod tests {
         }
     }
 
+    #[test]
+    fn same_tianqin_stream_can_return_after_ctp_and_stay_until_failback() {
+        let route = RouteRuntime::new(None);
+        let tq = SourceId::Tianqin;
+        let ctp = SourceId::Ctp(8766);
+        assert_eq!(route.commit_stream(tq, "same", None), Some(true));
+        route.apply_sample(
+            Some(tq),
+            auto_cfg(),
+            Coverage::unknown(),
+            vec![],
+            Instant::now(),
+        );
+        assert!(route.request_manual_switch(ctp, "manual"));
+        assert_eq!(route.commit_stream(ctp, "ctp", route.attempt()), Some(true));
+        route.lock().decision.switch_to = Some(tq);
+        route.note_probe_result(
+            tq,
+            true,
+            "fallback",
+            true,
+            serde_json::Value::Null,
+            None,
+            BTreeSet::new(),
+            Instant::now(),
+        );
+        assert_eq!(route.pending_target(), Some(tq));
+        assert_eq!(route.commit_stream(tq, "same", route.attempt()), Some(true));
+        assert_eq!(route.auto_source(), Some(tq));
+        assert_eq!(route.commit_stream(tq, "same", None), Some(false));
+        let view = route.view();
+        assert!(view["pending_target"].is_null());
+        assert!(view["switch_target"].is_null());
+        assert_eq!(view["source"], "tianqin");
+        assert_eq!(view["stream_id"], "same");
+        assert_eq!(view["epoch"], 3);
+        assert_eq!(view["history"][2]["reason"], "fallback");
+    }
+
+    #[test]
+    fn failed_manual_pin_falls_back_until_the_target_can_retry() {
+        let route = RouteRuntime::new(None);
+        let original = SourceId::Ctp(8766);
+        route.commit_stream(original, "original", None);
+        let mut cfg = auto_cfg();
+        cfg.forced_source = "tianqin".into();
+        route.queue_forced(route.forced_target(&cfg).unwrap());
+        route.abandon_target(route.attempt().unwrap());
+        assert_eq!(route.forced_target(&cfg), Some(original));
+        route.clear_blacklist(SourceId::Tianqin);
+        route.queue_forced(route.forced_target(&cfg).unwrap());
+        assert_eq!(route.pending_target(), Some(SourceId::Tianqin));
+    }
+
+    #[test]
+    fn expired_switch_releases_queue_and_rejects_late_commit_for_both_sources() {
+        for target in [SourceId::Tianqin, SourceId::Ctp(8770)] {
+            let route = RouteRuntime::new(None);
+            let original = SourceId::Ctp(8766);
+            route.commit_stream(original, "original", None);
+            route.request_manual_switch(target, "manual");
+            let attempt = route.attempt().unwrap();
+            route.lock().expire(attempt.deadline);
+            assert_eq!(route.pending_target(), None);
+            assert!(route.is_blacklisted(target));
+            assert_eq!(route.commit_stream(target, "late", Some(attempt)), None);
+            assert_eq!(route.active(), Some(original));
+            assert_eq!(route.view()["stream_id"], "original");
+            assert_eq!(route.view()["reason"], "commit_timeout");
+            assert!(route.request_manual_switch(target, "retry"));
+            let retry = route.attempt();
+            route.abandon_target(attempt);
+            assert_eq!(route.commit_stream(target, "late", Some(attempt)), None);
+            assert_eq!(route.commit_stream(original, "old", None), None);
+            assert_eq!(route.attempt(), retry);
+            assert_eq!(route.commit_stream(target, "retry", retry), Some(true));
+        }
+    }
+
     /// 手动切换：绕过冷却/封禁排队目标，提交后 route history 记为 manual。
     #[test]
     fn manual_switch_queues_target_and_commits_with_manual_reason() {
         let runtime = RouteRuntime::new(None);
-        assert!(runtime.note_active(SourceId::Ctp(8769), "stream-a"));
+        assert_eq!(
+            runtime.commit_stream(SourceId::Ctp(8769), "stream-a", None),
+            Some(true)
+        );
         assert!(runtime.request_manual_switch(SourceId::Ctp(8770), "manual"));
         assert_eq!(runtime.pending_target(), Some(SourceId::Ctp(8770)));
 
         // 目标成为新生效源后，pending 清空，history 记 manual。
-        assert!(runtime.note_active(SourceId::Ctp(8770), "stream-b"));
+        assert_eq!(
+            runtime.commit_stream(SourceId::Ctp(8770), "stream-b", runtime.attempt()),
+            Some(true)
+        );
         assert_eq!(runtime.pending_target(), None);
         assert_eq!(runtime.active(), Some(SourceId::Ctp(8770)));
         let view = runtime.view();
@@ -4936,18 +5199,6 @@ mod tests {
             Some("day")
         );
         assert!(open_check_window(&at(9, 30, 0)).is_none());
-    }
-
-    /// 同一节次只记录一次：2 秒采样不会把告警刷成满屏。
-    #[test]
-    fn open_check_is_recorded_once_per_session() {
-        let runtime = RouteRuntime::new(None);
-        assert!(runtime.note_open_check("20261208-night", serde_json::json!({"ready": false})));
-        assert!(!runtime.note_open_check("20261208-night", serde_json::json!({"ready": true})));
-        assert_eq!(runtime.view()["open_check"]["ready"], false);
-        // 新节次重新记录
-        assert!(runtime.note_open_check("20261209-night", serde_json::json!({"ready": true})));
-        assert_eq!(runtime.view()["open_check"]["ready"], true);
     }
 
     /// R1 必须有备源反证：没有反证时只告警，不判故障（否则冷门合约连环切源）。

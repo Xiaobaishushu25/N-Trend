@@ -5486,6 +5486,22 @@ impl ExecutionEngine {
                 }
                 continue;
             }
+            // 柜台流控按当前执行账户退避。首次风险平仓和撤单仍可先行，
+            // 已拒的平仓重试与新开仓共享配额，避免换一个条件继续刷单。
+            if rejections.throttle_until.is_some_and(|until| now < until)
+                && (!s.closes.contains_key(&cond.id)
+                    || rejections.latest_exit_rejections.contains_key(&cond.id))
+            {
+                entry_state_changed |= Self::mark_hold(
+                    &mut s,
+                    &cond.id,
+                    &cond.instrument_id,
+                    "柜台未处理请求超过许可数，限流退避中",
+                    None,
+                    now,
+                );
+                continue;
+            }
             if protective {
                 tracing::warn!(
                     condition_id = %cond.id,

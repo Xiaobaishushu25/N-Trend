@@ -136,22 +136,30 @@ impl TqBridgeClient {
         code: &str,
         q: &serde_json::Value,
     ) -> crate::trader::model::ExecutionQuote {
+        Self::decode_execution_quote_timed(code, q).0
+    }
+
+    /// 保留原始交易所毫秒供延迟统计，策略和排序仍使用原有秒级时间。
+    pub fn decode_execution_quote_timed(
+        code: &str,
+        q: &serde_json::Value,
+    ) -> (crate::trader::model::ExecutionQuote, i64) {
         use chrono::TimeZone;
         let date = chrono::NaiveDateTime::parse_from_str(
             q["datetime"].as_str().unwrap_or(""),
             "%Y-%m-%d %H:%M:%S%.f",
         );
-        let timestamp = date
+        let exchange_ms = date
             .ok()
             .and_then(|d| {
                 chrono::FixedOffset::east_opt(8 * 3600)?
                     .from_local_datetime(&d)
                     .single()
             })
-            .map(|d| d.timestamp())
+            .map(|d| d.timestamp_millis())
             .unwrap_or(0);
         let number = |key: &str| q[key].as_f64().unwrap_or(0.0);
-        crate::trader::model::ExecutionQuote {
+        let quote = crate::trader::model::ExecutionQuote {
             instrument_id: q["instrument_id"].as_str().unwrap_or(code).into(),
             exchange_id: q["exchange_id"].as_str().unwrap_or("").into(),
             underlying_symbol: q["underlying_symbol"].as_str().unwrap_or("").into(),
@@ -161,8 +169,9 @@ impl TqBridgeClient {
             tick: number("price_tick"),
             lower: number("lower_limit"),
             upper: number("upper_limit"),
-            timestamp,
-        }
+            timestamp: exchange_ms.div_euclid(1000),
+        };
+        (quote, exchange_ms)
     }
 
     pub async fn execution_events(
@@ -626,6 +635,14 @@ impl MarketDataSource for TqBridgeClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn execution_telemetry_keeps_fraction_without_changing_strategy_time() {
+        let q = serde_json::json!({"datetime":"2026-12-08 09:00:01.345000"});
+        let (quote, ms) = TqBridgeClient::decode_execution_quote_timed("BU2701", &q);
+        assert_eq!(ms, quote.timestamp * 1000 + 345);
+        assert_eq!(quote.timestamp, TqBridgeClient::decode_execution_quote("BU2701", &q).timestamp);
+    }
 
     fn bar(ts: &str, close: f64) -> Kline {
         Kline {

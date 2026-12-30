@@ -143,7 +143,6 @@ impl Bridge {
 
 pub struct MarketWatch {
     feeds: RwLock<HashMap<String, Feed>>,
-    route: RwLock<Value>,
 }
 
 impl Default for MarketWatch {
@@ -156,7 +155,6 @@ impl MarketWatch {
     pub fn new() -> Self {
         Self {
             feeds: RwLock::new(HashMap::new()),
-            route: RwLock::new(Value::Null),
         }
     }
 
@@ -228,17 +226,10 @@ impl MarketWatch {
         }
     }
 
-    /// 记录当前执行行情流真正使用的源（全局单流，未必属于该实例自己的桥接）。
-    pub async fn set_route(&self, route: Value) {
-        *self.route.write().await = route;
-    }
-
     /// 生成给前端的一次快照。
-    pub async fn view(&self, metas: Vec<InstanceMeta>) -> Value {
+    pub async fn view(&self, metas: Vec<InstanceMeta>, route: Value) -> Value {
         let now = now_secs();
         let session_open = n_core::scheduler::is_trading_time(&Local::now());
-        // 先取路由再取 feeds：避免持锁顺序与其它调用方相反。
-        let route = self.route.read().await.clone();
         let route_source = route["source"].as_str().unwrap_or_default().to_string();
         let route_port = route["port"].as_u64().map(|p| p as u16);
         let feeds = self.feeds.read().await;
@@ -605,7 +596,7 @@ mod tests {
         let watch = MarketWatch::new();
         watch.record_quotes("inst", "MA701", 3).await;
         watch.record_quotes("inst", "pp2701", 2).await;
-        let view = watch.view(vec![meta(20)]).await;
+        let view = watch.view(vec![meta(20)], Value::Null).await;
         let row = &view["instances"][0];
         assert_eq!(row["quotes_last_minute"], 5);
         assert_eq!(row["last_instrument"], "pp2701");
@@ -626,7 +617,7 @@ mod tests {
         };
         watch.update_bridge("inst", sample(10)).await;
         watch.update_bridge("inst", sample(40)).await;
-        let view = watch.view(vec![meta(20)]).await;
+        let view = watch.view(vec![meta(20)], Value::Null).await;
         assert_eq!(view["instances"][0]["bridge"]["seq_advancing"], true);
         assert_eq!(view["instances"][0]["bridge"]["subscribed_count"], 20);
 
@@ -640,7 +631,7 @@ mod tests {
                 },
             )
             .await;
-        let view = watch.view(vec![meta(20)]).await;
+        let view = watch.view(vec![meta(20)], Value::Null).await;
         assert_eq!(view["instances"][0]["bridge"]["seq_advancing"], false);
     }
 
@@ -663,12 +654,12 @@ mod tests {
             .await;
         // 单次失败可能只是桥接重启，仍沿用上一次的成功采样。
         watch.bridge_unreachable("inst", 8769, "timeout").await;
-        let first = watch.view(vec![meta(20)]).await;
+        let first = watch.view(vec![meta(20)], Value::Null).await;
         assert_eq!(first["instances"][0]["bridge"]["connected"], true);
         assert_ne!(first["instances"][0]["level"], "disconnected");
         // 连续失败才判定断开。
         watch.bridge_unreachable("inst", 8769, "timeout").await;
-        let second = watch.view(vec![meta(20)]).await;
+        let second = watch.view(vec![meta(20)], Value::Null).await;
         assert_eq!(second["instances"][0]["bridge"]["connected"], false);
     }
 

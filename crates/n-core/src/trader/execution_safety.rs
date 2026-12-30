@@ -141,7 +141,26 @@ pub(super) struct RejectionWaits {
     pub(super) exit: Option<RejectionWait>,
 }
 
+// 只认明确的柜台流控拒单。未知提交、部分成交和其他柜台原因不参与计数。
+fn request_limit(note: &str) -> bool {
+    note.contains("未处理请求超过许可数") || note.contains("未处理的请求超过许可数")
+}
+
+fn throttle_deadline(times: &[i64]) -> Option<i64> {
+    let latest = *times.iter().max()?;
+    let count = times
+        .iter()
+        .filter(|&&at| latest.saturating_sub(at) < 30)
+        .count();
+    Some(latest.saturating_add(match count {
+        1 => 2,
+        2 => 4,
+        _ => 8,
+    }))
+}
+
 pub(super) struct Rejections {
+    pub(super) throttle_until: Option<i64>,
     pub(super) entries: HashSet<String>,
     pub(super) waits: HashMap<String, RejectionWaits>,
     pub(super) latest_exit_rejections: HashMap<String, String>,
@@ -162,6 +181,7 @@ impl ExecutionState {
     fn inspect_order_rejections(&self) -> Rejections {
         let mut last = HashMap::new();
         let mut rejected_entries = HashSet::new();
+        let mut limited = Vec::new();
         let mut rejected_at: HashMap<&str, Vec<i64>> = HashMap::new();
         for (reference, order) in self.orders.iter() {
             let is_exit = order.reason.is_some();
@@ -174,6 +194,9 @@ impl ExecutionState {
                 order.action_at
             };
             if order.clean_rejection() {
+                if request_limit(&order.note) {
+                    limited.push(submitted_at);
+                }
                 rejected_at
                     .entry(order.condition_id.as_str())
                     .or_default()
@@ -242,6 +265,7 @@ impl ExecutionState {
             }
         }
         Rejections {
+            throttle_until: throttle_deadline(&limited),
             entries: rejected_entries.into_iter().map(str::to_owned).collect(),
             waits,
             latest_exit_rejections,
@@ -538,6 +562,18 @@ impl ExecutionEngine {
 #[cfg(test)]
 mod rejection_wait_tests {
     use super::*;
+
+    #[test]
+    fn request_limit_backoff_is_bounded_and_resets_after_quiet_period() {
+        assert!(request_limit("交易所未处理请求超过许可数"));
+        assert!(request_limit("未处理的请求超过许可数"));
+        assert!(!request_limit("当前状态禁止此项操作"));
+        assert_eq!(throttle_deadline(&[]), None);
+        assert_eq!(throttle_deadline(&[100]), Some(102));
+        assert_eq!(throttle_deadline(&[102, 100]), Some(106));
+        assert_eq!(throttle_deadline(&[100, 102, 106, 115]), Some(123));
+        assert_eq!(throttle_deadline(&[100, 130]), Some(132));
+    }
 
     fn quote(timestamp: i64) -> ExecutionQuote {
         ExecutionQuote {

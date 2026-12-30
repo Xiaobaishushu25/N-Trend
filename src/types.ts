@@ -1265,7 +1265,29 @@ export interface MarketRouteHistoryEntry {
 }
 
 /** 全局执行行情流的路由状态（state/mode 由服务端状态机给出）。 */
+export interface MarketRouteTiming {
+  count: number
+  avg_ms: number | null
+  max_ms: number | null
+  over_1s: number
+}
+
+export interface MarketRouteStatistics {
+  since: string | null
+  storage_error: boolean
+  windows: Record<string, Array<{
+    source: string
+    latency: MarketRouteTiming
+    outages: number
+    switched: MarketRouteTiming
+    probe_failed: number
+    failed: number
+    timeouts: number
+  }>>
+}
+
 export interface MarketRouteState {
+  statistics?: MarketRouteStatistics
   source: string
   port: number | null
   stream_id: string

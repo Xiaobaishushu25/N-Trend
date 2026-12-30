@@ -1,6 +1,7 @@
 mod outbox_dispatch;
 mod scan_queue;
 
+use crate::quote_route::{SourceId, SwitchAttempt};
 use crate::state::ServerContext;
 use chrono::{Local, Timelike};
 use n_core::notify::email::{
@@ -48,6 +49,7 @@ fn filter_quote_events(
 }
 
 async fn handle_quote_gap(quote_ctx: &ServerContext, reason: &str, since: Option<i64>) {
+    quote_ctx.quote_route.note_gap();
     if let Some(manager) = quote_ctx.instances.get() {
         for r in manager.all().await {
             if let Err(e) = r.engine.quote_gap_since(reason, since).await {
@@ -900,11 +902,12 @@ async fn ordered_ctp_ports(quote_ctx: &ServerContext, pinned: Option<u16>) -> Ve
     let cfg = quote_ctx.services.config().await.quote_route;
     let candidates = ctp_port_candidates(quote_ctx).await;
     let current = quote_ctx.quote_route.current_port();
-    let mut ports = crate::quote_route::ctp_port_order(&cfg, &candidates, pinned.or(current));
+    let ports = crate::quote_route::ctp_port_order(&cfg, &candidates, pinned.or(current));
     if let Some(pinned) = pinned {
-        // 已预检通过的切换目标拥有最高执行优先级。
-        ports.retain(|port| *port != pinned);
-        ports.insert(0, pinned);
+        return vec![pinned]
+            .into_iter()
+            .filter(|port| !cfg.market_port_disabled(*port))
+            .collect();
     }
     ports
 }
@@ -921,6 +924,12 @@ async fn resolve_quote_source(quote_ctx: &ServerContext) -> n_core::trader::Quot
         if val.eq_ignore_ascii_case("tianqin") {
             return n_core::trader::QuoteSource::Tianqin;
         }
+    }
+    if let Some(source) = quote_ctx.quote_route.auto_source() {
+        return match source {
+            SourceId::Tianqin => n_core::trader::QuoteSource::Tianqin,
+            SourceId::Ctp(_) => n_core::trader::QuoteSource::Ctp,
+        };
     }
     if let Some(manager) = quote_ctx.instances.get() {
         let runtimes = manager.all().await;
@@ -970,38 +979,53 @@ async fn resolve_quote_source(quote_ctx: &ServerContext) -> n_core::trader::Quot
     }
 }
 
-/// 切换提交超时（文档 §9 `commit_timeout_ms`，默认 3000ms）。
-async fn pending_commit_timeout(quote_ctx: &ServerContext) -> Duration {
-    quote_ctx
-        .services
-        .config()
-        .await
-        .quote_route
-        .commit_timeout()
+// 所有网络步骤共享排队时确定的截止时间。长轮询也要能被新指令唤醒。
+async fn route_io<T>(
+    route: &crate::quote_route::RouteRuntime,
+    attempt: Option<SwitchAttempt>,
+    io: impl std::future::Future<Output = anyhow::Result<T>>,
+) -> anyhow::Result<T> {
+    let interrupted = async {
+        while route.attempt() == attempt {
+            route.wake.notified().await;
+        }
+    };
+    tokio::select! {
+        result = io => result,
+        _ = interrupted => anyhow::bail!("路由指令已更新"),
+        _ = async {
+            if let Some(p) = attempt {
+                tokio::time::sleep_until(p.deadline.into()).await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        } => anyhow::bail!("行情切换提交超时"),
+    }
 }
 
-/// 记录当前全局执行行情流实际使用的源与端口。
-///
-/// 这里只把"谁在供数"回报给路由运行时；`route` 观测对象的渲染由
-/// `quote_route::spawn_route_watch` 独占，避免两处同时写快照。
-async fn record_quote_route(
-    ctx: &ServerContext,
-    source: &n_core::trader::QuoteSource,
-    port: Option<u16>,
+async fn retry_delay(route: &crate::quote_route::RouteRuntime, delay: Duration) {
+    tokio::select! {
+        _ = tokio::time::sleep(delay) => {},
+        _ = route.wake.notified() => {},
+    }
+}
+
+fn record_quote_route(
+    route: &crate::quote_route::RouteRuntime,
+    source: SourceId,
     stream_id: &str,
+    attempt: Option<SwitchAttempt>,
+    gate: &mut crate::quote_route::TickGate,
 ) -> bool {
-    let source = match (source, port) {
-        (n_core::trader::QuoteSource::Ctp, Some(port)) => crate::quote_route::SourceId::Ctp(port),
-        // 端口未知时不代表"已经提交了某个源"。
-        (n_core::trader::QuoteSource::Ctp, None) => return false,
-        (n_core::trader::QuoteSource::Tianqin, _) => crate::quote_route::SourceId::Tianqin,
+    let Some(changed) = route.commit_stream(source, stream_id, attempt) else {
+        return false;
     };
-    let changed = ctx.quote_route.note_active(source, stream_id);
     if changed {
         tracing::info!(source = %source, "执行行情源已提交，重置 TickGate 排序水位");
         tracing::info!(target: "audit", source = %source, "执行行情源提交");
+        gate.on_source_commit();
     }
-    changed
+    true
 }
 
 pub(crate) async fn collect_ctp_subscriptions(
@@ -1459,8 +1483,6 @@ fn spawn_execution(ctx: Arc<ServerContext>, execution: &tokio::runtime::Handle) 
             n_core::trader::CtpMarketEventStream,
         )> = None;
         let mut ctp_subscribed = std::collections::HashSet::<String>::new();
-        // 上一次写入观测的行情流标识，避免事件流稳定时反复刷新路由快照。
-        let mut routed_stream = String::new();
         let mut stream_backoff =
             StreamBackoff::new(Duration::from_millis(500), Duration::from_secs(30));
         let mut stream_connect_log = RepeatLimiter::new(Duration::from_secs(60));
@@ -1497,16 +1519,23 @@ fn spawn_execution(ctx: Arc<ServerContext>, execution: &tokio::runtime::Handle) 
             }
 
             // 路由已预检通过的目标优先于"从实例配置推导出来的源"。
-            let pending = quote_ctx.quote_route.pending_target();
-            let quote_source = match pending {
+            let route = &quote_ctx.quote_route;
+            let cfg = quote_ctx.services.config().await.quote_route;
+            let forced = route.forced_target(&cfg);
+            if let Some(target) = forced {
+                route.queue_forced(target);
+            }
+            let attempt = route.attempt();
+            let pending = attempt.map(|p| p.target);
+            let quote_source = match pending.or(forced) {
                 Some(crate::quote_route::SourceId::Tianqin) => n_core::trader::QuoteSource::Tianqin,
                 Some(crate::quote_route::SourceId::Ctp(_)) => n_core::trader::QuoteSource::Ctp,
                 None => resolve_quote_source(&quote_ctx).await,
             };
 
             if active_source != Some(quote_source) {
-                tracing::info!(?quote_source, "执行行情源已切换，重置事件流游标");
-                tracing::info!(target: "audit", source = ?quote_source, "执行行情源切换");
+                tracing::info!(?quote_source, "准备连接执行行情源，重置事件流游标");
+                tracing::info!(target: "audit", source = ?quote_source, "准备连接执行行情源");
                 if active_source.is_some() {
                     handle_shadow_quote_gap(&quote_ctx, last_complete_poll).await;
                 }
@@ -1540,22 +1569,24 @@ fn spawn_execution(ctx: Arc<ServerContext>, execution: &tokio::runtime::Handle) 
                 n_core::trader::QuoteSource::Tianqin => {
                     let tq = quote_ctx.services.data_source.tq_client().await;
                     let poll_started = chrono::Utc::now().timestamp();
-                    match tq
-                        .execution_events(&plan.raw_codes, cursor, &stream_id)
-                        .await
-                    {
+                    match route_io(route, attempt, tq.execution_events(&plan.raw_codes, cursor, &stream_id)).await {
                         Ok(batch) => {
                             let received = Instant::now();
-                            let received_at = chrono::Utc::now().timestamp();
+                            let received_ms = chrono::Utc::now().timestamp_millis();
+                            let received_at = received_ms / 1000;
                             let (Some(id), Some(gap), Some(next), Some(events)) = (
                                 batch["stream_id"].as_str().filter(|id| !id.is_empty()),
                                 batch["gap"].as_bool(),
                                 batch["latest_event_id"].as_u64(),
                                 batch["events"].as_array(),
                             ) else {
+                                if let Some(p) = attempt {
+                                    route.abandon_target(p);
+                                    continue;
+                                }
                                 handle_market_poll_failed(&quote_ctx).await;
                                 tracing::warn!("天勤执行行情响应缺少事件流字段");
-                                tokio::time::sleep(Duration::from_secs(3)).await;
+                                retry_delay(route, Duration::from_secs(3)).await;
                                 continue;
                             };
                             let restarted = !stream_id.is_empty() && id != stream_id;
@@ -1573,7 +1604,11 @@ fn spawn_execution(ctx: Arc<ServerContext>, execution: &tokio::runtime::Handle) 
                                     reason,
                                     "天勤执行行情源需要重新同步"
                                 );
-                                handle_quote_gap(&quote_ctx, reason, last_complete_poll).await;
+                                if let Some(p) = attempt {
+                                    route.abandon_target(p);
+                                } else {
+                                    handle_quote_gap(&quote_ctx, reason, last_complete_poll).await;
+                                }
                                 stream_id.clear();
                                 cursor = 0;
                                 continue;
@@ -1582,15 +1617,30 @@ fn spawn_execution(ctx: Arc<ServerContext>, execution: &tokio::runtime::Handle) 
                             cursor = next;
 
                             let mut quotes = Vec::new();
-                            let mut has_valid_tick = false;
+                            let mut decoded = Vec::with_capacity(events.len());
                             for event in events {
                                 let code = event["code"].as_str().unwrap_or("");
-                                let quote =
-                                    n_core::fetch::tq_client::TqBridgeClient::decode_execution_quote(
+                                let (quote, exchange_ms) =
+                                    n_core::fetch::tq_client::TqBridgeClient::decode_execution_quote_timed(
                                         code,
                                         &event["quote"],
                                     );
-                                has_valid_tick |= quote.valid_at(received_at);
+                                decoded.push((code, quote, exchange_ms));
+                            }
+                            let valid = decoded.iter().any(|(_, q, _)| q.valid_at(received_at));
+                            if valid {
+                                if !record_quote_route(route, SourceId::Tianqin, &stream_id, attempt, &mut tick_gate) {
+                                    stream_id.clear();
+                                    cursor = 0;
+                                    continue;
+                                }
+                                handle_market_recovered(&quote_ctx).await;
+                            } else if attempt.is_some() || route.active() != Some(SourceId::Tianqin) {
+                                continue;
+                            }
+                            let mut progressed = false;
+                            let mut latency = crate::quote_route::stats::Timing::default();
+                            for (code, quote, exchange_ms) in decoded {
                                 // 天勤事件流不提供成交量：指纹退化为 (交易所时间, 价格)。
                                 match tick_gate.accept(
                                     crate::quote_route::SourceId::Tianqin,
@@ -1602,6 +1652,10 @@ fn spawn_execution(ctx: Arc<ServerContext>, execution: &tokio::runtime::Handle) 
                                     ),
                                 ) {
                                     crate::quote_route::GateVerdict::Accept => {
+                                        if quote.book_sane() {
+                                            latency.quote(received_ms, exchange_ms);
+                                        }
+                                        progressed |= quote.valid_at(received_at);
                                         quotes.push((code.to_uppercase(), quote));
                                     }
                                     crate::quote_route::GateVerdict::Duplicate => {
@@ -1612,27 +1666,8 @@ fn spawn_execution(ctx: Arc<ServerContext>, execution: &tokio::runtime::Handle) 
                                     }
                                 }
                             }
-                            // 连到 HTTP 事件流不等于已经拿到可执行行情。只有首条
-                            // 时间、价格、最小变动与涨跌停均有效的 tick 到达后才提交
-                            // 天勤源，避免空流阶段提前显示为绿色“正常”。
-                            if has_valid_tick {
-                                quote_ctx.quote_route.note_current_down(false);
-                                if routed_stream != stream_id {
-                                    routed_stream = stream_id.clone();
-                                    if record_quote_route(
-                                        &quote_ctx,
-                                        &n_core::trader::QuoteSource::Tianqin,
-                                        None,
-                                        &stream_id,
-                                    )
-                                    .await
-                                    {
-                                        tick_gate.on_source_commit();
-                                    }
-                                }
-                                handle_market_recovered(&quote_ctx).await;
-                            }
-                            if !quotes.is_empty() {
+                            route.tq_latency(latency);
+                            if progressed {
                                 quote_ctx
                                     .quote_route
                                     .note_progress(crate::quote_route::SourceId::Tianqin);
@@ -1643,27 +1678,35 @@ fn spawn_execution(ctx: Arc<ServerContext>, execution: &tokio::runtime::Handle) 
                             last_complete_poll = Some(poll_started);
                         }
                         Err(e) => {
+                            if let Some(p) = attempt {
+                                route.abandon_target(p);
+                                continue;
+                            }
+                            if route.attempt().is_some() {
+                                continue;
+                            }
                             quote_ctx.quote_route.note_current_down(true);
                             handle_market_poll_failed(&quote_ctx).await;
                             tracing::warn!("天勤执行行情连接失败: {e}");
-                            tokio::time::sleep(Duration::from_secs(3)).await;
+                            retry_delay(route, Duration::from_secs(3)).await;
                         }
                     }
                 }
                 n_core::trader::QuoteSource::Ctp => {
                     let mut contract_to_symbol = plan.contract_to_symbol;
                     let mut main_contract_to_symbol = plan.main_contract_to_symbol;
+                    let mut first_tick = None;
                     if ctp_stream.is_none() {
                         let ports = ordered_ctp_ports(
                             &quote_ctx,
-                            pending.and_then(crate::quote_route::SourceId::ctp_port),
+                            pending.or(forced).or_else(|| route.auto_source()).and_then(SourceId::ctp_port),
                         )
                         .await;
                         let mut chosen = None;
                         for port in ports {
                             let client = n_core::trader::CtpTraderClient::for_port(port);
                             if let Ok(Ok(health)) =
-                                tokio::time::timeout(Duration::from_secs(2), client.market_health())
+                                tokio::time::timeout(Duration::from_secs(2), route_io(route, attempt, client.market_health()))
                                     .await
                             {
                                 if health.logged_in {
@@ -1673,6 +1716,13 @@ fn spawn_execution(ctx: Arc<ServerContext>, execution: &tokio::runtime::Handle) 
                             }
                         }
                         let Some((port, ctp, health)) = chosen else {
+                            if let Some(p) = attempt {
+                                route.abandon_target(p);
+                                continue;
+                            }
+                            if route.attempt().is_some() {
+                                continue;
+                            }
                             quote_ctx.quote_route.note_current_down(true);
                             if n_core::scheduler::is_trading_time(&Local::now()) {
                                 if !ctp_disconnected {
@@ -1680,9 +1730,9 @@ fn spawn_execution(ctx: Arc<ServerContext>, execution: &tokio::runtime::Handle) 
                                     ctp_disconnected = true;
                                     handle_market_unavailable(&quote_ctx, last_complete_poll).await;
                                 }
-                                tokio::time::sleep(Duration::from_secs(2)).await;
+                                retry_delay(route, Duration::from_secs(2)).await;
                             } else {
-                                tokio::time::sleep(Duration::from_secs(3)).await;
+                                retry_delay(route, Duration::from_secs(3)).await;
                             }
                             continue;
                         };
@@ -1706,7 +1756,7 @@ fn spawn_execution(ctx: Arc<ServerContext>, execution: &tokio::runtime::Handle) 
                             .cloned()
                             .collect();
                         if !missing.is_empty() {
-                            if ctp.subscribe_market(&missing).await.is_ok() {
+                            if route_io(route, attempt, ctp.subscribe_market(&missing)).await.is_ok() {
                                 for c in &missing {
                                     ctp_subscribed.insert(c.to_uppercase());
                                 }
@@ -1731,8 +1781,8 @@ fn spawn_execution(ctx: Arc<ServerContext>, execution: &tokio::runtime::Handle) 
                         }
                         let after_id =
                             (!restarted && !stream_id.is_empty() && cursor > 0).then_some(cursor);
-                        match ctp.market_event_stream(&health.stream_id, after_id).await {
-                            Ok(stream) => {
+                        match route_io(route, attempt, ctp.market_event_stream(&health.stream_id, after_id)).await {
+                            Ok(mut stream) => {
                                 sse_digest.connects += 1;
                                 let log_key = format!("{port}:{}", health.stream_id);
                                 if let Some(suppressed) = stream_connect_log.allow(&log_key) {
@@ -1749,79 +1799,51 @@ fn spawn_execution(ctx: Arc<ServerContext>, execution: &tokio::runtime::Handle) 
                                 if after_id.is_none() {
                                     cursor = health.latest_seq_id;
                                 }
-                                // 文档 §6.2 步骤 5：切换目标必须在 commit_timeout 内
-                                // 出现"新行情"才提交，超时即放弃该候选（不抖动、不提交）。
-                                if pending.and_then(crate::quote_route::SourceId::ctp_port)
-                                    == Some(port)
-                                {
-                                    let commit_timeout = pending_commit_timeout(&quote_ctx).await;
-                                    let baseline_seq = cursor;
-                                    let required_contract = quote_ctx
-                                        .quote_route
-                                        .pending_contract(crate::quote_route::SourceId::Ctp(port));
-                                    let deadline = Instant::now() + commit_timeout;
-                                    let mut ready = false;
-                                    while Instant::now() < deadline {
-                                        tokio::time::sleep(Duration::from_millis(250)).await;
-                                        let Ok(Ok(health)) = tokio::time::timeout(
-                                            Duration::from_millis(800),
-                                            ctp.market_health(),
-                                        )
-                                        .await
-                                        else {
+                                // 状态事件也会推进序号，必须看到该流真正可用的新 tick。
+                                if let Some(p) = attempt {
+                                    let required = route.pending_contract(p.target);
+                                    let ready = route_io(route, attempt, async {
+                                        loop {
+                                            let ev = stream.next_event().await?;
+                                            anyhow::ensure!(ev.stream_id() == stream_id, "候选流已重启");
+                                            anyhow::ensure!(!matches!(ev, n_core::trader::CtpMarketEvent::Gap { .. }), "候选流缺口");
+                                            if ev.seq_id() > health.latest_seq_id && ev.to_execution_quote().is_some_and(|q| {
+                                                q.valid() && required.as_ref().is_none_or(|c| q.instrument_id.eq_ignore_ascii_case(c))
+                                            }) {
+                                                return Ok(ev);
+                                            }
+                                        }
+                                    }).await;
+                                    match ready {
+                                        Ok(tick) => first_tick = Some(tick),
+                                        Err(error) => {
+                                            tracing::warn!(port, %error, "候选流未就绪");
+                                            route.abandon_target(p);
+                                            stream_id.clear();
+                                            cursor = 0;
                                             continue;
-                                        };
-                                        if health.stream_id == stream_id
-                                            && health.latest_seq_id > baseline_seq
-                                            && required_contract.as_deref().is_none_or(|contract| {
-                                                health.instrument(contract).is_some_and(|row| {
-                                                    crate::quote_route::fresh_contract_quote(
-                                                        row,
-                                                        crate::quote_route::now_secs(),
-                                                    )
-                                                })
-                                            })
-                                        {
-                                            ready = true;
-                                            break;
                                         }
                                     }
-                                    if !ready {
-                                        tracing::warn!(
-                                            port,
-                                            required_contract,
-                                            timeout_ms = commit_timeout.as_millis() as u64,
-                                            "切换目标在提交超时内没有新行情，放弃该候选"
-                                        );
-                                        tracing::warn!(
-                                            target: "audit",
-                                            port,
-                                            "切换候选提交超时"
-                                        );
-                                        quote_ctx.quote_route.abandon_target(
-                                            crate::quote_route::SourceId::Ctp(port),
-                                        );
-                                        continue;
-                                    }
+                                }
+                                if !record_quote_route(route, SourceId::Ctp(port), &stream_id, attempt, &mut tick_gate) {
+                                    stream_id.clear();
+                                    cursor = 0;
+                                    continue;
                                 }
                                 active_port = Some(port);
                                 ctp_disconnected = false;
                                 handle_market_recovered(&quote_ctx).await;
-                                if record_quote_route(
-                                    &quote_ctx,
-                                    &n_core::trader::QuoteSource::Ctp,
-                                    Some(port),
-                                    &stream_id,
-                                )
-                                .await
-                                {
-                                    // 换源成功：清排序水位，保留最后一条指纹（§6.3）。
-                                    tick_gate.on_source_commit();
-                                }
                                 ctp_stream = Some((port, ctp, stream));
                             }
                             Err(e) => {
                                 sse_digest.connect_failures += 1;
+                                if let Some(p) = attempt {
+                                    route.abandon_target(p);
+                                    continue;
+                                }
+                                if route.attempt().is_some() {
+                                    continue;
+                                }
                                 quote_ctx.quote_route.note_current_down(true);
                                 if n_core::scheduler::is_trading_time(&Local::now()) {
                                     handle_market_poll_failed(&quote_ctx).await;
@@ -1837,7 +1859,7 @@ fn spawn_execution(ctx: Arc<ServerContext>, execution: &tokio::runtime::Handle) 
                                         "CTP 直连 SSE 行情连接失败: {e}"
                                     );
                                 }
-                                tokio::time::sleep(delay).await;
+                                retry_delay(route, delay).await;
                                 continue;
                             }
                         }
@@ -1857,7 +1879,12 @@ fn spawn_execution(ctx: Arc<ServerContext>, execution: &tokio::runtime::Handle) 
                         };
                         let port = *port;
                         tokio::select! {
-                            event_res = stream.next_event() => {
+                            event_res = async {
+                                match first_tick.take() {
+                                    Some(ev) => Ok(ev),
+                                    None => stream.next_event().await,
+                                }
+                            } => {
                                 match event_res {
                                     Ok(first) => {
                                         // A TCP/HTTP handshake alone is not recovery: an
@@ -2035,7 +2062,7 @@ fn spawn_execution(ctx: Arc<ServerContext>, execution: &tokio::runtime::Handle) 
                                         }
                                         ctp_stream = None;
                                         ctp_subscribed.clear();
-                                        tokio::time::sleep(delay).await;
+                                        retry_delay(route, delay).await;
                                         break;
                                     }
                                 }
@@ -2050,11 +2077,11 @@ fn spawn_execution(ctx: Arc<ServerContext>, execution: &tokio::runtime::Handle) 
                                 }
                                 // 强制源是最高优先级：配置热更新后必须立刻生效，
                                 // 不能等下一次断流（否则手动钉端口要等到重连才看见）。
+                                let route_cfg = quote_ctx.services.config().await.quote_route;
+                                let forced_source = route.forced_target(&route_cfg);
                                 {
-                                    let route_cfg = quote_ctx.services.config().await.quote_route;
-                                    let forced = route_cfg.forced_port();
-                                    let forced_tianqin =
-                                        route_cfg.forced_kind() == Some("tianqin");
+                                    let forced = forced_source.and_then(SourceId::ctp_port);
+                                    let forced_tianqin = forced_source == Some(SourceId::Tianqin);
                                     if forced_tianqin || forced.is_some_and(|p| p != port) {
                                         tracing::warn!(
                                             port,
@@ -2080,7 +2107,8 @@ fn spawn_execution(ctx: Arc<ServerContext>, execution: &tokio::runtime::Handle) 
                                         break;
                                     }
                                 }
-                                if resolve_quote_source(&quote_ctx).await != n_core::trader::QuoteSource::Ctp {
+                                if forced_source.is_none()
+                                    && resolve_quote_source(&quote_ctx).await != n_core::trader::QuoteSource::Ctp {
                                     ctp_stream = None;
                                     ctp_subscribed.clear();
                                     break;
@@ -3495,6 +3523,24 @@ fn spawn_tq_warmup(ctx: Arc<ServerContext>) {
 #[cfg(test)]
 mod quote_delivery_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn pending_switch_interrupts_idle_tianqin_long_poll() {
+        let route = crate::quote_route::RouteRuntime::new(None);
+        route.commit_stream(SourceId::Tianqin, "tq", None);
+        let poll = route_io(&route, None, std::future::pending::<anyhow::Result<()>>());
+        let switch = async {
+            tokio::task::yield_now().await;
+            route.request_manual_switch(SourceId::Ctp(8770), "manual");
+        };
+        let result = tokio::time::timeout(Duration::from_secs(1), async {
+            tokio::join!(poll, switch).0
+        })
+        .await
+        .unwrap();
+        assert!(result.is_err());
+        assert_eq!(route.pending_target(), Some(SourceId::Ctp(8770)));
+    }
 
     #[test]
     fn heartbeat_collapses_rounds_into_one_line() {
